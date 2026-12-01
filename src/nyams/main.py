@@ -86,6 +86,8 @@ def install() -> None:
         and (installer.install_path / "podman-compose.yml").exists()
     ):
         register_external_prowlarr(installer.config)
+    typer.echo("Opening the NYAMS management dashboard. Press Ctrl+C to close it.")
+    serve_dashboard()
 
 
 @app.command(help="Open the NYAMS browser dashboard.")

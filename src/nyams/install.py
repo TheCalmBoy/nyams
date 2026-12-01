@@ -622,7 +622,7 @@ class Installer:
         )
         if self.config["DASHBOARD_ENABLED"]:
             console.print(
-                f"[bold green]Homepage dashboard: http://{self.config['DASHBOARD_SERVER']}:3000[/bold green]"
+                f"[bold green]Homepage service links (optional): http://{self.config['DASHBOARD_SERVER']}:3000[/bold green]"
             )
         if self.config["MEDIA_SERVICE"] == "silo":
             console.print(

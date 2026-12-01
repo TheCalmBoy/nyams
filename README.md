@@ -12,6 +12,7 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 
 - Install and manage the stack through Podman Compose.
 - Open a browser-based control center by running `nyams` with no command.
+- Open the same control center automatically after `nyams install` completes.
 - View service state, per-container CPU and memory use, recent activity, and live operation output.
 - Start, stop, restart, pause, resume, update, remove, or destroy a service from the control center.
 - Choose one media server during setup: Jellyfin, Emby, Plex, or Silo.
@@ -22,7 +23,7 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 - Route qBittorrent, and optionally Prowlarr, through Gluetun.
 - Configure WireGuard or OpenVPN settings for Gluetun.
 - Generate per-install API keys and configure service integrations.
-- Optionally run a Homepage dashboard with links to NYAMS and outside services.
+- Optionally run a simple Homepage link page for local and external services.
 - Start, stop, restart, update, inspect, back up, and restore the stack.
 - Use the same CLI on Linux and Windows with OS-specific Compose files.
 
@@ -78,10 +79,11 @@ Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/gettin
 
 ## Getting started
 
-Run NYAMS to open the control center. On first use, choose **Configure stack** there to enter your settings; saving creates and starts the stack. Later runs bring the saved stack up and open the same dashboard:
+Run NYAMS to open the control center. On first use, choose **Configure stack** there to enter your settings; saving creates and starts the stack. If you run `nyams install`, the browser setup flow starts the stack and then opens the same control center. Later `nyams` runs bring the saved stack up and open it again:
 
 ```bash
 nyams
+nyams install
 ```
 
 The setup page asks for your user and group IDs, timezone, media server, media directory, service placement, credentials, VPN settings, and optional add-ons. It validates the values before writing the Podman Compose file. On Linux, the default IDs are taken from the current user. The media directory defaults to `~/media/nyams`; configuration and service data live under `~/.config/nyams`.
@@ -114,7 +116,7 @@ Prowlarr must reach Sonarr, Radarr, and Lidarr at the app URLs entered during se
 
 ### Homepage dashboard
 
-The installer can enable Homepage on port `3000`. It contains links only and does not use the Podman API socket. NYAMS generates links for selected local services and any external service URLs entered in setup. Add other links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`). Set the dashboard host allowlist when accessing it with a LAN hostname or address; do not expose the dashboard directly to the public internet without authentication and TLS.
+The installer can enable Homepage's simple link page on port `3000`. It contains links only and does not manage containers. NYAMS's management dashboard opens separately on port `8765` after setup. Homepage links include selected local services and any external service URLs entered in setup. Add other links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`).
 
 ### Silo
 
