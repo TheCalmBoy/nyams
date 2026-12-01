@@ -27,6 +27,15 @@ DEFAULTS: dict[str, Any] = {
         else INSTALL_PATH / "media"
     ),
     "MEDIA_SERVICE": "jellyfin",
+    "PROWLARR_MODE": "local",
+    "EXTERNAL_PROWLARR_URL": "",
+    "EXTERNAL_PROWLARR_API_KEY": "",
+    "SONARR_PROWLARR_URL": "",
+    "RADARR_PROWLARR_URL": "",
+    "LIDARR_PROWLARR_URL": "",
+    "DASHBOARD_ENABLED": True,
+    "DASHBOARD_SERVER": "localhost",
+    "DASHBOARD_ALLOWED_HOSTS": "localhost:3000,127.0.0.1:3000",
     "INSTALL_DIRECTORY": INSTALL_PATH,
     "VPN_SERVICE": "",
     "VPN_TYPE": "openvpn",
@@ -71,6 +80,7 @@ def load_config() -> dict[str, Any]:
                 elif key in [
                     "USE_VPN",
                     "USE_PROWLARR_VPN",
+                    "DASHBOARD_ENABLED",
                     "VPN_PORT_FORWARDING",
                     "PORT_FORWARDING",
                 ]:

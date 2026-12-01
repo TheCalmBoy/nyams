@@ -15,6 +15,7 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 - Route qBittorrent, and optionally Prowlarr, through Gluetun.
 - Configure WireGuard or OpenVPN settings for Gluetun.
 - Generate per-install API keys and configure service integrations.
+- Optionally run a Homepage dashboard with links to NYAMS and outside services.
 - Start, stop, restart, update, inspect, back up, and restore the stack.
 - Use the same CLI on Linux and Windows with OS-specific Compose files.
 
@@ -28,6 +29,7 @@ NYAMS configures these services in its Compose stack:
 - **Indexer and subtitles:** Prowlarr and Bazarr.
 - **Optional VPN and indexer proxy:** Gluetun and FlareSolverr.
 - **Container updates:** Watchtower.
+- **Optional dashboard:** Homepage, with editable local and external service links.
 
 Jellyfin receives NYAMS's automatic first-run setup. Emby and Plex are launched with persistent configuration and media mounts; finish their first-run setup in their web interfaces.
 
@@ -79,6 +81,16 @@ The installer asks for your user and group IDs, timezone, media server, media di
 
 NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly selects its generated `podman-compose.yml` and project name. This keeps the CLI attached to Podman even when Docker Compose is also installed.
 
+### External Prowlarr
+
+During setup, choose a local Prowlarr container or an existing external instance. In external mode NYAMS skips its local Prowlarr and FlareSolverr containers and registers Sonarr, Radarr, and Lidarr with the remote Prowlarr using its URL and API key.
+
+Prowlarr must be able to reach each app. Enter the URL that the Prowlarr server can use for Sonarr, Radarr, and Lidarr; leave an app URL blank to skip its automatic registration. `localhost` and Compose service names only work when both sides share a network. For Railway, use a public HTTPS domain or a secure network path from Railway to the apps at home. Railway private networking only connects services within the same Railway project and environment. See [Railway private networking](https://docs.railway.com/networking/private-networking/how-it-works) and the [Prowlarr application settings](https://wiki.servarr.com/en/prowlarr/settings).
+
+### Homepage dashboard
+
+The installer can enable Homepage on port `3000`. It contains links only and does not use the Podman API socket. NYAMS generates links for the selected local services and adds the external Prowlarr URL when configured. Add other external links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`). Set the dashboard host allowlist when accessing it with a LAN hostname or address; do not expose the dashboard directly to the public internet without authentication and TLS.
+
 ## CLI
 
 ```text
@@ -92,6 +104,7 @@ nyams update [service ...]
 nyams recycle [service ...]
 nyams doctor
 nyams check-vpn
+nyams sync-prowlarr
 nyams backup [destination] [--media]
 nyams restore <backup-file>
 nyams remove

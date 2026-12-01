@@ -47,6 +47,8 @@ Ruff is included in the development dependency group for formatting and linting.
 - Use Python 3.10+ syntax and type hints.
 - Keep Podman as the container engine; avoid Docker-specific assumptions in commands and status checks.
 - Keep Linux and Windows templates aligned when changing services or volume mappings.
+- Keep Homepage link-only unless an explicit integration requires API access; never mount the Podman socket for the dashboard.
+- When adding remote Prowlarr support, distinguish the Prowlarr URL/API key from the app URLs that Prowlarr must be able to reach.
 - Prefer paths and subprocess argument lists that work across supported platforms.
 - Do not add a service to the README as automated until the installer and Compose generation actually configure it.
 

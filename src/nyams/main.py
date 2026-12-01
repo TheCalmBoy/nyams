@@ -2,10 +2,10 @@ import typer
 import yaml
 from typing import Any
 from . import __version__
-from .config import INSTALL_PATH
+from .config import INSTALL_PATH, settings
 from .install import Installer
 from .containers import (
-    create_containers,
+    start_containers,
     start_containers,
     stop_containers,
     restart_containers,
@@ -19,6 +19,7 @@ from .containers import (
 from .vpn import check_vpn as vpn_check
 from .utils import backup_data, restore_data
 from .doctor import run_doctor
+from .integrations import register_external_prowlarr
 
 app: typer.Typer = typer.Typer(
     help="NYAMS - Python Yet Another Media Server CLI",
@@ -65,7 +66,21 @@ def install() -> None:
     installer: Installer = Installer()
     installer.run()
     # After install, we should probably create/start them
-    create_containers()
+    # Reconcile the running project with the newly generated Compose file.
+    start_containers()
+    if (
+        installer.config.get("PROWLARR_MODE") == "external"
+        and (installer.install_path / "podman-compose.yml").exists()
+    ):
+        register_external_prowlarr(installer.config)
+
+
+@app.command(help="Register or update local apps in external Prowlarr.")
+def sync_prowlarr() -> None:
+    if settings.get("PROWLARR_MODE") != "external":
+        typer.echo("NYAMS is configured with local Prowlarr. Choose external mode during install.")
+        raise typer.Exit(code=1)
+    register_external_prowlarr(settings)
 
 
 @app.command(help="Start the media server containers.")
