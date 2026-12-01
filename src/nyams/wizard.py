@@ -25,6 +25,7 @@ SECRET_FIELDS = (
     "BAZARR_EXTERNAL_API_KEY",
     "QBITTORRENT_EXTERNAL_PASSWORD",
     "SABNZBD_API_KEY",
+    "RECYCLARR_API_KEY",
     "VPN_PASSWORD",
     "WIREGUARD_PRIVATE_KEY",
 )
@@ -42,6 +43,7 @@ SERVICE_MODES = {
     "SABNZBD": ("SABNZBD_MODE", "SABNZBD_EXTERNAL_URL", ("SABNZBD_API_KEY",)),
     "FLARESOLVERR": ("FLARESOLVERR_MODE", "FLARESOLVERR_EXTERNAL_URL", ()),
 }
+SERVICE_ENABLES = {name: f"{name}_ENABLED" for name in SERVICE_MODES}
 MAX_REQUEST_BYTES = 32 * 1024
 
 _FORM_DEFAULTS: dict[str, Any] = {
@@ -50,30 +52,43 @@ _FORM_DEFAULTS: dict[str, Any] = {
     "TZ": "UTC",
     "MEDIA_DIRECTORY": str(Path.home() / "media" / "nyams"),
     "MEDIA_SERVICE": "jellyfin",
+    "MEDIA_SERVER_ENABLED": True,
     "MEDIA_SERVER_MODE": "local",
     "MEDIA_SERVER_EXTERNAL_URL": "",
     "SONARR_MODE": "local",
+    "SONARR_ENABLED": True,
     "SONARR_EXTERNAL_URL": "",
     "RADARR_MODE": "local",
+    "RADARR_ENABLED": True,
     "RADARR_EXTERNAL_URL": "",
     "LIDARR_MODE": "local",
+    "LIDARR_ENABLED": False,
     "LIDARR_EXTERNAL_URL": "",
     "BAZARR_MODE": "local",
+    "BAZARR_ENABLED": False,
     "BAZARR_EXTERNAL_URL": "",
     "QBITTORRENT_MODE": "local",
+    "QBITTORRENT_ENABLED": True,
     "QBITTORRENT_EXTERNAL_URL": "",
     "QBITTORRENT_EXTERNAL_USERNAME": "",
     "SABNZBD_MODE": "local",
+    "SABNZBD_ENABLED": False,
     "SABNZBD_EXTERNAL_URL": "",
     "FLARESOLVERR_MODE": "local",
+    "FLARESOLVERR_ENABLED": False,
     "FLARESOLVERR_EXTERNAL_URL": "",
     "PROWLARR_MODE": "local",
+    "PROWLARR_ENABLED": True,
     "EXTERNAL_PROWLARR_URL": "",
     "SONARR_PROWLARR_URL": "",
     "RADARR_PROWLARR_URL": "",
     "LIDARR_PROWLARR_URL": "",
     "DASHBOARD_ENABLED": True,
     "WATCHTOWER_ENABLED": True,
+    "SEERR_ENABLED": False,
+    "UNPACKERR_ENABLED": False,
+    "RECYCLARR_ENABLED": False,
+    "RECYCLARR_API_KEY": "",
     "DASHBOARD_SERVER": "localhost",
     "USE_VPN": False,
     "VPN_SERVICE": "",
@@ -88,7 +103,7 @@ _FORM_DEFAULTS: dict[str, Any] = {
 MANAGED_SERVICES = {
     "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd",
     "sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr",
-    "gluetun", "homepage", "watchtower",
+    "gluetun", "homepage", "watchtower", "seerr", "unpackerr", "recyclarr",
 }
 FORBIDDEN_CUSTOM_SERVICE_KEYS = {"devices", "cap_add", "privileged"}
 
@@ -193,6 +208,15 @@ def _render_page(
     replacements["{{WATCHTOWER_ENABLED_CHECKED}}"] = (
         "checked" if _is_checked(values.get("WATCHTOWER_ENABLED", True)) else ""
     )
+    for toggle_name in (
+        "MEDIA_SERVER_ENABLED", "PROWLARR_ENABLED", "SONARR_ENABLED",
+        "RADARR_ENABLED", "LIDARR_ENABLED", "BAZARR_ENABLED",
+        "QBITTORRENT_ENABLED", "SABNZBD_ENABLED", "FLARESOLVERR_ENABLED",
+        "SEERR_ENABLED", "UNPACKERR_ENABLED", "RECYCLARR_ENABLED",
+    ):
+        replacements[f"{{{{{toggle_name}_CHECKED}}}}"] = (
+            "checked" if _is_checked(values.get(toggle_name, _FORM_DEFAULTS[toggle_name])) else ""
+        )
     replacements["{{USE_VPN_CHECKED}}"] = (
         "checked" if _is_checked(values.get("USE_VPN", False)) else ""
     )
@@ -280,12 +304,18 @@ def _validate_submission(
         values["MEDIA_SERVICE"] = media_service
 
     for service_name, (mode_name, url_name, credential_names) in SERVICE_MODES.items():
-        mode = text(mode_name, f"{service_name.lower()} mode")
-        if mode not in {"local", "external"}:
+        enabled_name = SERVICE_ENABLES[service_name]
+        enabled = checkbox(enabled_name)
+        values[enabled_name] = enabled
+        mode_value = payload.get(mode_name, initial.get(mode_name, "local"))
+        mode = str(mode_value).strip().lower() if isinstance(mode_value, str) else ""
+        if enabled and mode not in {"local", "external"}:
             errors[mode_name] = "Choose local or external."
             mode = "local"
+        elif mode not in {"local", "external"}:
+            mode = "local"
         values[mode_name] = mode
-        if mode == "external":
+        if enabled and mode == "external":
             url = _valid_http_url(text(url_name, f"{service_name.lower()} URL"))
             if not url:
                 errors[url_name] = f"Enter a full http:// or https:// URL for external {service_name.title()}."
@@ -300,15 +330,22 @@ def _validate_submission(
                 elif credential_name not in SECRET_FIELDS and not credential:
                     errors[credential_name] = f"Enter {credential_name.replace('_', ' ').lower()} for the external service."
         else:
-            values[url_name] = ""
+            values[url_name] = (
+                str(initial.get(url_name, "")) if not enabled else ""
+            )
 
-    prowlarr_mode = text("PROWLARR_MODE", "Prowlarr mode")
-    if prowlarr_mode not in {"local", "external"}:
+    prowlarr_enabled = checkbox("PROWLARR_ENABLED")
+    values["PROWLARR_ENABLED"] = prowlarr_enabled
+    mode_value = payload.get("PROWLARR_MODE", initial.get("PROWLARR_MODE", "local"))
+    prowlarr_mode = str(mode_value).strip().lower() if isinstance(mode_value, str) else ""
+    if prowlarr_enabled and prowlarr_mode not in {"local", "external"}:
         errors["PROWLARR_MODE"] = "Choose local or external Prowlarr."
+        prowlarr_mode = "local"
+    elif prowlarr_mode not in {"local", "external"}:
         prowlarr_mode = "local"
     values["PROWLARR_MODE"] = prowlarr_mode
 
-    if prowlarr_mode == "external":
+    if prowlarr_enabled and prowlarr_mode == "external":
         prowlarr_url = text("EXTERNAL_PROWLARR_URL", "Prowlarr URL")
         normalized = _valid_http_url(prowlarr_url)
         if not normalized:
@@ -325,6 +362,9 @@ def _validate_submission(
             errors["EXTERNAL_PROWLARR_API_KEY"] = "Enter the external Prowlarr API key."
 
         for service in ("SONARR", "RADARR", "LIDARR"):
+            if not values.get(f"{service}_ENABLED", True):
+                values[f"{service}_PROWLARR_URL"] = ""
+                continue
             key = f"{service}_PROWLARR_URL"
             app_url = text(key, f"{service.title()} URL")
             if not app_url and values.get(f"{service}_MODE") == "external":
@@ -343,7 +383,7 @@ def _validate_submission(
                 errors[key] = "Enter a full http:// or https:// URL reachable from Prowlarr."
             else:
                 values[key] = normalized_app_url
-    else:
+    elif prowlarr_enabled and prowlarr_mode == "local":
         # Clear obsolete remote settings when moving back to a local Prowlarr.
         values.update(
             {
@@ -367,14 +407,30 @@ def _validate_submission(
         values["DASHBOARD_SERVER"] = str(initial.get("DASHBOARD_SERVER", "localhost"))
 
     values["WATCHTOWER_ENABLED"] = checkbox("WATCHTOWER_ENABLED")
+    for toggle_name in ("SEERR_ENABLED", "UNPACKERR_ENABLED", "RECYCLARR_ENABLED"):
+        values[toggle_name] = checkbox(toggle_name)
+    media_or_tv_apps = (
+        values.get("SONARR_ENABLED", True) or values.get("RADARR_ENABLED", True)
+    )
+    arr_apps = media_or_tv_apps or values.get("LIDARR_ENABLED", True)
+    if values.get("BAZARR_ENABLED", True) and not media_or_tv_apps:
+        errors["BAZARR_ENABLED"] = "Bazarr needs Sonarr or Radarr enabled to manage subtitles."
+    if values["SEERR_ENABLED"] and (
+        not values.get("MEDIA_SERVER_ENABLED", True) or not media_or_tv_apps
+    ):
+        errors["SEERR_ENABLED"] = "Seerr needs a media server and Sonarr or Radarr enabled."
+    if values["UNPACKERR_ENABLED"] and not arr_apps:
+        errors["UNPACKERR_ENABLED"] = "Unpackerr needs at least one Arr app enabled."
+    if values["RECYCLARR_ENABLED"] and not media_or_tv_apps:
+        errors["RECYCLARR_ENABLED"] = "Recyclarr needs Sonarr or Radarr enabled."
 
     use_vpn = checkbox("USE_VPN")
     values["USE_VPN"] = use_vpn
     if use_vpn:
-        if values.get("QBITTORRENT_MODE") == "external":
+        if not values.get("QBITTORRENT_ENABLED") or values.get("QBITTORRENT_MODE") == "external":
             errors["QBITTORRENT_MODE"] = (
-                "NYAMS can route only its local qBittorrent container through Gluetun. "
-                "Use local qBittorrent or turn off VPN routing."
+                "VPN routing needs qBittorrent enabled locally in NYAMS. "
+                "Enable local qBittorrent or turn off VPN routing."
             )
         provider = text("VPN_SERVICE", "VPN provider")
         if not provider:
@@ -424,7 +480,7 @@ def _validate_submission(
 
         use_prowlarr_vpn = checkbox("USE_PROWLARR_VPN")
         values["USE_PROWLARR_VPN"] = (
-            use_prowlarr_vpn and prowlarr_mode == "local"
+            use_prowlarr_vpn and prowlarr_enabled and prowlarr_mode == "local"
         )
     else:
         values.update(

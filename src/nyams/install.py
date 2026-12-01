@@ -93,16 +93,17 @@ class Installer:
             raise ValueError("Choose Jellyfin, Emby, Plex, or Silo")
         self.config["MEDIA_SERVICE"] = media_service
         mode_keys = {
-            "MEDIA_SERVER": ("MEDIA_SERVER_MODE", "MEDIA_SERVER_EXTERNAL_URL", ()),
-            "SONARR": ("SONARR_MODE", "SONARR_EXTERNAL_URL", ("SONARR_EXTERNAL_API_KEY",)),
-            "RADARR": ("RADARR_MODE", "RADARR_EXTERNAL_URL", ("RADARR_EXTERNAL_API_KEY",)),
-            "LIDARR": ("LIDARR_MODE", "LIDARR_EXTERNAL_URL", ("LIDARR_EXTERNAL_API_KEY",)),
-            "BAZARR": ("BAZARR_MODE", "BAZARR_EXTERNAL_URL", ("BAZARR_EXTERNAL_API_KEY",)),
-            "QBITTORRENT": ("QBITTORRENT_MODE", "QBITTORRENT_EXTERNAL_URL", ("QBITTORRENT_EXTERNAL_USERNAME", "QBITTORRENT_EXTERNAL_PASSWORD")),
-            "SABNZBD": ("SABNZBD_MODE", "SABNZBD_EXTERNAL_URL", ("SABNZBD_API_KEY",)),
-            "FLARESOLVERR": ("FLARESOLVERR_MODE", "FLARESOLVERR_EXTERNAL_URL", ()),
+            "MEDIA_SERVER": ("MEDIA_SERVER_ENABLED", "MEDIA_SERVER_MODE", "MEDIA_SERVER_EXTERNAL_URL", ()),
+            "SONARR": ("SONARR_ENABLED", "SONARR_MODE", "SONARR_EXTERNAL_URL", ("SONARR_EXTERNAL_API_KEY",)),
+            "RADARR": ("RADARR_ENABLED", "RADARR_MODE", "RADARR_EXTERNAL_URL", ("RADARR_EXTERNAL_API_KEY",)),
+            "LIDARR": ("LIDARR_ENABLED", "LIDARR_MODE", "LIDARR_EXTERNAL_URL", ("LIDARR_EXTERNAL_API_KEY",)),
+            "BAZARR": ("BAZARR_ENABLED", "BAZARR_MODE", "BAZARR_EXTERNAL_URL", ("BAZARR_EXTERNAL_API_KEY",)),
+            "QBITTORRENT": ("QBITTORRENT_ENABLED", "QBITTORRENT_MODE", "QBITTORRENT_EXTERNAL_URL", ("QBITTORRENT_EXTERNAL_USERNAME", "QBITTORRENT_EXTERNAL_PASSWORD")),
+            "SABNZBD": ("SABNZBD_ENABLED", "SABNZBD_MODE", "SABNZBD_EXTERNAL_URL", ("SABNZBD_API_KEY",)),
+            "FLARESOLVERR": ("FLARESOLVERR_ENABLED", "FLARESOLVERR_MODE", "FLARESOLVERR_EXTERNAL_URL", ()),
         }
-        for mode_name, (mode_key, url_key, credential_keys) in mode_keys.items():
+        for mode_name, (enabled_key, mode_key, url_key, credential_keys) in mode_keys.items():
+            self.config[enabled_key] = self.form_bool(submitted.get(enabled_key, True))
             mode = str(submitted.get(mode_key, "local")).strip().lower()
             if mode not in {"local", "external"}:
                 raise ValueError(f"Choose local or external for {mode_name.title()}")
@@ -112,6 +113,10 @@ class Installer:
                 value = str(submitted.get(credential_key, "")).strip()
                 if value:
                     self.config[credential_key] = value
+        self.config["QBITTORRENT_LOCAL_ENABLED"] = (
+            self.config["QBITTORRENT_ENABLED"]
+            and self.config["QBITTORRENT_MODE"] == "local"
+        )
 
         self.custom_services_yaml = str(submitted.get("CUSTOM_SERVICES_YAML", ""))
         self.custom_services = submitted.get("CUSTOM_SERVICES", {})
@@ -127,10 +132,11 @@ class Installer:
             self.config["MEDIA_DIRECTORY"] = media_path
 
         prowlarr_mode = str(submitted.get("PROWLARR_MODE", "local")).strip().lower()
+        self.config["PROWLARR_ENABLED"] = self.form_bool(submitted.get("PROWLARR_ENABLED", True))
         if prowlarr_mode not in {"local", "external"}:
             raise ValueError("Choose local or external Prowlarr")
         self.config["PROWLARR_MODE"] = prowlarr_mode
-        if prowlarr_mode == "external":
+        if self.config["PROWLARR_ENABLED"] and prowlarr_mode == "external":
             self.config["EXTERNAL_PROWLARR_URL"] = self.clean_http_url(
                 submitted.get("EXTERNAL_PROWLARR_URL"), "Prowlarr URL", required=True
             )
@@ -141,6 +147,9 @@ class Installer:
                 raise ValueError("Enter the external Prowlarr API key")
             for service in ("SONARR", "RADARR", "LIDARR"):
                 key = f"{service}_PROWLARR_URL"
+                if not self.config.get(f"{service}_ENABLED", True):
+                    self.config[key] = ""
+                    continue
                 self.config[key] = self.clean_http_url(
                     submitted.get(key),
                     f"{service.title()} URL",
@@ -152,6 +161,8 @@ class Installer:
         self.config["WATCHTOWER_ENABLED"] = self.form_bool(
             submitted.get("WATCHTOWER_ENABLED", True)
         )
+        for key in ("SEERR_ENABLED", "UNPACKERR_ENABLED", "RECYCLARR_ENABLED"):
+            self.config[key] = self.form_bool(submitted.get(key, False))
         if dashboard_enabled:
             server = self.dashboard_host(str(submitted.get("DASHBOARD_SERVER", "localhost")))
             self.config["DASHBOARD_SERVER"] = server
@@ -198,6 +209,7 @@ class Installer:
         self.config["VPN_PORT_FORWARDING_PROVIDER"] = port_forwarding_provider
         self.config["USE_PROWLARR_VPN"] = (
             use_vpn
+            and self.config["PROWLARR_ENABLED"]
             and prowlarr_mode == "local"
             and self.form_bool(submitted.get("USE_PROWLARR_VPN", False))
         )
@@ -219,6 +231,22 @@ class Installer:
             self.config["PROWLARR_API_KEY"] = secrets.token_hex(16)
         if media_service == "silo" and not self.config.get("SILO_SECRET_KEY"):
             self.config["SILO_SECRET_KEY"] = secrets.token_urlsafe(48)
+        if self.config["RECYCLARR_ENABLED"] and not self.config.get("RECYCLARR_API_KEY"):
+            self.config["RECYCLARR_API_KEY"] = secrets.token_hex(32)
+
+        for app in ("SONARR", "RADARR", "LIDARR"):
+            if not self.config.get(f"{app}_ENABLED"):
+                unpack_url = unpack_key = ""
+            elif self.config.get(f"{app}_MODE") == "external":
+                unpack_url = self.config.get(f"{app}_EXTERNAL_URL", "")
+                unpack_key = self.config.get(f"{app}_EXTERNAL_API_KEY", "")
+            else:
+                port = {"SONARR": 8989, "RADARR": 7878, "LIDARR": 8686}[app]
+                unpack_url = f"http://{app.lower()}:{port}"
+                unpack_key = self.config.get(f"{app}_API_KEY", "")
+            self.config[f"UN_{app}_0_URL"] = unpack_url
+            self.config[f"UN_{app}_0_API_KEY"] = unpack_key
+            self.config[f"UN_{app}_0_PATHS_0"] = "/data/downloads"
 
     def install_podman(self) -> bool:
         """Install Podman and podman-compose with the available package manager."""
@@ -523,9 +551,11 @@ class Installer:
         browser_config["VPN_PASSWORD"] = ""
         browser_config["WIREGUARD_PRIVATE_KEY"] = ""
         browser_config["SILO_SECRET_KEY"] = ""
+        browser_config["RECYCLARR_API_KEY"] = ""
         for secret_name in (
             "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
             "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
+            "RECYCLARR_API_KEY",
         ):
             browser_config[secret_name] = ""
         browser_config["CUSTOM_SERVICES_YAML"] = ""
@@ -537,6 +567,7 @@ class Installer:
             "EXTERNAL_PROWLARR_API_KEY", "VPN_PASSWORD", "WIREGUARD_PRIVATE_KEY",
             "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
             "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
+            "RECYCLARR_API_KEY",
         ]
         browser_config["_saved_secrets"] = {
             name: bool(self.config.get(name)) for name in saved_secret_names
@@ -552,7 +583,8 @@ class Installer:
             console.print(f"[red]Setup was not saved: {e}[/red]")
             return False
 
-        self.enable_podman_socket()
+        if self.config.get("WATCHTOWER_ENABLED", True):
+            self.enable_podman_socket()
 
         # 7. Save Files & Create Directories
         self.save_files()
@@ -624,7 +656,8 @@ class Installer:
 
                 selected_media = (
                     self.config["MEDIA_SERVICE"]
-                    if self.config.get("MEDIA_SERVER_MODE", "local") == "local"
+                    if self.config.get("MEDIA_SERVER_ENABLED", True)
+                    and self.config.get("MEDIA_SERVER_MODE", "local") == "local"
                     else None
                 )
                 for service in ["jellyfin", "emby", "plex", "silo"]:
@@ -632,26 +665,17 @@ class Installer:
                         compose_data["services"].pop(service, None)
 
                 mode_services = {
-                    "sonarr": "SONARR_MODE", "radarr": "RADARR_MODE",
-                    "lidarr": "LIDARR_MODE", "bazarr": "BAZARR_MODE",
-                    "qbittorrent": "QBITTORRENT_MODE", "sabnzbd": "SABNZBD_MODE",
-                    "flaresolverr": "FLARESOLVERR_MODE",
+                    "sonarr": ("SONARR_ENABLED", "SONARR_MODE"),
+                    "radarr": ("RADARR_ENABLED", "RADARR_MODE"),
+                    "lidarr": ("LIDARR_ENABLED", "LIDARR_MODE"),
+                    "bazarr": ("BAZARR_ENABLED", "BAZARR_MODE"),
+                    "qbittorrent": ("QBITTORRENT_ENABLED", "QBITTORRENT_MODE"),
+                    "sabnzbd": ("SABNZBD_ENABLED", "SABNZBD_MODE"),
+                    "flaresolverr": ("FLARESOLVERR_ENABLED", "FLARESOLVERR_MODE"),
                 }
-                for service, mode_key in mode_services.items():
-                    if self.config.get(mode_key, "local") == "external":
+                for service, (enabled_key, mode_key) in mode_services.items():
+                    if not self.config.get(enabled_key, True) or self.config.get(mode_key, "local") == "external":
                         compose_data["services"].pop(service, None)
-
-                containers_to_remove: list[str] = []
-                old_media_services = {
-                    name
-                    for name in ("jellyfin", "emby", "plex", "silo")
-                    if name in previous_services
-                }
-                for old_service in old_media_services:
-                    if old_service != selected_media:
-                        containers_to_remove.append(
-                            previous_services[old_service].get("container_name", old_service)
-                        )
 
                 if not self.config["DASHBOARD_ENABLED"]:
                     compose_data["services"].pop("homepage", None)
@@ -667,20 +691,62 @@ class Installer:
                             previous_services["watchtower"].get("container_name", "watchtower")
                         )
 
-                if self.config["PROWLARR_MODE"] == "external":
+                if not self.config.get("PROWLARR_ENABLED", True) or self.config["PROWLARR_MODE"] == "external":
                     compose_data["services"].pop("prowlarr", None)
+                if self.config["PROWLARR_MODE"] == "external":
                     compose_data["services"].pop("flaresolverr", None)
-                    for service in ("prowlarr", "flaresolverr"):
-                        if service in previous_services:
-                            containers_to_remove.append(
-                                previous_services[service].get("container_name", service)
-                            )
 
-                for service, mode_key in mode_services.items():
-                    if self.config.get(mode_key, "local") == "external" and service in previous_services:
-                        containers_to_remove.append(
-                            previous_services[service].get("container_name", service)
+                for service, enabled_key in (
+                    ("seerr", "SEERR_ENABLED"),
+                    ("unpackerr", "UNPACKERR_ENABLED"),
+                    ("recyclarr", "RECYCLARR_ENABLED"),
+                ):
+                    if not self.config.get(enabled_key, False):
+                        compose_data["services"].pop(service, None)
+
+                prowlarr_service = compose_data["services"].get("prowlarr")
+                if prowlarr_service:
+                    prowlarr_environment = prowlarr_service.get("environment", [])
+                    for app in ("SONARR", "RADARR", "LIDARR"):
+                        app_is_local = (
+                            self.config.get(f"{app}_ENABLED", True)
+                            and self.config.get(f"{app}_MODE", "local") == "local"
                         )
+                        if not app_is_local:
+                            key_entry = f"{app}_API_KEY="
+                            prowlarr_environment = [
+                                key_entry if item.startswith(f"{app}_API_KEY=") else item
+                                for item in prowlarr_environment
+                            ]
+                    prowlarr_environment = [
+                        f"QBITTORRENT_LOCAL_ENABLED={str(self.config['QBITTORRENT_LOCAL_ENABLED']).lower()}"
+                        if item.startswith("QBITTORRENT_LOCAL_ENABLED=") else item
+                        for item in prowlarr_environment
+                    ]
+                    prowlarr_environment = [
+                        f"FLARESOLVERR_ENABLED={str(self.config.get('FLARESOLVERR_ENABLED', True)).lower()}"
+                        if item.startswith("FLARESOLVERR_ENABLED=") else item
+                        for item in prowlarr_environment
+                    ]
+                    prowlarr_service["environment"] = prowlarr_environment
+
+                for app in ("sonarr", "radarr", "lidarr"):
+                    app_service = compose_data["services"].get(app)
+                    if app_service:
+                        app_service.setdefault("environment", []).append(
+                            f"QBITTORRENT_LOCAL_ENABLED={str(self.config['QBITTORRENT_LOCAL_ENABLED']).lower()}"
+                        )
+
+                managed_services = {
+                    "jellyfin", "emby", "plex", "silo", "sonarr", "radarr", "lidarr",
+                    "bazarr", "qbittorrent", "sabnzbd", "prowlarr", "flaresolverr",
+                    "homepage", "watchtower", "gluetun", "seerr", "unpackerr", "recyclarr",
+                }
+                containers_to_remove = [
+                    previous_services[name].get("container_name", name)
+                    for name in previous_services
+                    if name in managed_services and name not in compose_data["services"]
+                ]
 
                 if not self.config["USE_VPN"] and "gluetun" in previous_services:
                     containers_to_remove.append(
@@ -852,6 +918,9 @@ class Installer:
             "lidarr": (8686, "Music"),
             "prowlarr": (9696, "Indexer management"),
             "bazarr": (6767, "Subtitles"),
+            "seerr": (5055, "Media requests"),
+            "unpackerr": (5656, "Archive extraction"),
+            "recyclarr": (7982, "Quality profile sync"),
         }
         groups: dict[str, list[dict[str, dict[str, str]]]] = {}
         for name, (port, description) in ports.items():
@@ -877,15 +946,15 @@ class Installer:
         if not bookmarks_file.exists():
             external_links = []
             service_links = [
-                ("Prowlarr", self.config.get("EXTERNAL_PROWLARR_URL", ""), "prowlarr.png"),
-                ("Media server", self.config.get("MEDIA_SERVER_EXTERNAL_URL", ""), "jellyfin.png"),
-                ("Sonarr", self.config.get("SONARR_EXTERNAL_URL", ""), "sonarr.png"),
-                ("Radarr", self.config.get("RADARR_EXTERNAL_URL", ""), "radarr.png"),
-                ("Lidarr", self.config.get("LIDARR_EXTERNAL_URL", ""), "lidarr.png"),
-                ("Bazarr", self.config.get("BAZARR_EXTERNAL_URL", ""), "bazarr.png"),
-                ("qBittorrent", self.config.get("QBITTORRENT_EXTERNAL_URL", ""), "qbittorrent.png"),
-                ("SABnzbd", self.config.get("SABNZBD_EXTERNAL_URL", ""), "sabnzbd.png"),
-                ("FlareSolverr", self.config.get("FLARESOLVERR_EXTERNAL_URL", ""), "flaresolverr.png"),
+                ("Prowlarr", self.config.get("EXTERNAL_PROWLARR_URL", "") if self.config.get("PROWLARR_ENABLED", True) else "", "prowlarr.png"),
+                ("Media server", self.config.get("MEDIA_SERVER_EXTERNAL_URL", "") if self.config.get("MEDIA_SERVER_ENABLED", True) else "", "jellyfin.png"),
+                ("Sonarr", self.config.get("SONARR_EXTERNAL_URL", "") if self.config.get("SONARR_ENABLED", True) else "", "sonarr.png"),
+                ("Radarr", self.config.get("RADARR_EXTERNAL_URL", "") if self.config.get("RADARR_ENABLED", True) else "", "radarr.png"),
+                ("Lidarr", self.config.get("LIDARR_EXTERNAL_URL", "") if self.config.get("LIDARR_ENABLED", True) else "", "lidarr.png"),
+                ("Bazarr", self.config.get("BAZARR_EXTERNAL_URL", "") if self.config.get("BAZARR_ENABLED", True) else "", "bazarr.png"),
+                ("qBittorrent", self.config.get("QBITTORRENT_EXTERNAL_URL", "") if self.config.get("QBITTORRENT_ENABLED", True) else "", "qbittorrent.png"),
+                ("SABnzbd", self.config.get("SABNZBD_EXTERNAL_URL", "") if self.config.get("SABNZBD_ENABLED", True) else "", "sabnzbd.png"),
+                ("FlareSolverr", self.config.get("FLARESOLVERR_EXTERNAL_URL", "") if self.config.get("FLARESOLVERR_ENABLED", True) else "", "flaresolverr.png"),
             ]
             for title, href, icon in service_links:
                 if href:

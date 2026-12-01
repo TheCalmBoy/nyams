@@ -126,6 +126,7 @@ services:
       - PGID=${PGID}
       - TZ=${TZ}
       - API_KEY=${SONARR_API_KEY}
+      - QBITTORRENT_LOCAL_ENABLED=${QBITTORRENT_LOCAL_ENABLED:-true}
     volumes:
       - ./media:/data
       - ./config/sonarr:/config
@@ -143,6 +144,7 @@ services:
       - PGID=${PGID}
       - TZ=${TZ}
       - API_KEY=${RADARR_API_KEY}
+      - QBITTORRENT_LOCAL_ENABLED=${QBITTORRENT_LOCAL_ENABLED:-true}
     volumes:
       - ./media:/data
       - ./config/radarr:/config
@@ -159,6 +161,7 @@ services:
       - PGID=${PGID}
       - TZ=${TZ}
       - API_KEY=${LIDARR_API_KEY}
+      - QBITTORRENT_LOCAL_ENABLED=${QBITTORRENT_LOCAL_ENABLED:-true}
     volumes:
       - ./media:/data
       - ./config/lidarr:/config
@@ -180,6 +183,8 @@ services:
       - RADARR_API_KEY=${RADARR_API_KEY}
       - LIDARR_API_KEY=${LIDARR_API_KEY}
       - FLARESOLVERR_URL=${FLARESOLVERR_EXTERNAL_URL:-http://flaresolverr:8191}
+      - FLARESOLVERR_ENABLED=${FLARESOLVERR_ENABLED:-true}
+      - QBITTORRENT_LOCAL_ENABLED=${QBITTORRENT_LOCAL_ENABLED:-true}
     volumes:
       - ./config/prowlarr:/config
       - ./scripts/prowlarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
@@ -263,4 +268,59 @@ services:
       - WATCHTOWER_CLEANUP=true
     volumes:
       - /mnt/wsl/podman-sockets/podman-machine-default/podman-user.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  # Seerr (formerly Jellyseerr) gives users a media request portal.
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - PORT=5055
+    volumes:
+      - ${INSTALL_DIRECTORY}/config/seerr:/app/config
+    ports:
+      - 5055:5055
+    restart: unless-stopped
+
+  # Unpackerr extracts completed archives for the Arr apps.
+  unpackerr:
+    image: golift/unpackerr:latest
+    container_name: unpackerr
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - UN_LOG_FILE=/config/unpackerr.log
+      - UN_INTERVAL=2m
+      - UN_WEBSERVER_LISTEN_ADDR=0.0.0.0:5656
+      - UN_SONARR_0_URL=${UN_SONARR_0_URL:-}
+      - UN_SONARR_0_API_KEY=${UN_SONARR_0_API_KEY:-}
+      - UN_SONARR_0_PATHS_0=${UN_SONARR_0_PATHS_0:-/data/downloads}
+      - UN_RADARR_0_URL=${UN_RADARR_0_URL:-}
+      - UN_RADARR_0_API_KEY=${UN_RADARR_0_API_KEY:-}
+      - UN_RADARR_0_PATHS_0=${UN_RADARR_0_PATHS_0:-/data/downloads}
+      - UN_LIDARR_0_URL=${UN_LIDARR_0_URL:-}
+      - UN_LIDARR_0_API_KEY=${UN_LIDARR_0_API_KEY:-}
+      - UN_LIDARR_0_PATHS_0=${UN_LIDARR_0_PATHS_0:-/data/downloads}
+    volumes:
+      - ${INSTALL_DIRECTORY}/config/unpackerr:/config
+      - ${MEDIA_DIRECTORY}:/data
+    ports:
+      - 5656:5656
+    restart: unless-stopped
+
+  # Recyclarr syncs TRaSH Guides quality configuration into Sonarr/Radarr.
+  recyclarr:
+    image: ghcr.io/recyclarr/recyclarr:9
+    container_name: recyclarr
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - RECYCLARR_API_KEY=${RECYCLARR_API_KEY}
+      - RECYCLARR_CREATE_CONFIG=true
+    volumes:
+      - ${INSTALL_DIRECTORY}/config/recyclarr:/config
+    ports:
+      - 7982:7982
     restart: unless-stopped

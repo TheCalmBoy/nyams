@@ -49,6 +49,7 @@ echo "Starting Lidarr initialization..."
 
   sleep 1
 
+  if [ "${QBITTORRENT_LOCAL_ENABLED:-true}" = "true" ]; then
   # B. Setup qBittorrent Download Client
   QBIT_HOST=${QBITTORRENT_HOST:-"qbittorrent"}
   curl -s -X POST "http://localhost:$PORT/api/v1/downloadclient?apikey=$API_KEY" \
@@ -67,6 +68,7 @@ echo "Starting Lidarr initialization..."
         }'
 
   sleep 1
+  fi
 
   # C. Finalize Host Config: Enable Forms Auth + Set admin/changeme
   # We fetch current config to preserve other settings

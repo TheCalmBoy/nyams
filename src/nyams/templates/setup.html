@@ -31,6 +31,9 @@
     .choice b { display:block; margin-bottom:2px; }
     .choice small { display:block; color:var(--muted); font-weight:400; line-height:1.4; }
     .hint { margin-top:6px; font-size:.82rem; line-height:1.45; }
+    .service-description,.addon-list p { display:block; margin:4px 0 0; color:var(--muted); font-size:.82rem; line-height:1.4; }
+    .addon-list { display:grid; gap:6px; }
+    details summary { margin-bottom:12px; color:var(--accent2); cursor:pointer; font-weight:700; }
     .note { margin:0 0 16px; padding:13px 15px; border:1px solid #3d4c68; border-radius:11px; background:rgba(32,48,72,.5); color:#d7e1f2; font-size:.88rem; }
     .note.warn { border-color:#6b5330; background:rgba(80,57,25,.22); color:#ffe0af; }
     .field-error { display:block; min-height:0; margin-top:4px; color:var(--danger); font-size:.82rem; }
@@ -83,36 +86,39 @@
     <section>
       <div class="section-head"><span class="number">3</span><div><h2>Use local or existing services</h2><p>Each app can run in NYAMS or connect to an instance you already host.</p></div></div>
       <p class="note">External services need a reachable URL. Local companion apps may need service URLs and API keys to connect to them; see the integration notes in each section.</p>
+      <p class="hint">The media server, Sonarr, Radarr, Prowlarr, and qBittorrent are on by default. Turn on Lidarr for music, Bazarr for subtitles, SABnzbd for Usenet, or FlareSolverr for indexers that need it. If you use an external service, NYAMS skips its local container.</p>
       <div class="grid">
-        <div class="wide"><label for="MEDIA_SERVER_MODE">Media server placement</label><select id="MEDIA_SERVER_MODE" name="MEDIA_SERVER_MODE"><option value="local" {{MEDIA_SERVER_MODE_LOCAL_SELECTED}}>Run the selected media server with NYAMS</option><option value="external" {{MEDIA_SERVER_MODE_EXTERNAL_SELECTED}}>Use an existing media server</option></select></div>
+        <div class="wide"><label class="checkline"><input id="MEDIA_SERVER_ENABLED" name="MEDIA_SERVER_ENABLED" type="checkbox" {{MEDIA_SERVER_ENABLED_CHECKED}}> Include the selected media server</label><label for="MEDIA_SERVER_MODE">Placement</label><select id="MEDIA_SERVER_MODE" name="MEDIA_SERVER_MODE"><option value="local" {{MEDIA_SERVER_MODE_LOCAL_SELECTED}}>Run with NYAMS</option><option value="external" {{MEDIA_SERVER_MODE_EXTERNAL_SELECTED}}>Use an existing server</option></select><small>Streams and organizes your movies, shows, and music. Choose Jellyfin, Emby, Plex, or Silo above.</small></div>
         <div id="MEDIA_SERVER_EXTERNAL_PANEL" class="conditional wide" hidden><label for="MEDIA_SERVER_EXTERNAL_URL">Existing media server URL</label><input id="MEDIA_SERVER_EXTERNAL_URL" name="MEDIA_SERVER_EXTERNAL_URL" type="url" value="{{MEDIA_SERVER_EXTERNAL_URL}}" placeholder="https://media.example.com"><span class="field-error" data-error-for="MEDIA_SERVER_EXTERNAL_URL"></span></div>
 
-        <div><label for="SONARR_MODE">Sonarr</label><select id="SONARR_MODE" name="SONARR_MODE"><option value="local" {{SONARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{SONARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div><label class="checkline"><input id="SONARR_ENABLED" name="SONARR_ENABLED" type="checkbox" {{SONARR_ENABLED_CHECKED}}> Include Sonarr</label><select id="SONARR_MODE" name="SONARR_MODE"><option value="local" {{SONARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{SONARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><small>Finds and manages TV series.</small></div>
         <div id="SONARR_PANEL" class="conditional" hidden><label for="SONARR_EXTERNAL_URL">Sonarr URL</label><input id="SONARR_EXTERNAL_URL" name="SONARR_EXTERNAL_URL" type="url" value="{{SONARR_EXTERNAL_URL}}" placeholder="https://sonarr.example.com"><span class="field-error" data-error-for="SONARR_EXTERNAL_URL"></span><label for="SONARR_EXTERNAL_API_KEY">Sonarr API key</label><input id="SONARR_EXTERNAL_API_KEY" name="SONARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{SONARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="SONARR_EXTERNAL_API_KEY"></span></div>
 
-        <div><label for="RADARR_MODE">Radarr</label><select id="RADARR_MODE" name="RADARR_MODE"><option value="local" {{RADARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{RADARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div><label class="checkline"><input id="RADARR_ENABLED" name="RADARR_ENABLED" type="checkbox" {{RADARR_ENABLED_CHECKED}}> Include Radarr</label><select id="RADARR_MODE" name="RADARR_MODE"><option value="local" {{RADARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{RADARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><small>Finds and manages movies.</small></div>
         <div id="RADARR_PANEL" class="conditional" hidden><label for="RADARR_EXTERNAL_URL">Radarr URL</label><input id="RADARR_EXTERNAL_URL" name="RADARR_EXTERNAL_URL" type="url" value="{{RADARR_EXTERNAL_URL}}" placeholder="https://radarr.example.com"><span class="field-error" data-error-for="RADARR_EXTERNAL_URL"></span><label for="RADARR_EXTERNAL_API_KEY">Radarr API key</label><input id="RADARR_EXTERNAL_API_KEY" name="RADARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{RADARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="RADARR_EXTERNAL_API_KEY"></span></div>
 
-        <div><label for="LIDARR_MODE">Lidarr</label><select id="LIDARR_MODE" name="LIDARR_MODE"><option value="local" {{LIDARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{LIDARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div><label class="checkline"><input id="LIDARR_ENABLED" name="LIDARR_ENABLED" type="checkbox" {{LIDARR_ENABLED_CHECKED}}> Include Lidarr</label><select id="LIDARR_MODE" name="LIDARR_MODE"><option value="local" {{LIDARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{LIDARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><small>Finds and manages music.</small></div>
         <div id="LIDARR_PANEL" class="conditional" hidden><label for="LIDARR_EXTERNAL_URL">Lidarr URL</label><input id="LIDARR_EXTERNAL_URL" name="LIDARR_EXTERNAL_URL" type="url" value="{{LIDARR_EXTERNAL_URL}}" placeholder="https://lidarr.example.com"><span class="field-error" data-error-for="LIDARR_EXTERNAL_URL"></span><label for="LIDARR_EXTERNAL_API_KEY">Lidarr API key</label><input id="LIDARR_EXTERNAL_API_KEY" name="LIDARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{LIDARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="LIDARR_EXTERNAL_API_KEY"></span></div>
 
-        <div><label for="BAZARR_MODE">Bazarr</label><select id="BAZARR_MODE" name="BAZARR_MODE"><option value="local" {{BAZARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{BAZARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div><label class="checkline"><input id="BAZARR_ENABLED" name="BAZARR_ENABLED" type="checkbox" {{BAZARR_ENABLED_CHECKED}}> Include Bazarr</label><span class="field-error" data-error-for="BAZARR_ENABLED"></span><select id="BAZARR_MODE" name="BAZARR_MODE"><option value="local" {{BAZARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{BAZARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><small>Finds subtitles for movies and TV; connects to Sonarr/Radarr.</small></div>
         <div id="BAZARR_PANEL" class="conditional" hidden><label for="BAZARR_EXTERNAL_URL">Bazarr URL</label><input id="BAZARR_EXTERNAL_URL" name="BAZARR_EXTERNAL_URL" type="url" value="{{BAZARR_EXTERNAL_URL}}" placeholder="https://bazarr.example.com"><span class="field-error" data-error-for="BAZARR_EXTERNAL_URL"></span><label for="BAZARR_EXTERNAL_API_KEY">Bazarr API key</label><input id="BAZARR_EXTERNAL_API_KEY" name="BAZARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{BAZARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="BAZARR_EXTERNAL_API_KEY"></span></div>
 
-        <div><label for="QBITTORRENT_MODE">qBittorrent</label><select id="QBITTORRENT_MODE" name="QBITTORRENT_MODE"><option value="local" {{QBITTORRENT_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{QBITTORRENT_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div><label class="checkline"><input id="QBITTORRENT_ENABLED" name="QBITTORRENT_ENABLED" type="checkbox" {{QBITTORRENT_ENABLED_CHECKED}}> Include qBittorrent</label><select id="QBITTORRENT_MODE" name="QBITTORRENT_MODE"><option value="local" {{QBITTORRENT_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{QBITTORRENT_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><span class="field-error" data-error-for="QBITTORRENT_MODE"></span><small>Downloads through BitTorrent; the VPN option applies to local qBittorrent only.</small></div>
         <div id="QBITTORRENT_PANEL" class="conditional" hidden><label for="QBITTORRENT_EXTERNAL_URL">qBittorrent URL</label><input id="QBITTORRENT_EXTERNAL_URL" name="QBITTORRENT_EXTERNAL_URL" type="url" value="{{QBITTORRENT_EXTERNAL_URL}}" placeholder="http://download-host:8081"><span class="field-error" data-error-for="QBITTORRENT_EXTERNAL_URL"></span><label for="QBITTORRENT_EXTERNAL_USERNAME">Username</label><input id="QBITTORRENT_EXTERNAL_USERNAME" name="QBITTORRENT_EXTERNAL_USERNAME" value="{{QBITTORRENT_EXTERNAL_USERNAME}}"><span class="field-error" data-error-for="QBITTORRENT_EXTERNAL_USERNAME"></span><label for="QBITTORRENT_EXTERNAL_PASSWORD">Password</label><input id="QBITTORRENT_EXTERNAL_PASSWORD" name="QBITTORRENT_EXTERNAL_PASSWORD" type="password" autocomplete="new-password"><span class="hint">{{QBITTORRENT_EXTERNAL_PASSWORD_SAVED_NOTE}}</span><span class="field-error" data-error-for="QBITTORRENT_EXTERNAL_PASSWORD"></span></div>
 
-        <div><label for="SABNZBD_MODE">SABnzbd</label><select id="SABNZBD_MODE" name="SABNZBD_MODE"><option value="local" {{SABNZBD_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{SABNZBD_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div><label class="checkline"><input id="SABNZBD_ENABLED" name="SABNZBD_ENABLED" type="checkbox" {{SABNZBD_ENABLED_CHECKED}}> Include SABnzbd</label><select id="SABNZBD_MODE" name="SABNZBD_MODE"><option value="local" {{SABNZBD_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{SABNZBD_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><small>Downloads from Usenet using NZB files; requires a Usenet provider.</small></div>
         <div id="SABNZBD_PANEL" class="conditional" hidden><label for="SABNZBD_EXTERNAL_URL">SABnzbd URL</label><input id="SABNZBD_EXTERNAL_URL" name="SABNZBD_EXTERNAL_URL" type="url" value="{{SABNZBD_EXTERNAL_URL}}" placeholder="https://sabnzbd.example.com"><span class="field-error" data-error-for="SABNZBD_EXTERNAL_URL"></span><label for="SABNZBD_API_KEY">SABnzbd API key</label><input id="SABNZBD_API_KEY" name="SABNZBD_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{SABNZBD_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="SABNZBD_API_KEY"></span></div>
 
-        <div class="wide"><label for="FLARESOLVERR_MODE">FlareSolverr</label><select id="FLARESOLVERR_MODE" name="FLARESOLVERR_MODE"><option value="local" {{FLARESOLVERR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{FLARESOLVERR_MODE_EXTERNAL_SELECTED}}>Use existing or skip local container</option></select></div>
+        <div class="wide"><label class="checkline"><input id="FLARESOLVERR_ENABLED" name="FLARESOLVERR_ENABLED" type="checkbox" {{FLARESOLVERR_ENABLED_CHECKED}}> Include FlareSolverr</label><select id="FLARESOLVERR_MODE" name="FLARESOLVERR_MODE"><option value="local" {{FLARESOLVERR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{FLARESOLVERR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select><small>Helps Prowlarr with indexers that use Cloudflare challenges. Many users don’t need it.</small></div>
         <div id="FLARESOLVERR_PANEL" class="conditional wide" hidden><label for="FLARESOLVERR_EXTERNAL_URL">FlareSolverr URL reachable from Prowlarr</label><input id="FLARESOLVERR_EXTERNAL_URL" name="FLARESOLVERR_EXTERNAL_URL" type="url" value="{{FLARESOLVERR_EXTERNAL_URL}}" placeholder="https://flaresolverr.example.com"><span class="field-error" data-error-for="FLARESOLVERR_EXTERNAL_URL"></span></div>
       </div>
-      <p class="hint">External apps need network access between related services. NYAMS will skip their local containers; local integrations may need manual setup if their API format differs.</p>
+      <p class="hint">External apps need network access between related services. NYAMS skips their local containers. Local Prowlarr auto-connects only to local Arr apps and local qBittorrent; configure external pairings in the app pages.</p>
     </section>
 
     <section>
       <div class="section-head"><span class="number">4</span><div><h2>Indexer manager</h2><p>Use a local Prowlarr container or connect an instance you already run.</p></div></div>
+      <label class="checkline"><input id="PROWLARR_ENABLED" name="PROWLARR_ENABLED" type="checkbox" {{PROWLARR_ENABLED_CHECKED}}> Include Prowlarr</label>
+      <p class="hint">Manages torrent trackers and Usenet indexers, then syncs them to Sonarr, Radarr, and Lidarr.</p>
       <div class="choice-row">
         <label class="choice"><input type="radio" name="PROWLARR_MODE" value="local" {{PROWLARR_LOCAL_CHECKED}}><span><b>Run Prowlarr with NYAMS</b><small>NYAMS installs and configures a local instance.</small></span></label>
         <label class="choice"><input type="radio" name="PROWLARR_MODE" value="external" {{PROWLARR_EXTERNAL_CHECKED}}><span><b>Use an existing Prowlarr</b><small>Connect to a remote or separately hosted instance.</small></span></label>
@@ -123,6 +129,7 @@
           <div class="wide"><label for="EXTERNAL_PROWLARR_API_KEY">Prowlarr API key</label><input id="EXTERNAL_PROWLARR_API_KEY" name="EXTERNAL_PROWLARR_API_KEY" type="password" autocomplete="new-password" {{EXTERNAL_PROWLARR_API_KEY_REQUIRED}}><span class="hint">{{EXTERNAL_PROWLARR_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="EXTERNAL_PROWLARR_API_KEY"></span></div>
         </div>
         <div class="note" style="margin-top:15px"><strong>Network paths go both ways.</strong> Prowlarr needs to reach each app URL below, and the apps need to reach Prowlarr’s URL above. Sonarr can stay on this NYAMS machine; use a private tunnel or restricted route between the services. Sonarr is required for automatic registration; Radarr and Lidarr are optional.</div>
+        <p class="hint">NYAMS will not start a local FlareSolverr alongside remote Prowlarr. If remote Prowlarr needs it, turn FlareSolverr off or choose an external FlareSolverr URL reachable from that Prowlarr.</p>
         <div class="grid">
           <div><label for="SONARR_PROWLARR_URL">Sonarr URL as Prowlarr sees it</label><input id="SONARR_PROWLARR_URL" name="SONARR_PROWLARR_URL" type="url" placeholder="http://host-or-tunnel:8989" value="{{SONARR_PROWLARR_URL}}"><span class="field-error" data-error-for="SONARR_PROWLARR_URL"></span></div>
           <div><label for="RADARR_PROWLARR_URL">Radarr URL as Prowlarr sees it</label><input id="RADARR_PROWLARR_URL" name="RADARR_PROWLARR_URL" type="url" placeholder="http://host-or-tunnel:7878" value="{{RADARR_PROWLARR_URL}}"><span class="hint">Optional: leave blank to skip registration.</span><span class="field-error" data-error-for="RADARR_PROWLARR_URL"></span></div>
@@ -160,11 +167,24 @@
     </section>
 
     <section>
-      <div class="section-head"><span class="number">8</span><div><h2>Additional containers</h2><p>Add other services next to the default NYAMS stack.</p></div></div>
+      <div class="section-head"><span class="number">8</span><div><h2>Optional additions</h2><p>Enable extra services when you want their features.</p></div></div>
+      <div class="addon-list">
+        <label class="checkline"><input id="SEERR_ENABLED" name="SEERR_ENABLED" type="checkbox" {{SEERR_ENABLED_CHECKED}}> Include Seerr (formerly Jellyseerr)</label><span class="field-error" data-error-for="SEERR_ENABLED"></span>
+        <p>Gives you and your household a searchable page to request movies and shows. Connects to your media server and Sonarr/Radarr from its first-run setup.</p>
+        <label class="checkline"><input id="UNPACKERR_ENABLED" name="UNPACKERR_ENABLED" type="checkbox" {{UNPACKERR_ENABLED_CHECKED}}> Include Unpackerr</label><span class="field-error" data-error-for="UNPACKERR_ENABLED"></span>
+        <p>Extracts RAR/7z archives after downloads complete so Sonarr, Radarr, or Lidarr can import the media. It must share the same download files and paths with those apps.</p>
+        <label class="checkline"><input id="RECYCLARR_ENABLED" name="RECYCLARR_ENABLED" type="checkbox" {{RECYCLARR_ENABLED_CHECKED}}> Include Recyclarr</label><span class="field-error" data-error-for="RECYCLARR_ENABLED"></span>
+        <p>Advanced tool: syncs recommended quality profiles and release-format rules from <a href="https://trash-guides.info/Recyclarr/" target="_blank" rel="noreferrer">TRaSH Guides</a> into Sonarr/Radarr. In plain terms, it helps them choose which releases to prefer; it does not find or download media. Syncs can change those apps’ settings. You’ll need to add their URLs and API keys in Recyclarr’s config.</p>
+      </div>
+      <p class="note">These additions are off by default. Seerr needs its initial web setup. Unpackerr needs shared download storage. Recyclarr needs a configuration before it can sync.</p>
+
+      <details style="margin-top:20px">
+        <summary>Add other containers with Compose YAML</summary>
       <label for="CUSTOM_SERVICES_YAML">Compose services</label>
-      <textarea id="CUSTOM_SERVICES_YAML" name="CUSTOM_SERVICES_YAML" rows="10" spellcheck="false" placeholder="services:&#10;  jellyseerr:&#10;    image: fallenbagel/jellyseerr:latest&#10;    ports:&#10;      - 5055:5055&#10;    volumes:&#10;      - ./config/jellyseerr:/app/config&#10;    restart: unless-stopped">{{CUSTOM_SERVICES_YAML}}</textarea>
+      <textarea id="CUSTOM_SERVICES_YAML" name="CUSTOM_SERVICES_YAML" rows="10" spellcheck="false" placeholder="services:&#10;  audiobookshelf:&#10;    image: ghcr.io/advplyr/audiobookshelf:latest&#10;    ports:&#10;      - 13378:80&#10;    volumes:&#10;      - ./config/audiobookshelf:/config&#10;    restart: unless-stopped">{{CUSTOM_SERVICES_YAML}}</textarea>
       <span class="hint">Paste a Compose <code>services:</code> block. Use a unique service name and an image. Keep credentials in NYAMS’s <code>.env</code> and reference them as <code>${NAME}</code>; don’t paste secret values here. NYAMS rejects elevated privileges, host networking, devices, and capability additions.</span>
       <span class="field-error" data-error-for="CUSTOM_SERVICES_YAML"></span>
+      </details>
     </section>
 
     <div id="form-status" role="status" aria-live="polite"></div>
@@ -188,33 +208,40 @@
   const sonarrUrl = document.getElementById('SONARR_PROWLARR_URL');
   const csrf = '{{CSRF_TOKEN}}';
   const serviceModes = [
-    ['MEDIA_SERVER_MODE','MEDIA_SERVER_EXTERNAL_PANEL','MEDIA_SERVER_EXTERNAL_URL'],
-    ['SONARR_MODE','SONARR_PANEL','SONARR_EXTERNAL_URL'],
-    ['RADARR_MODE','RADARR_PANEL','RADARR_EXTERNAL_URL'],
-    ['LIDARR_MODE','LIDARR_PANEL','LIDARR_EXTERNAL_URL'],
-    ['BAZARR_MODE','BAZARR_PANEL','BAZARR_EXTERNAL_URL'],
-    ['QBITTORRENT_MODE','QBITTORRENT_PANEL','QBITTORRENT_EXTERNAL_URL'],
-    ['SABNZBD_MODE','SABNZBD_PANEL','SABNZBD_EXTERNAL_URL'],
-    ['FLARESOLVERR_MODE','FLARESOLVERR_PANEL','FLARESOLVERR_EXTERNAL_URL']
+    ['MEDIA_SERVER_ENABLED','MEDIA_SERVER_MODE','MEDIA_SERVER_EXTERNAL_PANEL','MEDIA_SERVER_EXTERNAL_URL'],
+    ['SONARR_ENABLED','SONARR_MODE','SONARR_PANEL','SONARR_EXTERNAL_URL'],
+    ['RADARR_ENABLED','RADARR_MODE','RADARR_PANEL','RADARR_EXTERNAL_URL'],
+    ['LIDARR_ENABLED','LIDARR_MODE','LIDARR_PANEL','LIDARR_EXTERNAL_URL'],
+    ['BAZARR_ENABLED','BAZARR_MODE','BAZARR_PANEL','BAZARR_EXTERNAL_URL'],
+    ['QBITTORRENT_ENABLED','QBITTORRENT_MODE','QBITTORRENT_PANEL','QBITTORRENT_EXTERNAL_URL'],
+    ['SABNZBD_ENABLED','SABNZBD_MODE','SABNZBD_PANEL','SABNZBD_EXTERNAL_URL'],
+    ['FLARESOLVERR_ENABLED','FLARESOLVERR_MODE','FLARESOLVERR_PANEL','FLARESOLVERR_EXTERNAL_URL']
   ];
   function selectedMode() { return form.querySelector('input[name="PROWLARR_MODE"]:checked')?.value || 'local'; }
   function updateVisibility() {
-    for (const [modeName, panelId, urlName] of serviceModes) {
-      const external = document.getElementById(modeName).value === 'external';
+    for (const [enabledName, modeName, panelId, urlName] of serviceModes) {
+      const enabled = document.getElementById(enabledName).checked;
+      const mode = document.getElementById(modeName);
+      const external = mode.value === 'external';
       const panel = document.getElementById(panelId);
-      panel.hidden = !external;
-      panel.querySelectorAll('input').forEach(field => { field.disabled = !external; });
-      document.getElementById(urlName).required = external;
+      mode.disabled = !enabled;
+      panel.hidden = !enabled || !external;
+      panel.querySelectorAll('input').forEach(field => { field.disabled = !enabled || !external; });
+      document.getElementById(urlName).required = enabled && external;
     }
-    const external = selectedMode() === 'external';
+    const prowlarrEnabled = document.getElementById('PROWLARR_ENABLED').checked;
+    const external = prowlarrEnabled && selectedMode() === 'external';
+    form.querySelectorAll('input[name="PROWLARR_MODE"]').forEach(field => { field.disabled = !prowlarrEnabled; });
     prowlarrPanel.hidden = !external;
     prowlarrPanel.querySelectorAll('input').forEach(field => { field.disabled = !external; });
     document.getElementById('EXTERNAL_PROWLARR_URL').required = external;
     externalApiKey.required = external && externalApiKeyRequired;
-    sonarrUrl.required = external;
-    vpnLocalProwlarr.closest('.checkline').hidden = external;
+    sonarrUrl.required = external && document.getElementById('SONARR_ENABLED').checked;
+    vpnLocalProwlarr.closest('.checkline').hidden = !prowlarrEnabled || selectedMode() === 'external';
     dashboardHost.hidden = !document.getElementById('DASHBOARD_ENABLED').checked;
-    vpnPanel.hidden = !document.getElementById('USE_VPN').checked;
+    const qbitLocal = document.getElementById('QBITTORRENT_ENABLED').checked && document.getElementById('QBITTORRENT_MODE').value === 'local';
+    if (!qbitLocal) document.getElementById('USE_VPN').checked = false;
+    vpnPanel.hidden = !document.getElementById('USE_VPN').checked || !qbitLocal;
     const wg = vpnType.value === 'wireguard';
     document.getElementById('wireguard-settings').hidden = !wg;
     document.getElementById('openvpn-settings').hidden = wg;

@@ -41,6 +41,7 @@ echo "Starting Prowlarr initialization..."
 
   sleep 5
 
+  if [ "${FLARESOLVERR_ENABLED:-true}" = "true" ]; then
   # A. Setup FlareSolverr (Indexer Proxy)
   # 1. Create 'fs' tag and extract its ID (robust parsing without jq)
   RESPONSE=$(curl -s -X POST "http://localhost:$PORT/api/v1/tag?apikey=$API_KEY" \
@@ -56,6 +57,9 @@ echo "Starting Prowlarr initialization..."
     TAG_ID=1
   fi
 
+  fi
+
+  if [ "${QBITTORRENT_LOCAL_ENABLED:-true}" = "true" ]; then
   # B. Setup qBittorrent Download Client
   QBIT_HOST=${QBITTORRENT_HOST:-"qbittorrent"}
   curl -s -X POST "http://localhost:$PORT/api/v1/downloadclient?apikey=$API_KEY" \
@@ -83,6 +87,7 @@ echo "Starting Prowlarr initialization..."
         }'
 
   sleep 1
+  fi
 
   # C. Link Sonarr
   PROWL_HOST=${PROWLARR_HOST:-"prowlarr"}
@@ -157,6 +162,7 @@ echo "Starting Prowlarr initialization..."
 
   sleep 1
 
+  if [ "${FLARESOLVERR_ENABLED:-true}" = "true" ]; then
   # Wait for FlareSolverr to be up (up to 2 minutes)
   RETRY_COUNT=0
   until [ "$(curl -s -o /dev/null -w "%{http_code}" "$FLARESOLVERR_URL")" == "200" ] || [ $RETRY_COUNT -eq $MAX_RETRIES ]; do
@@ -176,6 +182,7 @@ echo "Starting Prowlarr initialization..."
                 {"name": "host", "value": "'"$FLARESOLVERR_URL"'"}
             ]
         }'
+  fi
 
   echo "Prowlarr Zero-Config Complete!"
 ) &

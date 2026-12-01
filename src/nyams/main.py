@@ -68,7 +68,8 @@ def install() -> None:
     # Reconcile the running project with the newly generated Compose file.
     start_containers()
     if (
-        installer.config.get("PROWLARR_MODE") == "external"
+        installer.config.get("PROWLARR_ENABLED", True)
+        and installer.config.get("PROWLARR_MODE") == "external"
         and (installer.install_path / "podman-compose.yml").exists()
     ):
         register_external_prowlarr(installer.config)
@@ -76,8 +77,8 @@ def install() -> None:
 
 @app.command(help="Register or update local apps in external Prowlarr.")
 def sync_prowlarr() -> None:
-    if settings.get("PROWLARR_MODE") != "external":
-        typer.echo("NYAMS is configured with local Prowlarr. Choose external mode during install.")
+    if not settings.get("PROWLARR_ENABLED", True) or settings.get("PROWLARR_MODE") != "external":
+        typer.echo("Enable external Prowlarr in `nyams install` before syncing applications.")
         raise typer.Exit(code=1)
     register_external_prowlarr(settings)
 

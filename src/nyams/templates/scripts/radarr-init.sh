@@ -69,6 +69,7 @@ echo "Starting Radarr initialization..."
 
   sleep 1
 
+  if [ "${QBITTORRENT_LOCAL_ENABLED:-true}" = "true" ]; then
   # B. Setup qBittorrent Download Client
   QBIT_HOST=${QBITTORRENT_HOST:-"qbittorrent"}
   curl -s -X POST "http://localhost:$PORT/api/v3/downloadclient?apikey=$API_KEY" \
@@ -85,6 +86,7 @@ echo "Starting Radarr initialization..."
                 {"name": "password", "value": "changeme"}
             ]
         }'
+  fi
 
   echo "Radarr Zero-Config Complete!"
 ) &

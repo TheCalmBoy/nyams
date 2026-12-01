@@ -12,6 +12,8 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 
 - Install and manage the stack through Podman Compose.
 - Choose one media server during setup: Jellyfin, Emby, Plex, or Silo.
+- Toggle each stack service on or off, and choose local or existing instances for supported apps.
+- Optionally add Seerr, Unpackerr, or Recyclarr from the setup page.
 - Use local or existing instances for the media server, Arr apps, download clients, Bazarr, and FlareSolverr.
 - Add companion containers with a Compose `services:` block in the setup wizard.
 - Route qBittorrent, and optionally Prowlarr, through Gluetun.
@@ -85,7 +87,13 @@ NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly
 
 ### Existing services and extra containers
 
-The setup wizard lets you choose a local or existing instance for the media server, Sonarr, Radarr, Lidarr, qBittorrent, SABnzbd, Bazarr, FlareSolverr, and Prowlarr. External instances are not added to the local Compose file; enter their URL and credentials where applicable. Services that normally configure one another may need their connection settings completed in the service web interface when they are hosted externally.
+The setup wizard lets you turn stack services on or off, then choose a local or existing instance for the media server, Sonarr, Radarr, Lidarr, qBittorrent, SABnzbd, Bazarr, FlareSolverr, and Prowlarr. The media server, Sonarr, Radarr, Prowlarr, and qBittorrent start enabled; Lidarr, Bazarr, SABnzbd, and FlareSolverr are optional and start disabled. Seerr, Unpackerr, and Recyclarr also start disabled. External instances are not added to the local Compose file; enter their URL and credentials where applicable. Services that normally configure one another may need their connection settings completed in the service web interface when they are hosted externally.
+
+The optional additions serve different needs:
+
+- **Seerr (formerly Jellyseerr)** gives people a searchable page to request movies and shows. Connect it to a media server and Sonarr/Radarr during its first-run setup.
+- **Unpackerr** extracts archived downloads (such as RAR or 7z) so the Arr apps can import them. It must be able to see the same download files at matching container paths.
+- **Recyclarr** syncs recommended quality profiles and release-format rules from TRaSH Guides into Sonarr/Radarr. It helps those apps decide which releases to prefer; it does not find or download media. Syncs can change Arr settings, so it is optional and requires its own configuration.
 
 Use the **Additional containers** box to add services alongside the default NYAMS stack. Paste a Compose `services:` mapping with an `image` for each service. Keep secrets in the protected `.env` file and reference them as environment variables from the Compose block. NYAMS stores the add-on block in `custom-services.yml` and merges it into generated Compose configuration.
 
