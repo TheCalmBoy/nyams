@@ -31,6 +31,8 @@ class Installer:
         # Use the global settings but keep a local reference we can modify during run()
         # before saving back to .env
         self.config: dict[str, Any] = settings.copy()
+        self.custom_services_yaml = ""
+        self.custom_services: dict[str, Any] = {}
 
     @staticmethod
     def dashboard_host(value: str) -> str:
@@ -90,6 +92,29 @@ class Installer:
         if media_service not in {"jellyfin", "emby", "plex", "silo"}:
             raise ValueError("Choose Jellyfin, Emby, Plex, or Silo")
         self.config["MEDIA_SERVICE"] = media_service
+        mode_keys = {
+            "MEDIA_SERVER": ("MEDIA_SERVER_MODE", "MEDIA_SERVER_EXTERNAL_URL", ()),
+            "SONARR": ("SONARR_MODE", "SONARR_EXTERNAL_URL", ("SONARR_EXTERNAL_API_KEY",)),
+            "RADARR": ("RADARR_MODE", "RADARR_EXTERNAL_URL", ("RADARR_EXTERNAL_API_KEY",)),
+            "LIDARR": ("LIDARR_MODE", "LIDARR_EXTERNAL_URL", ("LIDARR_EXTERNAL_API_KEY",)),
+            "BAZARR": ("BAZARR_MODE", "BAZARR_EXTERNAL_URL", ("BAZARR_EXTERNAL_API_KEY",)),
+            "QBITTORRENT": ("QBITTORRENT_MODE", "QBITTORRENT_EXTERNAL_URL", ("QBITTORRENT_EXTERNAL_USERNAME", "QBITTORRENT_EXTERNAL_PASSWORD")),
+            "SABNZBD": ("SABNZBD_MODE", "SABNZBD_EXTERNAL_URL", ("SABNZBD_API_KEY",)),
+            "FLARESOLVERR": ("FLARESOLVERR_MODE", "FLARESOLVERR_EXTERNAL_URL", ()),
+        }
+        for mode_name, (mode_key, url_key, credential_keys) in mode_keys.items():
+            mode = str(submitted.get(mode_key, "local")).strip().lower()
+            if mode not in {"local", "external"}:
+                raise ValueError(f"Choose local or external for {mode_name.title()}")
+            self.config[mode_key] = mode
+            self.config[url_key] = str(submitted.get(url_key, "")).strip()
+            for credential_key in credential_keys:
+                value = str(submitted.get(credential_key, "")).strip()
+                if value:
+                    self.config[credential_key] = value
+
+        self.custom_services_yaml = str(submitted.get("CUSTOM_SERVICES_YAML", ""))
+        self.custom_services = submitted.get("CUSTOM_SERVICES", {})
         if self.is_windows:
             self.config["MEDIA_DIRECTORY"] = INSTALL_PATH / "media"
         else:
@@ -124,6 +149,9 @@ class Installer:
 
         dashboard_enabled = self.form_bool(submitted.get("DASHBOARD_ENABLED", False))
         self.config["DASHBOARD_ENABLED"] = dashboard_enabled
+        self.config["WATCHTOWER_ENABLED"] = self.form_bool(
+            submitted.get("WATCHTOWER_ENABLED", True)
+        )
         if dashboard_enabled:
             server = self.dashboard_host(str(submitted.get("DASHBOARD_SERVER", "localhost")))
             self.config["DASHBOARD_SERVER"] = server
@@ -495,10 +523,23 @@ class Installer:
         browser_config["VPN_PASSWORD"] = ""
         browser_config["WIREGUARD_PRIVATE_KEY"] = ""
         browser_config["SILO_SECRET_KEY"] = ""
+        for secret_name in (
+            "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
+            "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
+        ):
+            browser_config[secret_name] = ""
+        browser_config["CUSTOM_SERVICES_YAML"] = ""
+        custom_services_path = self.install_path / "custom-services.yml"
+        if custom_services_path.exists():
+            self.custom_services_yaml = custom_services_path.read_text(encoding="utf-8")
+            browser_config["CUSTOM_SERVICES_YAML"] = self.custom_services_yaml
+        saved_secret_names = [
+            "EXTERNAL_PROWLARR_API_KEY", "VPN_PASSWORD", "WIREGUARD_PRIVATE_KEY",
+            "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
+            "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
+        ]
         browser_config["_saved_secrets"] = {
-            "EXTERNAL_PROWLARR_API_KEY": bool(self.config.get("EXTERNAL_PROWLARR_API_KEY")),
-            "VPN_PASSWORD": bool(self.config.get("VPN_PASSWORD")),
-            "WIREGUARD_PRIVATE_KEY": bool(self.config.get("WIREGUARD_PRIVATE_KEY")),
+            name: bool(self.config.get(name)) for name in saved_secret_names
         }
         submitted = run_setup_wizard(browser_config)
         if submitted is None:
@@ -581,8 +622,23 @@ class Installer:
                 with template_path.open("r") as f:
                     compose_data = yaml.safe_load(f)
 
+                selected_media = (
+                    self.config["MEDIA_SERVICE"]
+                    if self.config.get("MEDIA_SERVER_MODE", "local") == "local"
+                    else None
+                )
                 for service in ["jellyfin", "emby", "plex", "silo"]:
-                    if service != self.config["MEDIA_SERVICE"]:
+                    if service != selected_media:
+                        compose_data["services"].pop(service, None)
+
+                mode_services = {
+                    "sonarr": "SONARR_MODE", "radarr": "RADARR_MODE",
+                    "lidarr": "LIDARR_MODE", "bazarr": "BAZARR_MODE",
+                    "qbittorrent": "QBITTORRENT_MODE", "sabnzbd": "SABNZBD_MODE",
+                    "flaresolverr": "FLARESOLVERR_MODE",
+                }
+                for service, mode_key in mode_services.items():
+                    if self.config.get(mode_key, "local") == "external":
                         compose_data["services"].pop(service, None)
 
                 containers_to_remove: list[str] = []
@@ -592,7 +648,7 @@ class Installer:
                     if name in previous_services
                 }
                 for old_service in old_media_services:
-                    if old_service != self.config["MEDIA_SERVICE"]:
+                    if old_service != selected_media:
                         containers_to_remove.append(
                             previous_services[old_service].get("container_name", old_service)
                         )
@@ -604,6 +660,13 @@ class Installer:
                             previous_services["homepage"].get("container_name", "homepage")
                         )
 
+                if not self.config.get("WATCHTOWER_ENABLED", True):
+                    compose_data["services"].pop("watchtower", None)
+                    if "watchtower" in previous_services:
+                        containers_to_remove.append(
+                            previous_services["watchtower"].get("container_name", "watchtower")
+                        )
+
                 if self.config["PROWLARR_MODE"] == "external":
                     compose_data["services"].pop("prowlarr", None)
                     compose_data["services"].pop("flaresolverr", None)
@@ -612,6 +675,12 @@ class Installer:
                             containers_to_remove.append(
                                 previous_services[service].get("container_name", service)
                             )
+
+                for service, mode_key in mode_services.items():
+                    if self.config.get(mode_key, "local") == "external" and service in previous_services:
+                        containers_to_remove.append(
+                            previous_services[service].get("container_name", service)
+                        )
 
                 if not self.config["USE_VPN"] and "gluetun" in previous_services:
                     containers_to_remove.append(
@@ -672,6 +741,11 @@ class Installer:
                     if "gluetun" in compose_data.get("services", {}):
                         del compose_data["services"]["gluetun"]
 
+                for service_name, service_config in self.custom_services.items():
+                    if service_name in compose_data["services"]:
+                        raise ValueError(f"Custom service name collides with NYAMS service: {service_name}")
+                    compose_data["services"][service_name] = service_config
+
                 # 3. Add initialization scripts
                 scripts_dir: Any = files("nyams.templates").joinpath("scripts")
                 target_scripts_base: Path = self.install_path / "scripts"
@@ -700,6 +774,14 @@ class Installer:
 
                 with open(self.install_path / "podman-compose.yml", "w") as f:
                     yaml.dump(compose_data, f, sort_keys=False)
+
+                custom_services_path = self.install_path / "custom-services.yml"
+                if self.custom_services_yaml:
+                    custom_services_path.write_text(self.custom_services_yaml, encoding="utf-8")
+                    if self.is_linux:
+                        custom_services_path.chmod(0o600)
+                elif custom_services_path.exists():
+                    custom_services_path.unlink()
 
                 if self.config["DASHBOARD_ENABLED"]:
                     self.write_homepage_config(compose_data)
@@ -793,12 +875,22 @@ class Installer:
 
         bookmarks_file = homepage_path / "bookmarks.yaml"
         if not bookmarks_file.exists():
-            external_url = self.config.get("EXTERNAL_PROWLARR_URL", "")
-            bookmarks = (
-                [{"External services": [{"Prowlarr": {"href": external_url, "icon": "prowlarr.png"}}]}]
-                if external_url
-                else []
-            )
+            external_links = []
+            service_links = [
+                ("Prowlarr", self.config.get("EXTERNAL_PROWLARR_URL", ""), "prowlarr.png"),
+                ("Media server", self.config.get("MEDIA_SERVER_EXTERNAL_URL", ""), "jellyfin.png"),
+                ("Sonarr", self.config.get("SONARR_EXTERNAL_URL", ""), "sonarr.png"),
+                ("Radarr", self.config.get("RADARR_EXTERNAL_URL", ""), "radarr.png"),
+                ("Lidarr", self.config.get("LIDARR_EXTERNAL_URL", ""), "lidarr.png"),
+                ("Bazarr", self.config.get("BAZARR_EXTERNAL_URL", ""), "bazarr.png"),
+                ("qBittorrent", self.config.get("QBITTORRENT_EXTERNAL_URL", ""), "qbittorrent.png"),
+                ("SABnzbd", self.config.get("SABNZBD_EXTERNAL_URL", ""), "sabnzbd.png"),
+                ("FlareSolverr", self.config.get("FLARESOLVERR_EXTERNAL_URL", ""), "flaresolverr.png"),
+            ]
+            for title, href, icon in service_links:
+                if href:
+                    external_links.append({title: {"href": href, "icon": icon}})
+            bookmarks = [{"External services": external_links}] if external_links else []
             bookmarks_file.write_text(yaml.safe_dump(bookmarks, sort_keys=False))
 
         settings_file = homepage_path / "settings.yaml"

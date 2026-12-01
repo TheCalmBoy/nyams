@@ -81,7 +81,38 @@
     </section>
 
     <section>
-      <div class="section-head"><span class="number">3</span><div><h2>Indexer manager</h2><p>Use a local Prowlarr container or connect an instance you already run.</p></div></div>
+      <div class="section-head"><span class="number">3</span><div><h2>Use local or existing services</h2><p>Each app can run in NYAMS or connect to an instance you already host.</p></div></div>
+      <p class="note">External services need a reachable URL. Local companion apps may need service URLs and API keys to connect to them; see the integration notes in each section.</p>
+      <div class="grid">
+        <div class="wide"><label for="MEDIA_SERVER_MODE">Media server placement</label><select id="MEDIA_SERVER_MODE" name="MEDIA_SERVER_MODE"><option value="local" {{MEDIA_SERVER_MODE_LOCAL_SELECTED}}>Run the selected media server with NYAMS</option><option value="external" {{MEDIA_SERVER_MODE_EXTERNAL_SELECTED}}>Use an existing media server</option></select></div>
+        <div id="MEDIA_SERVER_EXTERNAL_PANEL" class="conditional wide" hidden><label for="MEDIA_SERVER_EXTERNAL_URL">Existing media server URL</label><input id="MEDIA_SERVER_EXTERNAL_URL" name="MEDIA_SERVER_EXTERNAL_URL" type="url" value="{{MEDIA_SERVER_EXTERNAL_URL}}" placeholder="https://media.example.com"><span class="field-error" data-error-for="MEDIA_SERVER_EXTERNAL_URL"></span></div>
+
+        <div><label for="SONARR_MODE">Sonarr</label><select id="SONARR_MODE" name="SONARR_MODE"><option value="local" {{SONARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{SONARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div id="SONARR_PANEL" class="conditional" hidden><label for="SONARR_EXTERNAL_URL">Sonarr URL</label><input id="SONARR_EXTERNAL_URL" name="SONARR_EXTERNAL_URL" type="url" value="{{SONARR_EXTERNAL_URL}}" placeholder="https://sonarr.example.com"><span class="field-error" data-error-for="SONARR_EXTERNAL_URL"></span><label for="SONARR_EXTERNAL_API_KEY">Sonarr API key</label><input id="SONARR_EXTERNAL_API_KEY" name="SONARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{SONARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="SONARR_EXTERNAL_API_KEY"></span></div>
+
+        <div><label for="RADARR_MODE">Radarr</label><select id="RADARR_MODE" name="RADARR_MODE"><option value="local" {{RADARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{RADARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div id="RADARR_PANEL" class="conditional" hidden><label for="RADARR_EXTERNAL_URL">Radarr URL</label><input id="RADARR_EXTERNAL_URL" name="RADARR_EXTERNAL_URL" type="url" value="{{RADARR_EXTERNAL_URL}}" placeholder="https://radarr.example.com"><span class="field-error" data-error-for="RADARR_EXTERNAL_URL"></span><label for="RADARR_EXTERNAL_API_KEY">Radarr API key</label><input id="RADARR_EXTERNAL_API_KEY" name="RADARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{RADARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="RADARR_EXTERNAL_API_KEY"></span></div>
+
+        <div><label for="LIDARR_MODE">Lidarr</label><select id="LIDARR_MODE" name="LIDARR_MODE"><option value="local" {{LIDARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{LIDARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div id="LIDARR_PANEL" class="conditional" hidden><label for="LIDARR_EXTERNAL_URL">Lidarr URL</label><input id="LIDARR_EXTERNAL_URL" name="LIDARR_EXTERNAL_URL" type="url" value="{{LIDARR_EXTERNAL_URL}}" placeholder="https://lidarr.example.com"><span class="field-error" data-error-for="LIDARR_EXTERNAL_URL"></span><label for="LIDARR_EXTERNAL_API_KEY">Lidarr API key</label><input id="LIDARR_EXTERNAL_API_KEY" name="LIDARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{LIDARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="LIDARR_EXTERNAL_API_KEY"></span></div>
+
+        <div><label for="BAZARR_MODE">Bazarr</label><select id="BAZARR_MODE" name="BAZARR_MODE"><option value="local" {{BAZARR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{BAZARR_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div id="BAZARR_PANEL" class="conditional" hidden><label for="BAZARR_EXTERNAL_URL">Bazarr URL</label><input id="BAZARR_EXTERNAL_URL" name="BAZARR_EXTERNAL_URL" type="url" value="{{BAZARR_EXTERNAL_URL}}" placeholder="https://bazarr.example.com"><span class="field-error" data-error-for="BAZARR_EXTERNAL_URL"></span><label for="BAZARR_EXTERNAL_API_KEY">Bazarr API key</label><input id="BAZARR_EXTERNAL_API_KEY" name="BAZARR_EXTERNAL_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{BAZARR_EXTERNAL_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="BAZARR_EXTERNAL_API_KEY"></span></div>
+
+        <div><label for="QBITTORRENT_MODE">qBittorrent</label><select id="QBITTORRENT_MODE" name="QBITTORRENT_MODE"><option value="local" {{QBITTORRENT_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{QBITTORRENT_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div id="QBITTORRENT_PANEL" class="conditional" hidden><label for="QBITTORRENT_EXTERNAL_URL">qBittorrent URL</label><input id="QBITTORRENT_EXTERNAL_URL" name="QBITTORRENT_EXTERNAL_URL" type="url" value="{{QBITTORRENT_EXTERNAL_URL}}" placeholder="http://download-host:8081"><span class="field-error" data-error-for="QBITTORRENT_EXTERNAL_URL"></span><label for="QBITTORRENT_EXTERNAL_USERNAME">Username</label><input id="QBITTORRENT_EXTERNAL_USERNAME" name="QBITTORRENT_EXTERNAL_USERNAME" value="{{QBITTORRENT_EXTERNAL_USERNAME}}"><span class="field-error" data-error-for="QBITTORRENT_EXTERNAL_USERNAME"></span><label for="QBITTORRENT_EXTERNAL_PASSWORD">Password</label><input id="QBITTORRENT_EXTERNAL_PASSWORD" name="QBITTORRENT_EXTERNAL_PASSWORD" type="password" autocomplete="new-password"><span class="hint">{{QBITTORRENT_EXTERNAL_PASSWORD_SAVED_NOTE}}</span><span class="field-error" data-error-for="QBITTORRENT_EXTERNAL_PASSWORD"></span></div>
+
+        <div><label for="SABNZBD_MODE">SABnzbd</label><select id="SABNZBD_MODE" name="SABNZBD_MODE"><option value="local" {{SABNZBD_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{SABNZBD_MODE_EXTERNAL_SELECTED}}>Use existing</option></select></div>
+        <div id="SABNZBD_PANEL" class="conditional" hidden><label for="SABNZBD_EXTERNAL_URL">SABnzbd URL</label><input id="SABNZBD_EXTERNAL_URL" name="SABNZBD_EXTERNAL_URL" type="url" value="{{SABNZBD_EXTERNAL_URL}}" placeholder="https://sabnzbd.example.com"><span class="field-error" data-error-for="SABNZBD_EXTERNAL_URL"></span><label for="SABNZBD_API_KEY">SABnzbd API key</label><input id="SABNZBD_API_KEY" name="SABNZBD_API_KEY" type="password" autocomplete="new-password"><span class="hint">{{SABNZBD_API_KEY_SAVED_NOTE}}</span><span class="field-error" data-error-for="SABNZBD_API_KEY"></span></div>
+
+        <div class="wide"><label for="FLARESOLVERR_MODE">FlareSolverr</label><select id="FLARESOLVERR_MODE" name="FLARESOLVERR_MODE"><option value="local" {{FLARESOLVERR_MODE_LOCAL_SELECTED}}>Run locally</option><option value="external" {{FLARESOLVERR_MODE_EXTERNAL_SELECTED}}>Use existing or skip local container</option></select></div>
+        <div id="FLARESOLVERR_PANEL" class="conditional wide" hidden><label for="FLARESOLVERR_EXTERNAL_URL">FlareSolverr URL reachable from Prowlarr</label><input id="FLARESOLVERR_EXTERNAL_URL" name="FLARESOLVERR_EXTERNAL_URL" type="url" value="{{FLARESOLVERR_EXTERNAL_URL}}" placeholder="https://flaresolverr.example.com"><span class="field-error" data-error-for="FLARESOLVERR_EXTERNAL_URL"></span></div>
+      </div>
+      <p class="hint">External apps need network access between related services. NYAMS will skip their local containers; local integrations may need manual setup if their API format differs.</p>
+    </section>
+
+    <section>
+      <div class="section-head"><span class="number">4</span><div><h2>Indexer manager</h2><p>Use a local Prowlarr container or connect an instance you already run.</p></div></div>
       <div class="choice-row">
         <label class="choice"><input type="radio" name="PROWLARR_MODE" value="local" {{PROWLARR_LOCAL_CHECKED}}><span><b>Run Prowlarr with NYAMS</b><small>NYAMS installs and configures a local instance.</small></span></label>
         <label class="choice"><input type="radio" name="PROWLARR_MODE" value="external" {{PROWLARR_EXTERNAL_CHECKED}}><span><b>Use an existing Prowlarr</b><small>Connect to a remote or separately hosted instance.</small></span></label>
@@ -102,13 +133,13 @@
     </section>
 
     <section>
-      <div class="section-head"><span class="number">4</span><div><h2>Homepage dashboard</h2><p>Optional one-page set of links to the services in your stack.</p></div></div>
+      <div class="section-head"><span class="number">5</span><div><h2>Homepage dashboard</h2><p>Optional one-page set of links to the services in your stack.</p></div></div>
       <label class="checkline"><input id="DASHBOARD_ENABLED" name="DASHBOARD_ENABLED" type="checkbox" {{DASHBOARD_ENABLED_CHECKED}}> Install Homepage on port 3000</label>
       <div id="dashboard-host" class="conditional" hidden style="margin-top:14px"><label for="DASHBOARD_SERVER">Name or IP you use to open NYAMS</label><input id="DASHBOARD_SERVER" name="DASHBOARD_SERVER" value="{{DASHBOARD_SERVER}}" placeholder="localhost or 192.168.1.20"><span class="field-error" data-error-for="DASHBOARD_SERVER"></span></div>
     </section>
 
     <section>
-      <div class="section-head"><span class="number">5</span><div><h2>VPN routing</h2><p>Optionally route qBittorrent through Gluetun.</p></div></div>
+      <div class="section-head"><span class="number">6</span><div><h2>VPN routing</h2><p>Optionally route qBittorrent through Gluetun.</p></div></div>
       <label class="checkline"><input id="USE_VPN" name="USE_VPN" type="checkbox" {{USE_VPN_CHECKED}}> Route qBittorrent through a VPN</label>
       <div id="vpn-settings" class="conditional subpanel" hidden>
         <div class="grid">
@@ -121,6 +152,19 @@
         <label class="checkline" style="margin-top:16px"><input id="VPN_PORT_FORWARDING" name="VPN_PORT_FORWARDING" type="checkbox" {{VPN_PORT_FORWARDING_CHECKED}}> Enable VPN port forwarding</label>
         <div id="port-forwarding-provider" class="conditional" hidden style="margin-top:12px"><label for="VPN_PORT_FORWARDING_PROVIDER">Port-forwarding provider</label><input id="VPN_PORT_FORWARDING_PROVIDER" name="VPN_PORT_FORWARDING_PROVIDER" value="{{VPN_PORT_FORWARDING_PROVIDER}}"><span class="field-error" data-error-for="VPN_PORT_FORWARDING_PROVIDER"></span></div>
       </div>
+    </section>
+
+    <section>
+      <div class="section-head"><span class="number">7</span><div><h2>Maintenance</h2><p>Watchtower can check for and apply container updates.</p></div></div>
+      <label class="checkline"><input id="WATCHTOWER_ENABLED" name="WATCHTOWER_ENABLED" type="checkbox" {{WATCHTOWER_ENABLED_CHECKED}}> Run Watchtower locally</label>
+    </section>
+
+    <section>
+      <div class="section-head"><span class="number">8</span><div><h2>Additional containers</h2><p>Add other services next to the default NYAMS stack.</p></div></div>
+      <label for="CUSTOM_SERVICES_YAML">Compose services</label>
+      <textarea id="CUSTOM_SERVICES_YAML" name="CUSTOM_SERVICES_YAML" rows="10" spellcheck="false" placeholder="services:&#10;  jellyseerr:&#10;    image: fallenbagel/jellyseerr:latest&#10;    ports:&#10;      - 5055:5055&#10;    volumes:&#10;      - ./config/jellyseerr:/app/config&#10;    restart: unless-stopped">{{CUSTOM_SERVICES_YAML}}</textarea>
+      <span class="hint">Paste a Compose <code>services:</code> block. Use a unique service name and an image. Keep credentials in NYAMS’s <code>.env</code> and reference them as <code>${NAME}</code>; don’t paste secret values here. NYAMS rejects elevated privileges, host networking, devices, and capability additions.</span>
+      <span class="field-error" data-error-for="CUSTOM_SERVICES_YAML"></span>
     </section>
 
     <div id="form-status" role="status" aria-live="polite"></div>
@@ -143,8 +187,25 @@
   const externalApiKeyRequired = externalApiKey.required;
   const sonarrUrl = document.getElementById('SONARR_PROWLARR_URL');
   const csrf = '{{CSRF_TOKEN}}';
+  const serviceModes = [
+    ['MEDIA_SERVER_MODE','MEDIA_SERVER_EXTERNAL_PANEL','MEDIA_SERVER_EXTERNAL_URL'],
+    ['SONARR_MODE','SONARR_PANEL','SONARR_EXTERNAL_URL'],
+    ['RADARR_MODE','RADARR_PANEL','RADARR_EXTERNAL_URL'],
+    ['LIDARR_MODE','LIDARR_PANEL','LIDARR_EXTERNAL_URL'],
+    ['BAZARR_MODE','BAZARR_PANEL','BAZARR_EXTERNAL_URL'],
+    ['QBITTORRENT_MODE','QBITTORRENT_PANEL','QBITTORRENT_EXTERNAL_URL'],
+    ['SABNZBD_MODE','SABNZBD_PANEL','SABNZBD_EXTERNAL_URL'],
+    ['FLARESOLVERR_MODE','FLARESOLVERR_PANEL','FLARESOLVERR_EXTERNAL_URL']
+  ];
   function selectedMode() { return form.querySelector('input[name="PROWLARR_MODE"]:checked')?.value || 'local'; }
   function updateVisibility() {
+    for (const [modeName, panelId, urlName] of serviceModes) {
+      const external = document.getElementById(modeName).value === 'external';
+      const panel = document.getElementById(panelId);
+      panel.hidden = !external;
+      panel.querySelectorAll('input').forEach(field => { field.disabled = !external; });
+      document.getElementById(urlName).required = external;
+    }
     const external = selectedMode() === 'external';
     prowlarrPanel.hidden = !external;
     prowlarrPanel.querySelectorAll('input').forEach(field => { field.disabled = !external; });

@@ -12,6 +12,8 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 
 - Install and manage the stack through Podman Compose.
 - Choose one media server during setup: Jellyfin, Emby, Plex, or Silo.
+- Use local or existing instances for the media server, Arr apps, download clients, Bazarr, and FlareSolverr.
+- Add companion containers with a Compose `services:` block in the setup wizard.
 - Route qBittorrent, and optionally Prowlarr, through Gluetun.
 - Configure WireGuard or OpenVPN settings for Gluetun.
 - Generate per-install API keys and configure service integrations.
@@ -81,6 +83,12 @@ The installer asks for your user and group IDs, timezone, media server, media di
 
 NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly selects its generated `podman-compose.yml` and project name. This keeps the CLI attached to Podman even when Docker Compose is also installed.
 
+### Existing services and extra containers
+
+The setup wizard lets you choose a local or existing instance for the media server, Sonarr, Radarr, Lidarr, qBittorrent, SABnzbd, Bazarr, FlareSolverr, and Prowlarr. External instances are not added to the local Compose file; enter their URL and credentials where applicable. Services that normally configure one another may need their connection settings completed in the service web interface when they are hosted externally.
+
+Use the **Additional containers** box to add services alongside the default NYAMS stack. Paste a Compose `services:` mapping with an `image` for each service. Keep secrets in the protected `.env` file and reference them as environment variables from the Compose block. NYAMS stores the add-on block in `custom-services.yml` and merges it into generated Compose configuration.
+
 ### External Prowlarr
 
 During setup, choose a local Prowlarr container or an existing external instance. In external mode NYAMS skips its local Prowlarr and FlareSolverr containers and registers Sonarr, Radarr, and Lidarr with the remote Prowlarr using its URL and API key. Sonarr is required for automatic app registration; Radarr and Lidarr are optional. Remote FlareSolverr and Prowlarr's own qBittorrent download-client workflow are not provisioned automatically; configure those on the remote Prowlarr if you use them. The *Arr apps can still send downloads to NYAMS's qBittorrent directly.
@@ -89,7 +97,7 @@ Prowlarr must reach Sonarr, Radarr, and Lidarr at the app URLs entered during se
 
 ### Homepage dashboard
 
-The installer can enable Homepage on port `3000`. It contains links only and does not use the Podman API socket. NYAMS generates links for the selected local services and adds the external Prowlarr URL when configured. Add other external links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`). Set the dashboard host allowlist when accessing it with a LAN hostname or address; do not expose the dashboard directly to the public internet without authentication and TLS.
+The installer can enable Homepage on port `3000`. It contains links only and does not use the Podman API socket. NYAMS generates links for selected local services and any external service URLs entered in setup. Add other links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`). Set the dashboard host allowlist when accessing it with a LAN hostname or address; do not expose the dashboard directly to the public internet without authentication and TLS.
 
 ### Silo
 

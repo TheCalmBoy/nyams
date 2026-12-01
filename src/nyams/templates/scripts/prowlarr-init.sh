@@ -4,6 +4,7 @@
 CONFIG_FILE="/config/config.xml"
 API_KEY=${API_KEY:-"nyams-secret-key-123"}
 PORT=9696
+FLARESOLVERR_URL=${FLARESOLVERR_URL:-"http://flaresolverr:8191"}
 
 echo "Starting Prowlarr initialization..."
 
@@ -158,7 +159,7 @@ echo "Starting Prowlarr initialization..."
 
   # Wait for FlareSolverr to be up (up to 2 minutes)
   RETRY_COUNT=0
-  until [ "$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:8191")" == "200" ] || [ $RETRY_COUNT -eq $MAX_RETRIES ]; do
+  until [ "$(curl -s -o /dev/null -w "%{http_code}" "$FLARESOLVERR_URL")" == "200" ] || [ $RETRY_COUNT -eq $MAX_RETRIES ]; do
     sleep 5
     RETRY_COUNT=$((RETRY_COUNT + 1))
   done
@@ -172,7 +173,7 @@ echo "Starting Prowlarr initialization..."
             "configContract": "FlareSolverrSettings",
             "tags": ['"$TAG_ID"'],
             "fields": [
-                {"name": "host", "value": "http://flaresolverr:8191"}
+                {"name": "host", "value": "'"$FLARESOLVERR_URL"'"}
             ]
         }'
 

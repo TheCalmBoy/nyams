@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import secrets
 import threading
 import webbrowser
@@ -13,12 +14,34 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
+
 
 SECRET_FIELDS = (
     "EXTERNAL_PROWLARR_API_KEY",
+    "SONARR_EXTERNAL_API_KEY",
+    "RADARR_EXTERNAL_API_KEY",
+    "LIDARR_EXTERNAL_API_KEY",
+    "BAZARR_EXTERNAL_API_KEY",
+    "QBITTORRENT_EXTERNAL_PASSWORD",
+    "SABNZBD_API_KEY",
     "VPN_PASSWORD",
     "WIREGUARD_PRIVATE_KEY",
 )
+SERVICE_MODES = {
+    "MEDIA_SERVER": ("MEDIA_SERVER_MODE", "MEDIA_SERVER_EXTERNAL_URL", ()),
+    "SONARR": ("SONARR_MODE", "SONARR_EXTERNAL_URL", ("SONARR_EXTERNAL_API_KEY",)),
+    "RADARR": ("RADARR_MODE", "RADARR_EXTERNAL_URL", ("RADARR_EXTERNAL_API_KEY",)),
+    "LIDARR": ("LIDARR_MODE", "LIDARR_EXTERNAL_URL", ("LIDARR_EXTERNAL_API_KEY",)),
+    "BAZARR": ("BAZARR_MODE", "BAZARR_EXTERNAL_URL", ("BAZARR_EXTERNAL_API_KEY",)),
+    "QBITTORRENT": (
+        "QBITTORRENT_MODE",
+        "QBITTORRENT_EXTERNAL_URL",
+        ("QBITTORRENT_EXTERNAL_USERNAME", "QBITTORRENT_EXTERNAL_PASSWORD"),
+    ),
+    "SABNZBD": ("SABNZBD_MODE", "SABNZBD_EXTERNAL_URL", ("SABNZBD_API_KEY",)),
+    "FLARESOLVERR": ("FLARESOLVERR_MODE", "FLARESOLVERR_EXTERNAL_URL", ()),
+}
 MAX_REQUEST_BYTES = 32 * 1024
 
 _FORM_DEFAULTS: dict[str, Any] = {
@@ -27,12 +50,30 @@ _FORM_DEFAULTS: dict[str, Any] = {
     "TZ": "UTC",
     "MEDIA_DIRECTORY": str(Path.home() / "media" / "nyams"),
     "MEDIA_SERVICE": "jellyfin",
+    "MEDIA_SERVER_MODE": "local",
+    "MEDIA_SERVER_EXTERNAL_URL": "",
+    "SONARR_MODE": "local",
+    "SONARR_EXTERNAL_URL": "",
+    "RADARR_MODE": "local",
+    "RADARR_EXTERNAL_URL": "",
+    "LIDARR_MODE": "local",
+    "LIDARR_EXTERNAL_URL": "",
+    "BAZARR_MODE": "local",
+    "BAZARR_EXTERNAL_URL": "",
+    "QBITTORRENT_MODE": "local",
+    "QBITTORRENT_EXTERNAL_URL": "",
+    "QBITTORRENT_EXTERNAL_USERNAME": "",
+    "SABNZBD_MODE": "local",
+    "SABNZBD_EXTERNAL_URL": "",
+    "FLARESOLVERR_MODE": "local",
+    "FLARESOLVERR_EXTERNAL_URL": "",
     "PROWLARR_MODE": "local",
     "EXTERNAL_PROWLARR_URL": "",
     "SONARR_PROWLARR_URL": "",
     "RADARR_PROWLARR_URL": "",
     "LIDARR_PROWLARR_URL": "",
     "DASHBOARD_ENABLED": True,
+    "WATCHTOWER_ENABLED": True,
     "DASHBOARD_SERVER": "localhost",
     "USE_VPN": False,
     "VPN_SERVICE": "",
@@ -41,7 +82,15 @@ _FORM_DEFAULTS: dict[str, Any] = {
     "VPN_PORT_FORWARDING": False,
     "VPN_PORT_FORWARDING_PROVIDER": "",
     "USE_PROWLARR_VPN": False,
+    "CUSTOM_SERVICES_YAML": "",
 }
+
+MANAGED_SERVICES = {
+    "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd",
+    "sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr",
+    "gluetun", "homepage", "watchtower",
+}
+FORBIDDEN_CUSTOM_SERVICE_KEYS = {"devices", "cap_add", "privileged"}
 
 
 def _is_checked(value: Any) -> bool:
@@ -133,8 +182,16 @@ def _render_page(
         replacements[f"{{{{PROWLARR_{mode.upper()}_CHECKED}}}}"] = (
             "checked" if values.get("PROWLARR_MODE", "local") == mode else ""
         )
+    for mode_name, _url_name, _credential_names in SERVICE_MODES.values():
+        for mode in ("local", "external"):
+            replacements[f"{{{{{mode_name}_{mode.upper()}_SELECTED}}}}"] = (
+                "selected" if values.get(mode_name, "local") == mode else ""
+            )
     replacements["{{DASHBOARD_ENABLED_CHECKED}}"] = (
         "checked" if _is_checked(values.get("DASHBOARD_ENABLED", True)) else ""
+    )
+    replacements["{{WATCHTOWER_ENABLED_CHECKED}}"] = (
+        "checked" if _is_checked(values.get("WATCHTOWER_ENABLED", True)) else ""
     )
     replacements["{{USE_VPN_CHECKED}}"] = (
         "checked" if _is_checked(values.get("USE_VPN", False)) else ""
@@ -222,6 +279,29 @@ def _validate_submission(
     else:
         values["MEDIA_SERVICE"] = media_service
 
+    for service_name, (mode_name, url_name, credential_names) in SERVICE_MODES.items():
+        mode = text(mode_name, f"{service_name.lower()} mode")
+        if mode not in {"local", "external"}:
+            errors[mode_name] = "Choose local or external."
+            mode = "local"
+        values[mode_name] = mode
+        if mode == "external":
+            url = _valid_http_url(text(url_name, f"{service_name.lower()} URL"))
+            if not url:
+                errors[url_name] = f"Enter a full http:// or https:// URL for external {service_name.title()}."
+            else:
+                values[url_name] = url
+            for credential_name in credential_names:
+                credential = text(credential_name, credential_name.replace("_", " "))
+                if credential:
+                    values[credential_name] = credential
+                elif credential_name in SECRET_FIELDS and not saved_secrets.get(credential_name, False):
+                    errors[credential_name] = f"Enter {credential_name.replace('_', ' ').lower()} for the external service."
+                elif credential_name not in SECRET_FIELDS and not credential:
+                    errors[credential_name] = f"Enter {credential_name.replace('_', ' ').lower()} for the external service."
+        else:
+            values[url_name] = ""
+
     prowlarr_mode = text("PROWLARR_MODE", "Prowlarr mode")
     if prowlarr_mode not in {"local", "external"}:
         errors["PROWLARR_MODE"] = "Choose local or external Prowlarr."
@@ -247,6 +327,8 @@ def _validate_submission(
         for service in ("SONARR", "RADARR", "LIDARR"):
             key = f"{service}_PROWLARR_URL"
             app_url = text(key, f"{service.title()} URL")
+            if not app_url and values.get(f"{service}_MODE") == "external":
+                app_url = str(values.get(f"{service}_EXTERNAL_URL", ""))
             if not app_url:
                 if service == "SONARR":
                     errors[key] = (
@@ -284,9 +366,16 @@ def _validate_submission(
     else:
         values["DASHBOARD_SERVER"] = str(initial.get("DASHBOARD_SERVER", "localhost"))
 
+    values["WATCHTOWER_ENABLED"] = checkbox("WATCHTOWER_ENABLED")
+
     use_vpn = checkbox("USE_VPN")
     values["USE_VPN"] = use_vpn
     if use_vpn:
+        if values.get("QBITTORRENT_MODE") == "external":
+            errors["QBITTORRENT_MODE"] = (
+                "NYAMS can route only its local qBittorrent container through Gluetun. "
+                "Use local qBittorrent or turn off VPN routing."
+            )
         provider = text("VPN_SERVICE", "VPN provider")
         if not provider:
             errors["VPN_SERVICE"] = "Enter your VPN provider."
@@ -345,6 +434,56 @@ def _validate_submission(
                 "USE_PROWLARR_VPN": False,
             }
         )
+
+    custom_yaml = text("CUSTOM_SERVICES_YAML", "additional Compose services")
+    if len(custom_yaml) > 16_000:
+        errors["CUSTOM_SERVICES_YAML"] = "Additional services must be under 16 KB."
+    elif custom_yaml:
+        try:
+            custom_data = yaml.safe_load(custom_yaml)
+        except yaml.YAMLError:
+            custom_data = None
+            errors["CUSTOM_SERVICES_YAML"] = "Enter valid YAML for additional services."
+        if custom_data is not None:
+            services = custom_data.get("services") if isinstance(custom_data, dict) else None
+            if not isinstance(services, dict):
+                errors["CUSTOM_SERVICES_YAML"] = "Use a top-level `services:` mapping."
+            else:
+                for service_name, service in services.items():
+                    if not isinstance(service_name, str) or not service_name.strip():
+                        errors["CUSTOM_SERVICES_YAML"] = "Each additional service needs a name."
+                        break
+                    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", service_name):
+                        errors["CUSTOM_SERVICES_YAML"] = (
+                            f"`{service_name}` is not a valid Compose service name."
+                        )
+                        break
+                    if service_name in MANAGED_SERVICES:
+                        errors["CUSTOM_SERVICES_YAML"] = (
+                            f"`{service_name}` is managed by NYAMS; choose another service name."
+                        )
+                        break
+                    if (
+                        not isinstance(service, dict)
+                        or not isinstance(service.get("image"), str)
+                        or not service["image"].strip()
+                        or "build" in service
+                    ):
+                        errors["CUSTOM_SERVICES_YAML"] = (
+                            f"`{service_name}` needs an `image` value. Custom services must use images, not builds."
+                        )
+                        break
+                    forbidden = FORBIDDEN_CUSTOM_SERVICE_KEYS.intersection(service)
+                    if forbidden or service.get("network_mode") == "host" or service.get("pid") == "host" or service.get("ipc") == "host":
+                        errors["CUSTOM_SERVICES_YAML"] = (
+                            f"`{service_name}` uses a host-level or elevated setting that NYAMS does not allow."
+                        )
+                        break
+                values["CUSTOM_SERVICES"] = services
+                values["CUSTOM_SERVICES_YAML"] = custom_yaml
+    else:
+        values["CUSTOM_SERVICES"] = {}
+        values["CUSTOM_SERVICES_YAML"] = ""
 
     if errors:
         return None, errors

@@ -62,8 +62,12 @@ def register_external_prowlarr(config: dict[str, Any]) -> None:
     registered = 0
     skipped: list[str] = []
     for service_prefix, implementation, contract, api_key_name in EXTERNAL_PROWLARR_APPS:
-        app_url = str(config.get(f"{service_prefix}_PROWLARR_URL", "")).rstrip("/")
-        service_api_key = str(config.get(api_key_name, ""))
+        if config.get(f"{service_prefix}_MODE", "local") == "external":
+            app_url = str(config.get(f"{service_prefix}_EXTERNAL_URL", "")).rstrip("/")
+            service_api_key = str(config.get(f"{service_prefix}_EXTERNAL_API_KEY", ""))
+        else:
+            app_url = str(config.get(f"{service_prefix}_PROWLARR_URL", "")).rstrip("/")
+            service_api_key = str(config.get(api_key_name, ""))
         if not app_url or not service_api_key:
             skipped.append(implementation)
             continue

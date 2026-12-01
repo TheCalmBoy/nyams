@@ -179,6 +179,7 @@ services:
       - SONARR_API_KEY=${SONARR_API_KEY}
       - RADARR_API_KEY=${RADARR_API_KEY}
       - LIDARR_API_KEY=${LIDARR_API_KEY}
+      - FLARESOLVERR_URL=${FLARESOLVERR_EXTERNAL_URL:-http://flaresolverr:8191}
     volumes:
       - ./config/prowlarr:/config
       - ./scripts/prowlarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
