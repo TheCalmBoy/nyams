@@ -19,10 +19,11 @@ from .vpn import check_vpn as vpn_check
 from .utils import backup_data, restore_data
 from .doctor import run_doctor
 from .integrations import configure_external_qbittorrent, register_external_prowlarr
+from .management import serve_dashboard
 
 app: typer.Typer = typer.Typer(
     help="NYAMS - Python Yet Another Media Server CLI",
-    no_args_is_help=True,
+    no_args_is_help=False,
 )
 
 
@@ -57,7 +58,18 @@ def common(
         help="Show version and exit.",
     ),
 ) -> None:
-    pass
+    if ctx.invoked_subcommand is not None or version:
+        return
+
+    compose_file = INSTALL_PATH / "podman-compose.yml"
+    if compose_file.exists():
+        start_containers()
+    else:
+        INSTALL_PATH.mkdir(parents=True, exist_ok=True)
+
+    # First launch opens the dashboard before configuration; later launches
+    # bring the saved stack up and open the same panel.
+    serve_dashboard()
 
 
 @app.command(help="Install and configure NYAMS on your system.")
@@ -74,6 +86,14 @@ def install() -> None:
         and (installer.install_path / "podman-compose.yml").exists()
     ):
         register_external_prowlarr(installer.config)
+
+
+@app.command(help="Open the NYAMS browser dashboard.")
+def dashboard(
+    port: int = typer.Option(8765, "--port", min=0, max=65535, help="Dashboard port; 0 chooses a free port."),
+    open_browser: bool = typer.Option(True, "--open-browser/--no-browser", help="Open the dashboard in your browser."),
+) -> None:
+    serve_dashboard(port=port, open_browser=open_browser)
 
 
 @app.command(help="Register or update local apps in external Prowlarr.")

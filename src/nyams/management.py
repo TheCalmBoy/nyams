@@ -1,0 +1,781 @@
+"""Local NYAMS service-management dashboard and API."""
+
+from __future__ import annotations
+
+import json
+import ipaddress
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import webbrowser
+from queue import Empty, Queue
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import yaml
+
+from .config import INSTALL_PATH, settings
+from .containers import compose_command, get_compose_env, get_install_path
+from .install import Installer
+from .integrations import configure_external_qbittorrent, register_external_prowlarr
+from .wizard import SECRET_FIELDS, _render_page, _secret_status, _validate_submission
+
+
+SERVICE_INFO = {
+    "jellyfin": ("Jellyfin", "Media server", 8096),
+    "emby": ("Emby", "Media server", 8096),
+    "plex": ("Plex", "Media server", 32400),
+    "silo": ("Silo", "Media server", 8090),
+    "sonarr": ("Sonarr", "TV and anime", 8989),
+    "radarr": ("Radarr", "Movies", 7878),
+    "lidarr": ("Lidarr", "Music", 8686),
+    "prowlarr": ("Prowlarr", "Indexer management", 9696),
+    "qbittorrent": ("qBittorrent", "Torrent downloads", 8081),
+    "sabnzbd": ("SABnzbd", "Usenet downloads", 8080),
+    "bazarr": ("Bazarr", "Subtitles", 6767),
+    "flaresolverr": ("FlareSolverr", "Indexer helper", 8191),
+    "homepage": ("Homepage", "Service links", 3000),
+    "watchtower": ("Watchtower", "Container updates", None),
+    "seerr": ("Seerr", "Media requests", 5055),
+    "unpackerr": ("Unpackerr", "Archive extraction", None),
+    "recyclarr": ("Recyclarr", "Quality profile sync", None),
+    "gluetun": ("Gluetun", "VPN gateway", None),
+}
+
+_jobs: dict[str, dict[str, Any]] = {}
+_jobs_lock = threading.Lock()
+_config_lock = threading.RLock()
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nyams-job")
+
+
+def _load_compose() -> dict[str, Any]:
+    path = get_install_path() / "podman-compose.yml"
+    if not path.exists():
+        return {"services": {}}
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {"services": {}}
+
+
+def _run(argv: list[str], timeout: int = 25) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            cwd=get_install_path(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=get_compose_env(),
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+def _append_job_output(job_id: str, chunk: str) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job:
+            job["output"] = (job.get("output", "") + chunk)[-12000:]
+
+
+def _run_job(argv: list[str], job_id: str, timeout: int = 25) -> subprocess.CompletedProcess[str]:
+    """Run a container command while making its output available to the UI."""
+    process = subprocess.Popen(
+        argv,
+        cwd=get_install_path(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=get_compose_env(),
+    )
+    lines: Queue[str | None] = Queue()
+
+    def collect() -> None:
+        assert process.stdout is not None
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=collect, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    output = ""
+    stream_done = False
+    while not stream_done or process.poll() is None:
+        if time.monotonic() >= deadline and process.poll() is None:
+            process.kill()
+            process.wait()
+            raise subprocess.TimeoutExpired(argv, timeout, output=output)
+        try:
+            item = lines.get(timeout=0.2)
+        except Empty:
+            continue
+        if item is None:
+            stream_done = True
+        else:
+            output = (output + item)[-12000:]
+            _append_job_output(job_id, item)
+    reader.join(timeout=1)
+    return subprocess.CompletedProcess(argv, process.returncode or 0, output, "")
+
+
+def _json_lines(raw: str) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(raw or "[]")
+        return value if isinstance(value, list) else [value]
+    except json.JSONDecodeError:
+        values = []
+        for line in raw.splitlines():
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    values.append(item)
+            except json.JSONDecodeError:
+                continue
+        return values
+
+
+def _lan_ipv4() -> str:
+    """Pick a private LAN address, skipping VPN and container interfaces."""
+    excluded = ("lo", "docker", "podman", "virbr", "tun", "tap", "wg", "tailscale", "mihomo")
+    try:
+        result = subprocess.run(
+            ["ip", "-json", "-4", "address", "show", "scope", "global"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        interfaces = json.loads(result.stdout) if result.returncode == 0 else []
+        for interface in interfaces:
+            name = str(interface.get("ifname", "")).casefold()
+            if name.startswith(excluded):
+                continue
+            for address in interface.get("addr_info", []):
+                candidate = str(address.get("local", ""))
+                try:
+                    parsed = ipaddress.ip_address(candidate)
+                except ValueError:
+                    continue
+                if parsed.version == 4 and any(
+                    parsed in network
+                    for network in (
+                        ipaddress.ip_network("10.0.0.0/8"),
+                        ipaddress.ip_network("172.16.0.0/12"),
+                        ipaddress.ip_network("192.168.0.0/16"),
+                    )
+                ):
+                    return str(parsed)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 80))
+            candidate = ipaddress.ip_address(probe.getsockname()[0])
+            if any(candidate in network for network in (
+                ipaddress.ip_network("10.0.0.0/8"),
+                ipaddress.ip_network("172.16.0.0/12"),
+                ipaddress.ip_network("192.168.0.0/16"),
+            )):
+                return str(candidate)
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _published_host_port(service: dict[str, Any]) -> int | None:
+    for entry in service.get("ports", []) or []:
+        published: Any = entry.get("published") if isinstance(entry, dict) else None
+        if published is None and isinstance(entry, (str, int)):
+            parts = str(entry).split(":")
+            if len(parts) >= 2:
+                published = parts[-2].split("/")[0].split("-")[0]
+        try:
+            port = int(published)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
+def _snapshot() -> dict[str, Any]:
+    compose = _load_compose()
+    expected = compose.get("services", {})
+    result = _run([
+        "podman", "ps", "-a", "--filter", "label=io.podman.compose.project=nyams",
+        "--format", "json",
+    ])
+    actual = _json_lines(result.stdout) if result.returncode == 0 else []
+    by_service: dict[str, dict[str, Any]] = {}
+    for container in actual:
+        labels = container.get("Labels") or {}
+        if not isinstance(labels, dict):
+            labels = {}
+        name = labels.get("com.docker.compose.service") or labels.get("io.podman.compose.service")
+        if not name:
+            names = container.get("Names") or container.get("NamesStr") or []
+            name = names[0] if isinstance(names, list) and names else str(names).lstrip("/")
+        by_service[str(name)] = container
+
+    stats_result = _run(["podman", "stats", "--no-stream", "--format", "json"], timeout=15)
+    stats_by_name: dict[str, dict[str, Any]] = {}
+    if stats_result.returncode == 0:
+        for stat in _json_lines(stats_result.stdout):
+            name = stat.get("Name") or stat.get("name")
+            if name:
+                stats_by_name[str(name).lstrip("/")] = stat
+
+    services: list[dict[str, Any]] = []
+    custom_names: dict[str, Any] = {}
+    custom_file = get_install_path() / "custom-services.yml"
+    if custom_file.exists():
+        try:
+            custom_data = yaml.safe_load(custom_file.read_text(encoding="utf-8")) or {}
+            if isinstance(custom_data, dict) and isinstance(custom_data.get("services"), dict):
+                custom_names = custom_data["services"]
+        except (OSError, yaml.YAMLError):
+            custom_names = {}
+    disabled_custom = {
+        item.strip()
+        for item in str(settings.get("CUSTOM_SERVICES_DISABLED", "")).split(",")
+        if item.strip()
+    }
+    service_catalog = dict(SERVICE_INFO)
+    for extra_name in dict.fromkeys([*expected, *custom_names]):
+        if extra_name not in service_catalog:
+            service_catalog[extra_name] = (extra_name.replace("_", " ").title(), "Additional service", None)
+    for name, (title, description, port) in service_catalog.items():
+        service_config = expected.get(name) or custom_names.get(name) or {}
+        if port is None and isinstance(service_config, dict):
+            port = _published_host_port(service_config)
+        enabled_key = f"{name.upper()}_ENABLED"
+        if name in {"jellyfin", "emby", "plex", "silo"}:
+            enabled_key = "MEDIA_SERVER_ENABLED"
+            selected = settings.get("MEDIA_SERVICE", "jellyfin") == name
+            enabled = bool(settings.get(enabled_key, True)) and selected
+            mode = settings.get("MEDIA_SERVER_MODE", "local") if selected else "local"
+            external_url = settings.get("MEDIA_SERVER_EXTERNAL_URL", "") if selected else ""
+        elif name == "prowlarr":
+            enabled = bool(settings.get("PROWLARR_ENABLED", True))
+            mode = settings.get("PROWLARR_MODE", "local")
+            external_url = settings.get("EXTERNAL_PROWLARR_URL", "")
+        elif name == "gluetun":
+            enabled = bool(settings.get("USE_VPN", False))
+            mode = "local"
+            external_url = ""
+        elif name == "homepage":
+            enabled = bool(settings.get("DASHBOARD_ENABLED", True))
+            mode = "local"
+            external_url = ""
+        elif name in SERVICE_INFO:
+            enabled = bool(settings.get(enabled_key, name not in {"seerr", "unpackerr", "recyclarr", "flaresolverr", "gluetun"}))
+            mode = settings.get(f"{name.upper()}_MODE", "local")
+            external_url = settings.get(f"{name.upper()}_EXTERNAL_URL", "")
+        else:
+            enabled = name not in disabled_custom
+            mode = "local"
+            external_url = ""
+        container = by_service.get(name, {})
+        state = str(container.get("State", "not created")) if container else "not created"
+        names = container.get("Names") or container.get("NamesStr") or []
+        if isinstance(names, list):
+            container_name = str(names[0]).lstrip("/") if names else name
+        else:
+            container_name = str(names).lstrip("/") or name
+        stat = stats_by_name.get(container_name, {})
+        urls = external_url or (f"http://localhost:{port}" if port and mode == "local" else "")
+        services.append({
+            "name": name,
+            "title": title,
+            "description": description,
+            "enabled": enabled,
+            "mode": mode,
+            "externalUrl": external_url if mode == "external" else "",
+            "configured": name in expected,
+            "state": state,
+            "containerName": container_name,
+            "url": urls,
+            "port": port,
+            "cpu": stat.get("CPUPerc") or stat.get("CPU %") or stat.get("cpu_percent") or "—",
+            "memory": stat.get("MemUsage") or stat.get("MemUsageStr") or stat.get("mem_usage") or "—",
+            "memoryPercent": stat.get("MemPerc") or stat.get("Mem %") or stat.get("mem_percent") or "—",
+            "network": stat.get("NetIO") or stat.get("net_io") or "—",
+            "image": str(container.get("Image", "")) if container else "",
+        })
+    return {
+        "configured": (get_install_path() / "podman-compose.yml").exists(),
+        "services": services,
+        "summary": {
+            "total": len([x for x in services if x["enabled"]]),
+            "running": sum(x["state"] == "running" for x in services),
+            "stopped": sum(x["enabled"] and x["mode"] == "local" and x["state"] != "running" for x in services),
+            "external": sum(x["enabled"] and x["mode"] == "external" for x in services),
+        },
+        "jobs": _recent_jobs(),
+        "engine": "Podman",
+        "engineError": result.stderr if result.returncode else "",
+        "mediaDirectory": str(settings.get("MEDIA_DIRECTORY", "")),
+    }
+
+
+def _recent_jobs() -> list[dict[str, Any]]:
+    with _jobs_lock:
+        return [
+            {key: value for key, value in job.items() if key != "output"}
+            for job in sorted(_jobs.values(), key=lambda item: item["created"], reverse=True)[:12]
+        ]
+
+
+def _job_output(job_id: str) -> dict[str, Any] | None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            return None
+        return {**job, "output": job.get("output", "")[-12000:]}
+
+
+def _create_job(title: str, work: Any) -> str:
+    job_id = secrets.token_hex(8)
+    with _jobs_lock:
+        _jobs[job_id] = {"id": job_id, "title": title, "status": "queued", "created": time.time(), "output": ""}
+
+    def execute() -> None:
+        with _jobs_lock:
+            _jobs[job_id]["status"] = "running"
+            _jobs[job_id]["started"] = time.time()
+        try:
+            output = work(job_id)
+            with _jobs_lock:
+                if output:
+                    _jobs[job_id]["output"] = str(output)[-12000:]
+                elif not _jobs[job_id]["output"]:
+                    _jobs[job_id]["output"] = "Completed."
+                _jobs[job_id]["status"] = "completed"
+                _jobs[job_id]["finished"] = time.time()
+        except Exception as exc:
+            with _jobs_lock:
+                prior = _jobs[job_id].get("output", "")
+                _jobs[job_id]["output"] = (prior + f"\n{type(exc).__name__}: {exc}")[-12000:]
+                _jobs[job_id]["status"] = "failed"
+                _jobs[job_id]["finished"] = time.time()
+
+    _executor.submit(execute)
+    return job_id
+
+
+def _service_command(service: str, action: str, confirmation: str = "", job_id: str = "") -> str:
+    compose = _load_compose()
+    available = compose.get("services", {})
+    if service not in available:
+        raise ValueError("That service is not part of the current NYAMS Compose project.")
+    config = available[service]
+    container_name = str(config.get("container_name", service))
+    allowed = {"start", "stop", "restart", "pause", "resume", "update", "remove", "destroy"}
+    if action not in allowed:
+        raise ValueError("Unsupported service action.")
+
+    run = (lambda argv, timeout=25: _run_job(argv, job_id, timeout)) if job_id else _run
+
+    if action == "destroy":
+        if confirmation != service:
+            raise ValueError(f"Type {service} to confirm deleting this service's stored configuration.")
+        _toggle_service(service, False, job_id)
+        result = run(["podman", "rm", "--force", container_name], timeout=45)
+        # Delete only service-specific config directories within NYAMS's config tree.
+        install_dir = get_install_path().resolve()
+        removed: list[str] = []
+        for folder in ("config", "data"):
+            base = (install_dir / folder).resolve()
+            candidate = (base / service).resolve()
+            try:
+                candidate.relative_to(base)
+            except ValueError:
+                continue
+            if candidate.parent != base or candidate.name != service:
+                continue
+            if candidate.exists():
+                shutil.rmtree(candidate)
+                removed.append(str(candidate))
+        summary = "Deleted service data: " + (", ".join(removed) if removed else "no service data folder existed")
+        if job_id:
+            _append_job_output(job_id, "\n" + summary)
+            return ""
+        return (result.stdout + result.stderr + "\n" + summary).strip()
+
+    if action in {"start", "restart", "update"}:
+        args = ["podman", "compose", "--project-name", "nyams", "--file", "podman-compose.yml"]
+        if action == "update":
+            pull = run(args + ["pull", service], timeout=900)
+            if pull.returncode:
+                raise RuntimeError(pull.stderr or pull.stdout or "Image update failed")
+        verb = "restart" if action == "restart" else "up"
+        tail = [service] if verb == "restart" else ["-d", service]
+        result = run(args + [verb, *tail], timeout=300)
+    elif action == "stop":
+        result = run(compose_command("stop", service), timeout=120)
+    elif action == "remove":
+        result = run(compose_command("rm", "--stop", "--force", service), timeout=120)
+    else:
+        verb = "pause" if action == "pause" else "unpause"
+        result = run(["podman", verb, container_name], timeout=60)
+    if result.returncode:
+        raise RuntimeError(result.stderr or result.stdout or f"{action} failed")
+    return (result.stdout + result.stderr).strip() or f"{service} {action} completed."
+
+
+def _apply_saved_compose(job_id: str = "") -> str:
+    result = _run_job(compose_command("up", "-d"), job_id, timeout=900) if job_id else _run(compose_command("up", "-d"), timeout=900)
+    if result.returncode:
+        raise RuntimeError(result.stderr or result.stdout or "Could not apply Compose changes")
+    integration_notes: list[str] = []
+    if settings.get("QBITTORRENT_ENABLED") and settings.get("QBITTORRENT_MODE") == "external":
+        note = "Configuring the external qBittorrent connection…"
+        if job_id:
+            _append_job_output(job_id, "\n" + note + "\n")
+        configure_external_qbittorrent(settings)
+        integration_notes.append("External qBittorrent setup attempted.")
+    if settings.get("PROWLARR_ENABLED") and settings.get("PROWLARR_MODE") == "external":
+        note = "Registering NYAMS apps with external Prowlarr…"
+        if job_id:
+            _append_job_output(job_id, "\n" + note + "\n")
+        register_external_prowlarr(settings)
+        integration_notes.append("External Prowlarr app registration attempted.")
+    return "\n".join([item for item in [result.stdout.strip(), *integration_notes] if item]) or "Configuration saved and services reconciled."
+
+
+def _remove_managed_custom_container(service: str, job_id: str = "") -> str:
+    containers = _run([
+        "podman", "ps", "-a",
+        "--filter", "label=io.podman.compose.project=nyams",
+        "--filter", f"label=io.podman.compose.service={service}",
+        "--format", "json",
+    ])
+    if containers.returncode:
+        raise RuntimeError(containers.stderr or "Could not inspect the custom service container.")
+    run = (lambda argv, timeout=25: _run_job(argv, job_id, timeout)) if job_id else _run
+    removed: list[str] = []
+    for container in _json_lines(containers.stdout):
+        labels = container.get("Labels") or {}
+        if not isinstance(labels, dict):
+            continue
+        service_label = labels.get("io.podman.compose.service") or labels.get("com.docker.compose.service")
+        if service_label != service:
+            continue
+        names = container.get("Names") or container.get("NamesStr") or []
+        name = names[0] if isinstance(names, list) and names else str(names).lstrip("/")
+        if not name:
+            continue
+        result = run(["podman", "rm", "--force", str(name)], timeout=60)
+        if result.returncode:
+            raise RuntimeError(result.stderr or result.stdout or f"Could not remove {service}.")
+        removed.append(str(name))
+    return "Removed custom container: " + ", ".join(removed) if removed else "No custom container was running."
+
+
+def _toggle_service(service: str, enabled: bool, job_id: str = "") -> str:
+    with _config_lock:
+        return _toggle_service_locked(service, enabled, job_id)
+
+
+def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str:
+    custom_service = service not in SERVICE_INFO
+    current_media_enabled = bool(settings.get("MEDIA_SERVER_ENABLED", True))
+    current_arrs = {
+        name: bool(settings.get(f"{name.upper()}_ENABLED", name in {"sonarr", "radarr"}))
+        for name in ("sonarr", "radarr", "lidarr")
+    }
+    if service in {"jellyfin", "emby", "plex", "silo"}:
+        current_media_enabled = enabled or service != settings.get("MEDIA_SERVICE", "jellyfin")
+    if service in current_arrs:
+        current_arrs[service] = enabled
+    if service in {"jellyfin", "emby", "plex", "silo", "sonarr", "radarr", "lidarr"}:
+        has_movies_or_tv = current_arrs["sonarr"] or current_arrs["radarr"]
+        has_any_arr = has_movies_or_tv or current_arrs["lidarr"]
+        if settings.get("BAZARR_ENABLED", False) and not has_movies_or_tv:
+            raise ValueError("Keep Sonarr or Radarr enabled while Bazarr is enabled.")
+        if settings.get("SEERR_ENABLED", False) and (not current_media_enabled or not has_movies_or_tv):
+            raise ValueError("Seerr needs a media server and at least one of Sonarr or Radarr.")
+        if settings.get("RECYCLARR_ENABLED", False) and not has_movies_or_tv:
+            raise ValueError("Recyclarr needs Sonarr or Radarr enabled.")
+        if settings.get("UNPACKERR_ENABLED", False) and not has_any_arr:
+            raise ValueError("Unpackerr needs at least one Arr app enabled.")
+    if service == "gluetun" and enabled and not str(settings.get("VPN_SERVICE", "")).strip():
+        raise ValueError("Configure a VPN provider and credentials in Configuration before enabling Gluetun.")
+    if service in {"jellyfin", "emby", "plex", "silo"}:
+        if enabled:
+            if settings.get("MEDIA_SERVICE", "jellyfin") != service:
+                settings["MEDIA_SERVER_MODE"] = "local"
+                settings["MEDIA_SERVER_EXTERNAL_URL"] = ""
+            settings["MEDIA_SERVICE"] = service
+            settings["MEDIA_SERVER_ENABLED"] = True
+        elif settings.get("MEDIA_SERVICE", "jellyfin") == service:
+            settings["MEDIA_SERVER_ENABLED"] = False
+    elif service == "prowlarr":
+        settings["PROWLARR_ENABLED"] = enabled
+    elif service == "gluetun":
+        settings["USE_VPN"] = enabled
+    elif service == "homepage":
+        settings["DASHBOARD_ENABLED"] = enabled
+    elif service not in SERVICE_INFO:
+        custom_path = get_install_path() / "custom-services.yml"
+        custom_data = yaml.safe_load(custom_path.read_text(encoding="utf-8")) if custom_path.exists() else {}
+        custom_services = custom_data.get("services", {}) if isinstance(custom_data, dict) else {}
+        if service not in custom_services:
+            raise ValueError("That service is not defined in NYAMS or its add-on configuration.")
+        disabled = {
+            item.strip()
+            for item in str(settings.get("CUSTOM_SERVICES_DISABLED", "")).split(",")
+            if item.strip()
+        }
+        if enabled:
+            disabled.discard(service)
+        else:
+            disabled.add(service)
+        settings["CUSTOM_SERVICES_DISABLED"] = ",".join(sorted(disabled))
+    else:
+        settings[f"{service.upper()}_ENABLED"] = enabled
+    settings["QBITTORRENT_LOCAL_ENABLED"] = bool(settings.get("QBITTORRENT_ENABLED")) and settings.get("QBITTORRENT_MODE") == "local"
+    installer = Installer()
+    installer.config.update(settings)
+    if service == "watchtower" and enabled:
+        installer.enable_podman_socket()
+    custom = get_install_path() / "custom-services.yml"
+    if custom.exists():
+        installer.custom_services_yaml = custom.read_text(encoding="utf-8")
+        parsed = yaml.safe_load(installer.custom_services_yaml) or {}
+        installer.custom_services = parsed.get("services", {}) if isinstance(parsed, dict) else {}
+    installer.save_files()
+    operation_note = ""
+    if custom_service and not enabled:
+        operation_note = _remove_managed_custom_container(service, job_id)
+    installer.create_directories()
+    settings.update(installer.config)
+    apply_note = _apply_saved_compose(job_id)
+    return "\n".join(note for note in (operation_note, apply_note) if note)
+
+
+def _safe_initial() -> tuple[dict[str, Any], dict[str, bool]]:
+    initial = dict(settings)
+    custom = get_install_path() / "custom-services.yml"
+    if custom.exists():
+        initial["CUSTOM_SERVICES_YAML"] = custom.read_text(encoding="utf-8")
+    initial["INSTALL_DIRECTORY"] = str(initial.get("INSTALL_DIRECTORY", INSTALL_PATH))
+    initial["MEDIA_DIRECTORY"] = str(initial.get("MEDIA_DIRECTORY", ""))
+    initial["_saved_secrets"] = {name: bool(settings.get(name)) for name in SECRET_FIELDS}
+    for name in SECRET_FIELDS:
+        initial[name] = ""
+    return initial, _secret_status(initial)
+
+
+def _setup_page(csrf: str, nonce: str) -> str:
+    initial, saved = _safe_initial()
+    template = files("nyams.templates").joinpath("setup.html").read_text(encoding="utf-8")
+    return _render_page(template, initial, saved, csrf, nonce)
+
+
+def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
+    """Serve the NYAMS management UI on this machine and its LAN."""
+    get_install_path().mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(24)
+    csrf = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(18)
+    html_page = files("nyams.templates").joinpath("dashboard.html").read_text(encoding="utf-8")
+    dashboard = html_page.replace("{{TOKEN}}", token).replace("{{CSRF}}", csrf).replace("{{NONCE}}", nonce)
+    route = f"/{token}"
+    setup_route = f"{route}/configure/{csrf}"
+    setup = _setup_page(csrf, nonce)
+    class LocalServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class Handler(BaseHTTPRequestHandler):
+        server: Any
+
+        def log_message(self, _format: str, *args: Any) -> None:
+            return
+
+        def send_body(self, code: int, body: bytes, content_type: str = "application/json; charset=utf-8") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", f"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_json(self, code: int, data: Any) -> None:
+            self.send_body(code, json.dumps(data, separators=(",", ":")).encode())
+
+        def path_ok(self, path: str) -> bool:
+            host = self.headers.get("Host", "")
+            return host in self.server.allowed_hosts and (path == route or path.startswith(route + "/"))
+
+        def valid_post(self) -> bool:
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            return (
+                self.path_ok(urlsplit(self.path).path)
+                and self.headers.get("Origin") == f"http://{self.headers.get('Host', '')}"
+                and fetch_site in (None, "same-origin")
+                and self.headers.get_content_type() == "application/json"
+            )
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            if not self.path_ok(path):
+                self.send_json(403, {"error": "This local NYAMS dashboard link is not valid here."})
+                return
+            if path == route:
+                self.send_body(200, dashboard.encode(), "text/html; charset=utf-8")
+            elif path == setup_route:
+                self.send_body(200, setup.encode(), "text/html; charset=utf-8")
+            elif path == route + "/api/state":
+                self.send_json(200, _snapshot())
+            elif path.startswith(route + "/api/jobs/"):
+                job = _job_output(path.rsplit("/", 1)[-1])
+                self.send_json(200 if job else 404, job or {"error": "Unknown job."})
+            elif path.startswith(route + "/api/logs/"):
+                service = unquote(path.rsplit("/", 1)[-1])
+                if service not in _load_compose().get("services", {}):
+                    self.send_json(404, {"error": "Unknown service."})
+                    return
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    tail = max(1, min(1000, int((query.get("tail") or ["150"])[0])))
+                except ValueError:
+                    tail = 150
+                result = _run(compose_command("logs", "--no-color", f"--tail={tail}", service), timeout=25)
+                self.send_json(200, {"output": (result.stdout + result.stderr)[-20000:]})
+            else:
+                self.send_json(404, {"error": "Not found."})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self.valid_post():
+                self.send_json(403, {"error": "This dashboard request was rejected."})
+                return
+            length = self.headers.get("Content-Length", "")
+            if not length.isdigit() or int(length) > 128_000:
+                self.send_json(413, {"error": "Request is too large."})
+                return
+            try:
+                payload = json.loads(self.rfile.read(int(length)).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self.send_json(400, {"error": "Invalid JSON."})
+                return
+            if not isinstance(payload, dict) or not secrets.compare_digest(str(payload.get("csrf", "")), csrf):
+                self.send_json(403, {"error": "Invalid request token."})
+                return
+            path = urlsplit(self.path).path
+            if path == setup_route:
+                initial, saved = _safe_initial()
+                result, errors = _validate_submission(payload, initial, saved)
+                if errors:
+                    self.send_json(422, {"ok": False, "errors": errors})
+                    return
+                try:
+                    with _config_lock:
+                        installer = Installer()
+                        installer.apply_wizard_config(result or {})
+                        if installer.config.get("WATCHTOWER_ENABLED", True):
+                            installer.enable_podman_socket()
+                        installer.save_files()
+                        installer.create_directories()
+                        settings.update(installer.config)
+                except (ValueError, OSError) as exc:
+                    self.send_json(422, {"ok": False, "message": str(exc)})
+                    return
+                job_id = _create_job("Apply saved configuration", _apply_saved_compose)
+                self.send_json(202, {"ok": True, "jobId": job_id, "message": "Configuration saved. Applying changes…"})
+            elif path.startswith(route + "/api/services/"):
+                parts = path[len(route + "/api/services/"):].split("/")
+                if len(parts) != 2:
+                    self.send_json(404, {"error": "Invalid service action."})
+                    return
+                service, action = map(unquote, parts)
+                try:
+                    if action == "configure":
+                        if not (get_install_path() / "podman-compose.yml").exists():
+                            self.send_json(409, {"error": "Save the initial stack configuration before toggling services."})
+                            return
+                        if not isinstance(payload.get("enabled"), bool):
+                            self.send_json(400, {"error": "Choose whether the service should be enabled."})
+                            return
+                        title = f"Configure {SERVICE_INFO.get(service, (service, '', None))[0]}"
+                        job_id = _create_job(title, lambda job: _toggle_service(service, payload["enabled"], job))
+                        self.send_json(202, {"ok": True, "jobId": job_id})
+                        return
+                    if action not in {"start", "stop", "restart", "pause", "resume", "update", "remove", "destroy"}:
+                        self.send_json(400, {"error": "Unsupported service action."})
+                        return
+                    if action == "destroy":
+                        if service not in _load_compose().get("services", {}):
+                            self.send_json(404, {"error": "That service is not part of the current NYAMS Compose project."})
+                            return
+                        if str(payload.get("confirm", "")) != service:
+                            compose_service = _load_compose().get("services", {}).get(service, {})
+                            root = get_install_path()
+                            data_dirs = [root / "config" / service, root / "data" / service]
+                            targets = ", ".join(str(item) for item in data_dirs if item.exists()) or "its service-specific configuration folders"
+                            self.send_json(200, {"confirm": service, "message": f"This disables {service}, removes {compose_service.get('container_name', service)}, and deletes only {targets}. It never deletes your media library."})
+                            return
+                    title = f"{action.title()} {SERVICE_INFO.get(service, (service, '', None))[0]}"
+                    confirmation = str(payload.get("confirm", ""))
+                    job_id = _create_job(title, lambda job: _service_command(service, action, confirmation, job))
+                    self.send_json(202, {"ok": True, "jobId": job_id})
+                except (ValueError, KeyError) as exc:
+                    self.send_json(400, {"error": str(exc)})
+            else:
+                self.send_json(404, {"error": "Not found."})
+
+    try:
+        server = LocalServer(("0.0.0.0", port), Handler)
+    except OSError as exc:
+        if port != 0:
+            server = LocalServer(("0.0.0.0", 0), Handler)
+        else:
+            raise exc
+    server.token = token  # type: ignore[attr-defined]
+    server.csrf = csrf  # type: ignore[attr-defined]
+    server.nonce = nonce  # type: ignore[attr-defined]
+    server.route = route  # type: ignore[attr-defined]
+    server.setup_route = setup_route  # type: ignore[attr-defined]
+    server.dashboard = dashboard  # type: ignore[attr-defined]
+    server.setup_page = setup  # type: ignore[attr-defined]
+    server.origin = f"http://127.0.0.1:{server.server_address[1]}"  # type: ignore[attr-defined]
+    server.allowed_hosts = {  # type: ignore[attr-defined]
+        f"127.0.0.1:{server.server_address[1]}",
+        f"localhost:{server.server_address[1]}",
+    }
+    lan_address = _lan_ipv4()
+    if lan_address:
+        server.allowed_hosts.add(f"{lan_address}:{server.server_address[1]}")  # type: ignore[attr-defined]
+
+    try:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"{server.origin}{route}"
+        print(f"NYAMS dashboard: {url}")
+        if lan_address:
+            print(f"NYAMS dashboard on your LAN: http://{lan_address}:{server.server_address[1]}{route}")
+        if open_browser:
+            webbrowser.open(url, new=1, autoraise=True)
+        try:
+            thread.join()
+        except KeyboardInterrupt:
+            pass
+    finally:
+        server.shutdown()
+        server.server_close()

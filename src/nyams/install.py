@@ -702,17 +702,9 @@ class Installer:
 
                 if not self.config["DASHBOARD_ENABLED"]:
                     compose_data["services"].pop("homepage", None)
-                    if "homepage" in previous_services:
-                        containers_to_remove.append(
-                            previous_services["homepage"].get("container_name", "homepage")
-                        )
 
                 if not self.config.get("WATCHTOWER_ENABLED", True):
                     compose_data["services"].pop("watchtower", None)
-                    if "watchtower" in previous_services:
-                        containers_to_remove.append(
-                            previous_services["watchtower"].get("container_name", "watchtower")
-                        )
 
                 if not self.config.get("PROWLARR_ENABLED", True) or self.config["PROWLARR_MODE"] == "external":
                     compose_data["services"].pop("prowlarr", None)
@@ -874,10 +866,16 @@ class Installer:
                     if "gluetun" in compose_data.get("services", {}):
                         del compose_data["services"]["gluetun"]
 
+                disabled_custom_services = {
+                    item.strip()
+                    for item in str(self.config.get("CUSTOM_SERVICES_DISABLED", "")).split(",")
+                    if item.strip()
+                }
                 for service_name, service_config in self.custom_services.items():
                     if service_name in compose_data["services"]:
                         raise ValueError(f"Custom service name collides with NYAMS service: {service_name}")
-                    compose_data["services"][service_name] = service_config
+                    if service_name not in disabled_custom_services:
+                        compose_data["services"][service_name] = service_config
 
                 # 3. Add initialization scripts
                 scripts_dir: Any = files("nyams.templates").joinpath("scripts")

@@ -11,6 +11,9 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 ## Features
 
 - Install and manage the stack through Podman Compose.
+- Open a browser-based control center by running `nyams` with no command.
+- View service state, per-container CPU and memory use, recent activity, and live operation output.
+- Start, stop, restart, pause, resume, update, remove, or destroy a service from the control center.
 - Choose one media server during setup: Jellyfin, Emby, Plex, or Silo.
 - Toggle each stack service on or off, and choose local or existing instances for supported apps.
 - Optionally add Seerr, Unpackerr, or Recyclarr from the setup page.
@@ -75,13 +78,19 @@ Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/gettin
 
 ## Getting started
 
-Run the setup command to open NYAMS's local browser wizard. It gathers the configuration on one page, validates it, then generates the Podman Compose file:
+Run NYAMS to open the control center. On first use, choose **Configure stack** there to enter your settings; saving creates and starts the stack. Later runs bring the saved stack up and open the same dashboard:
 
 ```bash
-nyams install
+nyams
 ```
 
-The installer asks for your user and group IDs, timezone, media server, media directory, and optional VPN settings. On Linux, the default IDs are taken from the current user. The media directory defaults to `~/media/nyams`; configuration and service data live under `~/.config/nyams`.
+The setup page asks for your user and group IDs, timezone, media server, media directory, service placement, credentials, VPN settings, and optional add-ons. It validates the values before writing the Podman Compose file. On Linux, the default IDs are taken from the current user. The media directory defaults to `~/media/nyams`; configuration and service data live under `~/.config/nyams`.
+
+The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `~/.config/nyams/config` and `~/.config/nyams/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
+
+The control center listens on port `8765` and prints a private, random-link URL for this computer and your LAN address. Use the LAN link from your phone; service links automatically use the dashboard's LAN address instead of `localhost`. Keep the generated dashboard link private and use it only on a trusted home network. Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
+
+The dashboard layout takes visual inspiration from the [Tabler](https://github.com/tabler/tabler) open-source admin UI kit (MIT). NYAMS serves its own local HTML and CSS and does not fetch UI assets from a CDN.
 
 NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly selects its generated `podman-compose.yml` and project name. This keeps the CLI attached to Podman even when Docker Compose is also installed.
 
@@ -114,7 +123,9 @@ NYAMS runs Silo's integrated container on port `8090`, using your media director
 ## CLI
 
 ```text
+nyams
 nyams install
+nyams dashboard [--port 8765] [--no-browser]
 nyams start [service ...]
 nyams stop [service ...]
 nyams restart [service ...]
