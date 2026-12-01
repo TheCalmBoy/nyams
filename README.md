@@ -1,0 +1,112 @@
+# NYAMS (Yet Another Media Server)
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Platform: Arch Linux / Linux / Windows](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#installation)
+
+NYAMS is a Python CLI for installing and managing a media server stack with Podman. Arch Linux and rootless Podman are the primary target; Windows is also supported.
+
+NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams). It uses [rogsme/yams](https://github.com/rogsme/yams) as an upstream feature reference. The project is early in its development.
+
+## Features
+
+- Install and manage the stack through Podman Compose.
+- Choose one media server during setup: Jellyfin, Emby, or Plex.
+- Route qBittorrent, and optionally Prowlarr, through Gluetun.
+- Configure WireGuard or OpenVPN settings for Gluetun.
+- Generate per-install API keys and configure service integrations.
+- Start, stop, restart, update, inspect, back up, and restore the stack.
+- Use the same CLI on Linux and Windows with OS-specific Compose files.
+
+## Included services
+
+NYAMS configures these services in its Compose stack:
+
+- **Media server:** choose Jellyfin, Emby, or Plex.
+- **Download clients:** qBittorrent and SABnzbd.
+- **Library automation:** Sonarr, Radarr, and Lidarr.
+- **Indexer and subtitles:** Prowlarr and Bazarr.
+- **Optional VPN and indexer proxy:** Gluetun and FlareSolverr.
+- **Container updates:** Watchtower.
+
+Jellyfin receives NYAMS's automatic first-run setup. Emby and Plex are launched with persistent configuration and media mounts; finish their first-run setup in their web interfaces.
+
+## Installation
+
+### Arch Linux (recommended)
+
+Install Podman and its Compose provider from the Arch repositories:
+
+```bash
+sudo pacman -S --needed podman podman-compose
+```
+
+NYAMS runs Podman rootless. Podman itself does not need a daemon. The Watchtower service connects through Podman's rootless API socket; enable that socket for your user:
+
+```bash
+systemctl --user enable --now podman.socket
+```
+
+If you want the user socket to start at boot when you are not logged in, enable lingering for your account:
+
+```bash
+sudo loginctl enable-linger "$USER"
+```
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the private repository (GitHub access is required) and install NYAMS:
+
+```bash
+git clone https://github.com/TheCalmBoy/nyams.git
+cd nyams
+uv tool install .
+```
+
+The installer can also offer to install Podman and podman-compose when they are missing. On Arch Linux it uses `pacman`; it also recognizes apt, dnf, and zypper on other Linux distributions.
+
+### Windows
+
+Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/getting-started/installation/). Clone the repository and install from the checkout as shown above. NYAMS starts the Podman machine when needed and uses its Windows Compose template.
+
+## Getting started
+
+Run the interactive setup:
+
+```bash
+nyams install
+```
+
+The installer asks for your user and group IDs, timezone, media server, media directory, and optional VPN settings. On Linux, the default IDs are taken from the current user. The media directory defaults to `~/media/nyams`; configuration and service data live under `~/.config/nyams`.
+
+NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly selects its generated `podman-compose.yml` and project name. This keeps the CLI attached to Podman even when Docker Compose is also installed.
+
+## CLI
+
+```text
+nyams install
+nyams start [service ...]
+nyams stop [service ...]
+nyams restart [service ...]
+nyams status [service ...]
+nyams logs <service>
+nyams update [service ...]
+nyams recycle [service ...]
+nyams doctor
+nyams check-vpn
+nyams backup [destination] [--media]
+nyams restore <backup-file>
+nyams remove
+nyams destroy
+```
+
+`remove` removes containers and networks while preserving local data. `destroy` removes the installation data and media directories after confirmation.
+
+## Notes
+
+- The installer generates service API keys and configures integrations among Prowlarr, Sonarr, Radarr, and Lidarr.
+- Jellyfin, Sonarr, Radarr, and Lidarr use the current first-run scripts in the project. Review the generated service credentials and change any defaults before exposing services beyond your trusted network.
+- Optional VPN routing is configured during `nyams install`; Gluetun is omitted when VPN is disabled.
+- NYAMS currently focuses on the services listed above. YAMS's optional custom-container examples (such as request managers, dashboards, and Filebrowser) are not installed automatically.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and project structure.
