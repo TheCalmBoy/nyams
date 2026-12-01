@@ -8,9 +8,10 @@ from typing import Any
 
 import yaml
 from rich.console import Console
-from rich.prompt import Confirm, Prompt
+from rich.prompt import Confirm
 
 from .config import INSTALL_PATH, IS_LINUX, IS_WINDOWS, OS, settings
+from .wizard import run_setup_wizard
 
 console: Console = Console()
 
@@ -32,27 +33,6 @@ class Installer:
         self.config: dict[str, Any] = settings.copy()
 
     @staticmethod
-    def prompt_http_url(prompt: str, default: str = "", allow_blank: bool = False) -> str:
-        """Prompt for a URL with an optional reverse-proxy path."""
-        while True:
-            value = Prompt.ask(prompt, default=default).strip()
-            if allow_blank and not value:
-                return ""
-
-            parsed = urlsplit(value)
-            if (
-                parsed.scheme in {"http", "https"}
-                and parsed.netloc
-                and not parsed.username
-                and not parsed.password
-                and not parsed.query
-                and not parsed.fragment
-            ):
-                return value.rstrip("/")
-
-            console.print("[red]Enter a full http:// or https:// URL, including any path prefix.[/red]")
-
-    @staticmethod
     def dashboard_host(value: str) -> str:
         """Normalize a dashboard host or URL to a hostname for link generation."""
         value = value.strip()
@@ -60,6 +40,157 @@ class Installer:
         if not parsed.hostname or parsed.path not in {"", "/"}:
             raise ValueError("Enter a hostname or IP address without a path")
         return parsed.hostname
+
+    @staticmethod
+    def form_bool(value: Any) -> bool:
+        """Read a checkbox value from the browser form."""
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"true", "1", "yes", "on"}
+
+    @staticmethod
+    def clean_http_url(value: Any, label: str, required: bool = False) -> str:
+        """Validate an HTTP(S) URL, including an optional path prefix."""
+        url = str(value or "").strip()
+        if not url and not required:
+            return ""
+        try:
+            parsed = urlsplit(url)
+        except ValueError as exc:
+            raise ValueError(f"{label} is not a valid URL") from exc
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(f"{label} must be a full HTTP(S) URL without credentials or query parameters")
+        return url.rstrip("/")
+
+    def apply_wizard_config(self, submitted: dict[str, Any]) -> None:
+        """Validate and apply values from the local browser setup wizard."""
+        try:
+            puid = int(submitted.get("PUID", self.config["PUID"]))
+            pgid = int(submitted.get("PGID", self.config["PGID"]))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PUID and PGID must be whole numbers") from exc
+        if puid < 0 or pgid < 0:
+            raise ValueError("PUID and PGID cannot be negative")
+        self.config["PUID"] = puid
+        self.config["PGID"] = pgid
+
+        timezone = str(submitted.get("TZ", "")).strip()
+        if not timezone:
+            raise ValueError("Timezone is required")
+        self.config["TZ"] = timezone
+
+        media_service = str(submitted.get("MEDIA_SERVICE", "")).strip().lower()
+        if media_service not in {"jellyfin", "emby", "plex", "silo"}:
+            raise ValueError("Choose Jellyfin, Emby, Plex, or Silo")
+        self.config["MEDIA_SERVICE"] = media_service
+        if self.is_windows:
+            self.config["MEDIA_DIRECTORY"] = INSTALL_PATH / "media"
+        else:
+            media_directory = str(submitted.get("MEDIA_DIRECTORY", "")).strip()
+            if not media_directory:
+                raise ValueError("Media directory is required")
+            media_path = Path(media_directory).expanduser()
+            if media_service == "silo" and not media_path.is_absolute():
+                raise ValueError("Silo requires an absolute media directory path")
+            self.config["MEDIA_DIRECTORY"] = media_path
+
+        prowlarr_mode = str(submitted.get("PROWLARR_MODE", "local")).strip().lower()
+        if prowlarr_mode not in {"local", "external"}:
+            raise ValueError("Choose local or external Prowlarr")
+        self.config["PROWLARR_MODE"] = prowlarr_mode
+        if prowlarr_mode == "external":
+            self.config["EXTERNAL_PROWLARR_URL"] = self.clean_http_url(
+                submitted.get("EXTERNAL_PROWLARR_URL"), "Prowlarr URL", required=True
+            )
+            api_key = str(submitted.get("EXTERNAL_PROWLARR_API_KEY", "")).strip()
+            if api_key:
+                self.config["EXTERNAL_PROWLARR_API_KEY"] = api_key
+            if not self.config.get("EXTERNAL_PROWLARR_API_KEY"):
+                raise ValueError("Enter the external Prowlarr API key")
+            for service in ("SONARR", "RADARR", "LIDARR"):
+                key = f"{service}_PROWLARR_URL"
+                self.config[key] = self.clean_http_url(
+                    submitted.get(key),
+                    f"{service.title()} URL",
+                    required=service == "SONARR",
+                )
+
+        dashboard_enabled = self.form_bool(submitted.get("DASHBOARD_ENABLED", False))
+        self.config["DASHBOARD_ENABLED"] = dashboard_enabled
+        if dashboard_enabled:
+            server = self.dashboard_host(str(submitted.get("DASHBOARD_SERVER", "localhost")))
+            self.config["DASHBOARD_SERVER"] = server
+            dashboard_host_port = f"[{server}]:3000" if ":" in server else f"{server}:3000"
+            self.config["DASHBOARD_ALLOWED_HOSTS"] = ",".join(
+                [dashboard_host_port, "localhost:3000", "127.0.0.1:3000"]
+            )
+
+        use_vpn = self.form_bool(submitted.get("USE_VPN", False))
+        self.config["USE_VPN"] = use_vpn
+        vpn_type = str(submitted.get("VPN_TYPE", "openvpn")).strip().lower()
+        if vpn_type not in {"openvpn", "wireguard"}:
+            raise ValueError("VPN type must be OpenVPN or WireGuard")
+        self.config["VPN_TYPE"] = vpn_type
+        vpn_service = str(submitted.get("VPN_SERVICE", "")).strip()
+        if use_vpn and not vpn_service:
+            raise ValueError("VPN provider is required when VPN routing is enabled")
+        self.config["VPN_SERVICE"] = vpn_service
+        for secret_name in ("VPN_PASSWORD", "WIREGUARD_PRIVATE_KEY"):
+            secret_value = str(submitted.get(secret_name, "")).strip()
+            if secret_value:
+                self.config[secret_name] = secret_value
+        if use_vpn and vpn_type == "openvpn":
+            self.config["VPN_USER"] = str(submitted.get("VPN_USER", "")).strip()
+            if not self.config["VPN_USER"] or not self.config.get("VPN_PASSWORD"):
+                raise ValueError("OpenVPN username and password are required")
+            self.config["WIREGUARD_PRIVATE_KEY"] = ""
+        elif use_vpn and vpn_type == "wireguard":
+            if not self.config.get("WIREGUARD_PRIVATE_KEY"):
+                raise ValueError("WireGuard private key is required")
+            self.config["VPN_USER"] = ""
+            self.config["VPN_PASSWORD"] = ""
+
+        port_forwarding = use_vpn and self.form_bool(
+            submitted.get("VPN_PORT_FORWARDING", False)
+        )
+        self.config["VPN_PORT_FORWARDING"] = port_forwarding
+        self.config["PORT_FORWARDING"] = port_forwarding
+        port_forwarding_provider = str(
+            submitted.get("VPN_PORT_FORWARDING_PROVIDER", "")
+        ).strip()
+        if port_forwarding and not port_forwarding_provider:
+            raise ValueError("Port-forwarding provider is required when port forwarding is enabled")
+        self.config["VPN_PORT_FORWARDING_PROVIDER"] = port_forwarding_provider
+        self.config["USE_PROWLARR_VPN"] = (
+            use_vpn
+            and prowlarr_mode == "local"
+            and self.form_bool(submitted.get("USE_PROWLARR_VPN", False))
+        )
+
+        self.config["INSTALL_DIRECTORY"] = self.install_path
+        if self.is_linux:
+            if puid == 0:
+                default_sock = "/run/podman/podman.sock"
+            else:
+                default_sock = f"/run/user/{puid}/podman/podman.sock"
+            self.config["PODMAN_SOCK"] = self.config.get("PODMAN_SOCK") or default_sock
+        else:
+            self.config["PODMAN_SOCK"] = r"//./pipe/podman-machine-default"
+
+        for key in ["SONARR_API_KEY", "RADARR_API_KEY", "BAZARR_API_KEY", "LIDARR_API_KEY"]:
+            if not self.config[key]:
+                self.config[key] = secrets.token_hex(16)
+        if prowlarr_mode == "local" and not self.config["PROWLARR_API_KEY"]:
+            self.config["PROWLARR_API_KEY"] = secrets.token_hex(16)
+        if media_service == "silo" and not self.config.get("SILO_SECRET_KEY"):
+            self.config["SILO_SECRET_KEY"] = secrets.token_urlsafe(48)
 
     def install_podman(self) -> bool:
         """Install Podman and podman-compose with the available package manager."""
@@ -338,17 +469,18 @@ class Installer:
             return os.getuid(), os.getgid()
         return 1000, 1000
 
-    def run(self) -> None:
+    def run(self) -> bool:
         console.print("[bold green]Welcome to the NYAMS Installer![/bold green]")
 
         if self.is_windows:
             if not self.check_windows_virtualization():
-                return
+                return False
 
         if not self.check_dependencies():
-            return
+            return False
 
-        # Ensure configuration directory exists
+        # The browser wizard gathers configuration in one page. Nothing is saved
+        # until the user submits a valid form.
         if not self.install_path.exists():
             self.install_path.mkdir(parents=True, exist_ok=True)
             console.print(
@@ -356,184 +488,28 @@ class Installer:
             )
 
         self.config["INSTALL_DIRECTORY"] = self.install_path
+        browser_config = self.config.copy()
+        browser_config["MEDIA_DIRECTORY"] = str(browser_config["MEDIA_DIRECTORY"])
+        browser_config["INSTALL_DIRECTORY"] = str(self.install_path)
+        browser_config["EXTERNAL_PROWLARR_API_KEY"] = ""
+        browser_config["VPN_PASSWORD"] = ""
+        browser_config["WIREGUARD_PRIVATE_KEY"] = ""
+        browser_config["SILO_SECRET_KEY"] = ""
+        browser_config["_saved_secrets"] = {
+            "EXTERNAL_PROWLARR_API_KEY": bool(self.config.get("EXTERNAL_PROWLARR_API_KEY")),
+            "VPN_PASSWORD": bool(self.config.get("VPN_PASSWORD")),
+            "WIREGUARD_PRIVATE_KEY": bool(self.config.get("WIREGUARD_PRIVATE_KEY")),
+        }
+        submitted = run_setup_wizard(browser_config)
+        if submitted is None:
+            console.print("[yellow]Setup cancelled; no configuration was saved.[/yellow]")
+            return False
 
-        # 2. Basic Info
-        self.config["PUID"] = int(
-            Prompt.ask("Enter PUID", default=str(self.config["PUID"]))
-        )
-
-        self.config["PGID"] = int(
-            Prompt.ask("Enter PGID", default=str(self.config["PGID"]))
-        )
-
-        self.config["TZ"] = Prompt.ask("Enter Timezone", default=self.config["TZ"])
-
-        media_service = self.config.get("MEDIA_SERVICE", "jellyfin")
-        if media_service not in ["jellyfin", "emby", "plex"]:
-            media_service = "jellyfin"
-        self.config["MEDIA_SERVICE"] = Prompt.ask(
-            "Choose your media server",
-            choices=["jellyfin", "emby", "plex"],
-            default=media_service,
-        )
-
-        prowlarr_mode = self.config.get("PROWLARR_MODE", "local")
-        if prowlarr_mode not in {"local", "external"}:
-            prowlarr_mode = "local"
-        self.config["PROWLARR_MODE"] = Prompt.ask(
-            "Prowlarr instance",
-            choices=["local", "external"],
-            default=prowlarr_mode,
-        )
-
-        if self.config["PROWLARR_MODE"] == "external":
-            self.config["EXTERNAL_PROWLARR_URL"] = self.prompt_http_url(
-                "External Prowlarr base URL (include any URL base, but not /api/v1)",
-                self.config.get("EXTERNAL_PROWLARR_URL", ""),
-            )
-            self.config["EXTERNAL_PROWLARR_API_KEY"] = Prompt.ask(
-                "External Prowlarr API key",
-                password=True,
-                default=self.config.get("EXTERNAL_PROWLARR_API_KEY", ""),
-            ).strip()
-            while not self.config["EXTERNAL_PROWLARR_API_KEY"]:
-                console.print("[red]An API key is required to configure external Prowlarr.[/red]")
-                self.config["EXTERNAL_PROWLARR_API_KEY"] = Prompt.ask(
-                    "External Prowlarr API key", password=True
-                ).strip()
-
-            console.print(
-                "[yellow]Prowlarr must be able to reach each app URL below. Use a private tunnel or a restricted HTTPS route that forwards app API requests; do not expose raw app ports publicly. Include any URL base.[/yellow]"
-            )
-            for service in ["SONARR", "RADARR", "LIDARR"]:
-                key = f"{service}_PROWLARR_URL"
-                self.config[key] = self.prompt_http_url(
-                    f"{service.title()} URL as reachable from Prowlarr",
-                    self.config.get(key, ""),
-                    allow_blank=True,
-                )
-
-        self.config["DASHBOARD_ENABLED"] = Confirm.ask(
-            "Install the Homepage dashboard?",
-            default=bool(self.config.get("DASHBOARD_ENABLED", True)),
-        )
-        if self.config["DASHBOARD_ENABLED"]:
-            try:
-                self.config["DASHBOARD_SERVER"] = self.dashboard_host(
-                    Prompt.ask(
-                        "Hostname or IP address used to open NYAMS from your browser",
-                        default=self.config.get("DASHBOARD_SERVER", "localhost"),
-                    )
-                )
-            except ValueError as e:
-                console.print(f"[red]{e}[/red]")
-                self.config["DASHBOARD_SERVER"] = "localhost"
-            server = self.config["DASHBOARD_SERVER"]
-            dashboard_host_port = f"[{server}]:3000" if ":" in server else f"{server}:3000"
-            self.config["DASHBOARD_ALLOWED_HOSTS"] = ",".join(
-                [dashboard_host_port, "localhost:3000", "127.0.0.1:3000"]
-            )
-
-        # Set PODMAN_SOCK based on OS and PUID
-        if self.is_linux:
-            if self.config["PUID"] == 0:
-                default_sock: str = "/run/podman/podman.sock"
-            else:
-                default_sock: str = (
-                    f"/run/user/{self.config['PUID']}/podman/podman.sock"
-                )
-            self.config["PODMAN_SOCK"] = self.config["PODMAN_SOCK"] or default_sock
-        else:
-            self.config["PODMAN_SOCK"] = r"//./pipe/podman-machine-default"
-
-        # 3. Media Directory
-        if self.is_linux:
-            self.config["MEDIA_DIRECTORY"] = Path(
-                Prompt.ask(
-                    "Where is your media stored?",
-                    default=str(self.config["MEDIA_DIRECTORY"]),
-                )
-            )
-        else:
-            self.config["MEDIA_DIRECTORY"] = INSTALL_PATH / "media"
-
-        # 5. VPN Configuration (Optional)
-        vpn_configured: bool = bool(self.config["VPN_SERVICE"])
-        if Confirm.ask(
-            "Would you like to configure VPN (GluTun)?",
-            default=self.config["USE_VPN"] or vpn_configured,
-        ):
-            self.config["USE_VPN"] = True
-            self.config["VPN_SERVICE"] = Prompt.ask(
-                "VPN Provider (e.g. protonvpn, mullvad, expressvpn)",
-                default=self.config["VPN_SERVICE"],
-            )
-
-            self.config["VPN_TYPE"] = Prompt.ask(
-                "VPN Type",
-                choices=["openvpn", "wireguard"],
-                default=self.config["VPN_TYPE"] or "openvpn",
-            )
-
-            if self.config["VPN_TYPE"] == "openvpn":
-                self.config["VPN_USER"] = Prompt.ask(
-                    "VPN Username", default=self.config["VPN_USER"]
-                )
-                self.config["VPN_PASSWORD"] = Prompt.ask(
-                    "VPN Password", password=True, default=self.config["VPN_PASSWORD"]
-                )
-                self.config["WIREGUARD_PRIVATE_KEY"] = ""  # Clear if switching types
-            else:
-                self.config["WIREGUARD_PRIVATE_KEY"] = Prompt.ask(
-                    "WireGuard Private Key",
-                    password=True,
-                    default=self.config["WIREGUARD_PRIVATE_KEY"],
-                )
-                self.config["VPN_USER"] = ""
-                self.config["VPN_PASSWORD"] = ""
-
-            # Port Forwarding
-            self.config["VPN_PORT_FORWARDING"] = Confirm.ask(
-                "Enable VPN Port Forwarding?",
-                default=self.config["VPN_PORT_FORWARDING"],
-            )
-
-            if self.config["VPN_PORT_FORWARDING"]:
-                self.config["PORT_FORWARDING"] = True
-                self.config["VPN_PORT_FORWARDING_PROVIDER"] = Prompt.ask(
-                    "Port Forwarding Provider",
-                    default=self.config["VPN_PORT_FORWARDING_PROVIDER"]
-                    or self.config["VPN_SERVICE"],
-                )
-            else:
-                self.config["PORT_FORWARDING"] = False
-
-            if self.config["PROWLARR_MODE"] == "local":
-                self.config["USE_PROWLARR_VPN"] = Confirm.ask(
-                    "Put Prowlarr behind VPN?", default=self.config["USE_PROWLARR_VPN"]
-                )
-            else:
-                self.config["USE_PROWLARR_VPN"] = False
-        else:
-            self.config["USE_VPN"] = False
-            self.config["USE_PROWLARR_VPN"] = False
-            self.config["VPN_PORT_FORWARDING"] = False
-            self.config["PORT_FORWARDING"] = False
-
-        # 6. Generate API Keys if they don't exist
-        keys_to_generate = [
-            "SONARR_API_KEY",
-            "RADARR_API_KEY",
-            "BAZARR_API_KEY",
-            "LIDARR_API_KEY",
-        ]
-        if self.config["PROWLARR_MODE"] == "local":
-            keys_to_generate.append("PROWLARR_API_KEY")
-
-        for key in keys_to_generate:
-            if not self.config[key]:
-                self.config[key] = secrets.token_hex(16)
-                console.print(f"[dim]Generated new {key}[/dim]")
+        try:
+            self.apply_wizard_config(submitted)
+        except ValueError as e:
+            console.print(f"[red]Setup was not saved: {e}[/red]")
+            return False
 
         self.enable_podman_socket()
 
@@ -552,6 +528,12 @@ class Installer:
             console.print(
                 f"[bold green]Homepage dashboard: http://{self.config['DASHBOARD_SERVER']}:3000[/bold green]"
             )
+        if self.config["MEDIA_SERVICE"] == "silo":
+            console.print(
+                "[yellow]Silo is pre-release. Keep its generated secret key safe and back up Silo's data before updating.[/yellow]"
+            )
+            console.print("[bold green]Silo: http://localhost:8090[/bold green]")
+        return True
 
     def save_files(self) -> None:
         """Load the template compose file and save it along with the .env file."""
@@ -565,6 +547,13 @@ class Installer:
             )
 
             try:
+                compose_path = self.install_path / "podman-compose.yml"
+                previous_services: dict[str, Any] = {}
+                if compose_path.exists():
+                    with compose_path.open("r") as existing_file:
+                        previous_compose = yaml.safe_load(existing_file) or {}
+                    previous_services = previous_compose.get("services", {})
+
                 # 1. Save .env file
                 env_content: str = ""
                 for k, v in self.config.items():
@@ -592,34 +581,44 @@ class Installer:
                 with template_path.open("r") as f:
                     compose_data = yaml.safe_load(f)
 
-                for service in ["jellyfin", "emby", "plex"]:
+                for service in ["jellyfin", "emby", "plex", "silo"]:
                     if service != self.config["MEDIA_SERVICE"]:
                         compose_data["services"].pop(service, None)
 
+                containers_to_remove: list[str] = []
+                old_media_services = {
+                    name
+                    for name in ("jellyfin", "emby", "plex", "silo")
+                    if name in previous_services
+                }
+                for old_service in old_media_services:
+                    if old_service != self.config["MEDIA_SERVICE"]:
+                        containers_to_remove.append(
+                            previous_services[old_service].get("container_name", old_service)
+                        )
+
                 if not self.config["DASHBOARD_ENABLED"]:
                     compose_data["services"].pop("homepage", None)
-                    try:
-                        subprocess.run(
-                            ["podman", "rm", "--force", "nyams-homepage"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
+                    if "homepage" in previous_services:
+                        containers_to_remove.append(
+                            previous_services["homepage"].get("container_name", "homepage")
                         )
-                    except FileNotFoundError:
-                        pass
 
                 if self.config["PROWLARR_MODE"] == "external":
                     compose_data["services"].pop("prowlarr", None)
                     compose_data["services"].pop("flaresolverr", None)
-                    try:
-                        subprocess.run(
-                            ["podman", "rm", "--force", "prowlarr", "flaresolverr"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                    except FileNotFoundError:
-                        pass
+                    for service in ("prowlarr", "flaresolverr"):
+                        if service in previous_services:
+                            containers_to_remove.append(
+                                previous_services[service].get("container_name", service)
+                            )
+
+                if not self.config["USE_VPN"] and "gluetun" in previous_services:
+                    containers_to_remove.append(
+                        previous_services["gluetun"].get("container_name", "gluetun")
+                    )
+
+                self.remove_managed_containers(containers_to_remove)
 
                 if self.config["USE_VPN"]:
                     gluetun: dict[str, Any] | None = compose_data["services"].get(
@@ -708,6 +707,48 @@ class Installer:
             except Exception as e:
                 console.print(f"[red]Failed to generate configuration: {e}[/red]")
 
+    @staticmethod
+    def remove_managed_containers(container_names: list[str]) -> None:
+        """Remove obsolete containers only when NYAMS's Compose project owns them."""
+        if not container_names:
+            return
+        try:
+            result = subprocess.run(
+                [
+                    "podman",
+                    "ps",
+                    "--all",
+                    "--filter",
+                    "label=io.podman.compose.project=nyams",
+                    "--format",
+                    "{{.Names}}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            console.print("[yellow]Podman is unavailable; obsolete NYAMS containers could not be removed.[/yellow]")
+            return
+        if result.returncode != 0:
+            console.print("[yellow]Could not inspect existing NYAMS containers before reconfiguration.[/yellow]")
+            return
+
+        managed_names = set(result.stdout.splitlines())
+        for container_name in dict.fromkeys(container_names):
+            if container_name not in managed_names:
+                continue
+            removed = subprocess.run(
+                ["podman", "rm", "--force", container_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if removed.returncode != 0:
+                console.print(
+                    f"[yellow]Could not remove obsolete NYAMS container {container_name}; check it before starting the new setup.[/yellow]"
+                )
+
     def write_homepage_config(self, compose_data: dict[str, Any]) -> None:
         """Write Homepage's local service cards and external bookmarks."""
         homepage_path = self.install_path / "homepage"
@@ -721,6 +762,7 @@ class Installer:
             "jellyfin": (8096, "Media server"),
             "emby": (8096, "Media server"),
             "plex": (32400, "Media server"),
+            "silo": (8090, "Media server"),
             "qbittorrent": (8081, "Torrent downloads"),
             "sabnzbd": (8080, "Usenet downloads"),
             "sonarr": (8989, "TV series"),
@@ -734,7 +776,7 @@ class Installer:
             if name not in compose_data.get("services", {}):
                 continue
             group = (
-                "Media" if name in {"jellyfin", "emby", "plex"}
+                "Media" if name in {"jellyfin", "emby", "plex", "silo"}
                 else "Downloads" if name in {"qbittorrent", "sabnzbd"}
                 else "Library"
             )
@@ -808,5 +850,13 @@ class Installer:
                 (self.install_path / "transcode" / "plex").mkdir(
                     parents=True, exist_ok=True
                 )
+
+            if self.config["MEDIA_SERVICE"] == "silo":
+                for silo_directory in [
+                    "transcode/silo",
+                    "download-artifacts/silo",
+                    "catalog-seeds/silo",
+                ]:
+                    (self.install_path / silo_directory).mkdir(parents=True, exist_ok=True)
 
         console.print("[green]Directories created successfully![/green]")

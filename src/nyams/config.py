@@ -27,6 +27,7 @@ DEFAULTS: dict[str, Any] = {
         else INSTALL_PATH / "media"
     ),
     "MEDIA_SERVICE": "jellyfin",
+    "SILO_SECRET_KEY": "",
     "PROWLARR_MODE": "local",
     "EXTERNAL_PROWLARR_URL": "",
     "EXTERNAL_PROWLARR_API_KEY": "",

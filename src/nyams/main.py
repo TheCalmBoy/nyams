@@ -6,7 +6,6 @@ from .config import INSTALL_PATH, settings
 from .install import Installer
 from .containers import (
     start_containers,
-    start_containers,
     stop_containers,
     restart_containers,
     remove_containers,
@@ -64,8 +63,8 @@ def common(
 @app.command(help="Install and configure NYAMS on your system.")
 def install() -> None:
     installer: Installer = Installer()
-    installer.run()
-    # After install, we should probably create/start them
+    if not installer.run():
+        raise typer.Exit(code=1)
     # Reconcile the running project with the newly generated Compose file.
     start_containers()
     if (

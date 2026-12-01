@@ -52,6 +52,39 @@ services:
       - 32410-32414:32410-32414/udp
     restart: unless-stopped
 
+  # Silo is an alternative media server. Its image bundles PostgreSQL and Redis.
+  silo:
+    image: ghcr.io/silo-server/silo-server:latest
+    container_name: silo
+    environment:
+      PORT: "8080"
+      JF_PORT: "8096"
+      ABS_PORT: "13378"
+      SILO_NET_DIRECT_UDP_PORT: "8094"
+      SILO_NET_TCP_CONGESTION: "off"
+      SILO_NET_TCP_SEND_BUFFER: "off"
+      PUID: ${PUID}
+      PGID: ${PGID}
+      TZ: ${TZ}
+      SECRET_KEY: ${SILO_SECRET_KEY}
+      ENABLE_REDIS: "true"
+      ENABLE_MEILISEARCH: "false"
+    volumes:
+      - ./config/silo:/config
+      - ${MEDIA_DIRECTORY}:/mnt/media:ro
+      - ./transcode/silo:/tmp/silo-transcode
+      - ./download-artifacts/silo:/tmp/silo-download-artifacts
+      - ./catalog-seeds/silo:/catalog-seeds:ro
+      - /proc/meminfo:/host/proc/meminfo:ro
+      - /proc/stat:/host/proc/stat:ro
+      - /proc/loadavg:/host/proc/loadavg:ro
+    ports:
+      - 8090:8080
+      - 8096:8096
+      - 13378:13378
+      - 8094:8094/udp
+    restart: unless-stopped
+
   # qBitorrent is used to download torrents
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest

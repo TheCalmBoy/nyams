@@ -11,7 +11,7 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 ## Features
 
 - Install and manage the stack through Podman Compose.
-- Choose one media server during setup: Jellyfin, Emby, or Plex.
+- Choose one media server during setup: Jellyfin, Emby, Plex, or Silo.
 - Route qBittorrent, and optionally Prowlarr, through Gluetun.
 - Configure WireGuard or OpenVPN settings for Gluetun.
 - Generate per-install API keys and configure service integrations.
@@ -23,7 +23,7 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 
 NYAMS configures these services in its Compose stack:
 
-- **Media server:** choose Jellyfin, Emby, or Plex.
+- **Media server:** choose Jellyfin, Emby, Plex, or Silo.
 - **Download clients:** qBittorrent and SABnzbd.
 - **Library automation:** Sonarr, Radarr, and Lidarr.
 - **Indexer and subtitles:** Prowlarr and Bazarr.
@@ -31,7 +31,7 @@ NYAMS configures these services in its Compose stack:
 - **Container updates:** Watchtower.
 - **Optional dashboard:** Homepage, with editable local and external service links.
 
-Jellyfin receives NYAMS's automatic first-run setup. Emby and Plex are launched with persistent configuration and media mounts; finish their first-run setup in their web interfaces.
+Jellyfin receives NYAMS's automatic first-run setup. Emby, Plex, and Silo are launched with persistent configuration and media mounts; finish their first-run setup in their web interfaces. Silo is pre-release and its configuration or migrations may change; back up its data and secret key before updating.
 
 ## Installation
 
@@ -71,7 +71,7 @@ Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/gettin
 
 ## Getting started
 
-Run the interactive setup:
+Run the setup command to open NYAMS's local browser wizard. It gathers the configuration on one page, validates it, then generates the Podman Compose file:
 
 ```bash
 nyams install
@@ -83,13 +83,17 @@ NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly
 
 ### External Prowlarr
 
-During setup, choose a local Prowlarr container or an existing external instance. In external mode NYAMS skips its local Prowlarr and FlareSolverr containers and registers Sonarr, Radarr, and Lidarr with the remote Prowlarr using its URL and API key.
+During setup, choose a local Prowlarr container or an existing external instance. In external mode NYAMS skips its local Prowlarr and FlareSolverr containers and registers Sonarr, Radarr, and Lidarr with the remote Prowlarr using its URL and API key. Sonarr is required for automatic app registration; Radarr and Lidarr are optional. Remote FlareSolverr and Prowlarr's own qBittorrent download-client workflow are not provisioned automatically; configure those on the remote Prowlarr if you use them. The *Arr apps can still send downloads to NYAMS's qBittorrent directly.
 
-Prowlarr must be able to reach each app. Enter the URL that the Prowlarr server can use for Sonarr, Radarr, and Lidarr; leave an app URL blank to skip its automatic registration. `localhost` and Compose service names only work when both sides share a network. For Railway, use a public HTTPS domain or a secure network path from Railway to the apps at home. Railway private networking only connects services within the same Railway project and environment. See [Railway private networking](https://docs.railway.com/networking/private-networking/how-it-works) and the [Prowlarr application settings](https://wiki.servarr.com/en/prowlarr/settings).
+Prowlarr must reach Sonarr, Radarr, and Lidarr at the app URLs entered during setup. Those apps also need to reach the Prowlarr URL for indexer sync. The apps do not have to be hosted externally: they can stay on the NYAMS machine if a private tunnel or restricted route connects both sides. Sonarr is required for automatic registration; Radarr and Lidarr can be left blank to skip them. `localhost` and Compose service names only work when both sides share a network. Railway private networking only connects services within the same Railway project and environment, so a Railway Prowlarr needs another route to apps at home. See [Railway private networking](https://docs.railway.com/networking/private-networking/how-it-works) and the [Prowlarr application settings](https://wiki.servarr.com/en/prowlarr/settings).
 
 ### Homepage dashboard
 
 The installer can enable Homepage on port `3000`. It contains links only and does not use the Podman API socket. NYAMS generates links for the selected local services and adds the external Prowlarr URL when configured. Add other external links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`). Set the dashboard host allowlist when accessing it with a LAN hostname or address; do not expose the dashboard directly to the public internet without authentication and TLS.
+
+### Silo
+
+NYAMS runs Silo's integrated container on port `8090`, using your media directory read-only. The initial account and libraries are configured in Silo's web interface. NYAMS generates and stores Silo's required encryption key in its protected `.env` file. Silo is pre-release; back up the data and key before updating. See the [Silo project README](https://github.com/Silo-Server/silo-server#readme) for current status and deployment details.
 
 ## CLI
 
