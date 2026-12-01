@@ -18,7 +18,7 @@ from .containers import (
 from .vpn import check_vpn as vpn_check
 from .utils import backup_data, restore_data
 from .doctor import run_doctor
-from .integrations import register_external_prowlarr
+from .integrations import configure_external_qbittorrent, register_external_prowlarr
 
 app: typer.Typer = typer.Typer(
     help="NYAMS - Python Yet Another Media Server CLI",
@@ -67,6 +67,7 @@ def install() -> None:
         raise typer.Exit(code=1)
     # Reconcile the running project with the newly generated Compose file.
     start_containers()
+    configure_external_qbittorrent(installer.config)
     if (
         installer.config.get("PROWLARR_ENABLED", True)
         and installer.config.get("PROWLARR_MODE") == "external"

@@ -71,6 +71,8 @@ _FORM_DEFAULTS: dict[str, Any] = {
     "QBITTORRENT_ENABLED": True,
     "QBITTORRENT_EXTERNAL_URL": "",
     "QBITTORRENT_EXTERNAL_USERNAME": "",
+    "QBITTORRENT_EXTERNAL_REMOTE_PATH": "",
+    "QBITTORRENT_EXTERNAL_LOCAL_PATH": "",
     "SABNZBD_MODE": "local",
     "SABNZBD_ENABLED": False,
     "SABNZBD_EXTERNAL_URL": "",
@@ -333,6 +335,33 @@ def _validate_submission(
             values[url_name] = (
                 str(initial.get(url_name, "")) if not enabled else ""
             )
+
+    if values.get("QBITTORRENT_ENABLED") and values.get("QBITTORRENT_MODE") == "external":
+        remote_path = text("QBITTORRENT_EXTERNAL_REMOTE_PATH", "qBittorrent download path")
+        if not remote_path:
+            errors["QBITTORRENT_EXTERNAL_REMOTE_PATH"] = (
+                "Enter the download path as qBittorrent reports it so Sonarr/Radarr can map it."
+            )
+        elif "\n" in remote_path or "\r" in remote_path:
+            errors["QBITTORRENT_EXTERNAL_REMOTE_PATH"] = "Enter a single path."
+        else:
+            values["QBITTORRENT_EXTERNAL_REMOTE_PATH"] = remote_path.rstrip("/\\")
+        local_path = text("QBITTORRENT_EXTERNAL_LOCAL_PATH", "local download folder")
+        if not local_path:
+            errors["QBITTORRENT_EXTERNAL_LOCAL_PATH"] = (
+                "Enter the folder on this computer where the qBittorrent downloads are available."
+            )
+        elif "\n" in local_path or "\r" in local_path:
+            errors["QBITTORRENT_EXTERNAL_LOCAL_PATH"] = "Enter a single path."
+        else:
+            values["QBITTORRENT_EXTERNAL_LOCAL_PATH"] = local_path.rstrip("/\\")
+    else:
+        values["QBITTORRENT_EXTERNAL_REMOTE_PATH"] = str(
+            initial.get("QBITTORRENT_EXTERNAL_REMOTE_PATH", "")
+        )
+        values["QBITTORRENT_EXTERNAL_LOCAL_PATH"] = str(
+            initial.get("QBITTORRENT_EXTERNAL_LOCAL_PATH", "")
+        )
 
     prowlarr_enabled = checkbox("PROWLARR_ENABLED")
     values["PROWLARR_ENABLED"] = prowlarr_enabled

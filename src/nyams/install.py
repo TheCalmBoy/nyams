@@ -117,6 +117,29 @@ class Installer:
             self.config["QBITTORRENT_ENABLED"]
             and self.config["QBITTORRENT_MODE"] == "local"
         )
+        remote_download_path = str(
+            submitted.get("QBITTORRENT_EXTERNAL_REMOTE_PATH", "")
+        ).strip()
+        self.config["QBITTORRENT_EXTERNAL_REMOTE_PATH"] = remote_download_path
+        local_download_path = str(
+            submitted.get("QBITTORRENT_EXTERNAL_LOCAL_PATH", "")
+        ).strip()
+        self.config["QBITTORRENT_EXTERNAL_LOCAL_PATH"] = local_download_path
+        if (
+            self.config["QBITTORRENT_ENABLED"]
+            and self.config["QBITTORRENT_MODE"] == "external"
+            and not remote_download_path
+        ):
+            raise ValueError(
+                "External qBittorrent needs its download path for Sonarr/Radarr path mapping"
+            )
+        if self.config["QBITTORRENT_ENABLED"] and self.config["QBITTORRENT_MODE"] == "external":
+            local_path = Path(local_download_path).expanduser()
+            if not local_download_path or not local_path.is_dir():
+                raise ValueError(
+                    "External qBittorrent needs a local download folder that exists on this computer"
+                )
+            self.config["QBITTORRENT_EXTERNAL_LOCAL_PATH"] = str(local_path.resolve())
 
         self.custom_services_yaml = str(submitted.get("CUSTOM_SERVICES_YAML", ""))
         self.custom_services = submitted.get("CUSTOM_SERVICES", {})
@@ -704,6 +727,43 @@ class Installer:
                     if not self.config.get(enabled_key, False):
                         compose_data["services"].pop(service, None)
 
+                # In rootless Podman, the invoking host user is mapped to UID 0
+                # inside containers by default. LinuxServer images run their
+                # apps as `abc` using PUID/PGID, so mapping those to the host
+                # user's IDs makes shared bind mounts appear owned by root and
+                # unwritable by `abc`. PUID/PGID 0 maps back to the unprivileged
+                # host user in rootless Podman and keeps these media paths writable.
+                if self.is_linux:
+                    try:
+                        rootless_result = subprocess.run(
+                            ["podman", "info", "--format", "{{.Host.Security.Rootless}}"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        is_rootless_podman = (
+                            rootless_result.returncode == 0
+                            and rootless_result.stdout.strip().lower() == "true"
+                        )
+                    except FileNotFoundError:
+                        is_rootless_podman = False
+                    if is_rootless_podman:
+                        for service in (
+                            "sonarr", "radarr", "lidarr", "bazarr",
+                            "qbittorrent", "sabnzbd",
+                        ):
+                            service_config = compose_data["services"].get(service)
+                            environment = (
+                                service_config.get("environment", [])
+                                if service_config else []
+                            )
+                            if service_config and isinstance(environment, list):
+                                service_config["environment"] = [
+                                    "PUID=0" if item.startswith("PUID=") else
+                                    "PGID=0" if item.startswith("PGID=") else item
+                                    for item in environment
+                                ]
+
                 prowlarr_service = compose_data["services"].get("prowlarr")
                 if prowlarr_service:
                     prowlarr_environment = prowlarr_service.get("environment", [])
@@ -736,6 +796,13 @@ class Installer:
                         app_service.setdefault("environment", []).append(
                             f"QBITTORRENT_LOCAL_ENABLED={str(self.config['QBITTORRENT_LOCAL_ENABLED']).lower()}"
                         )
+                        if (
+                            self.config.get("QBITTORRENT_ENABLED")
+                            and self.config.get("QBITTORRENT_MODE") == "external"
+                        ):
+                            app_service.setdefault("volumes", []).append(
+                                f"{self.config['QBITTORRENT_EXTERNAL_LOCAL_PATH']}:/external-downloads"
+                            )
 
                 managed_services = {
                     "jellyfin", "emby", "plex", "silo", "sonarr", "radarr", "lidarr",

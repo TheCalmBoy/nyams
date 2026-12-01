@@ -1,6 +1,8 @@
 """Integrations with services hosted outside the NYAMS Compose project."""
 
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 from rich.console import Console
@@ -138,3 +140,156 @@ def register_external_prowlarr(config: dict[str, Any]) -> None:
             + ", ".join(skipped)
             + ".[/yellow]"
         )
+
+
+def configure_external_qbittorrent(config: dict[str, Any]) -> None:
+    """Connect enabled local or external Arr apps to an existing qBittorrent."""
+    if not config.get("QBITTORRENT_ENABLED") or config.get("QBITTORRENT_MODE") != "external":
+        return
+
+    qbit_url = str(config.get("QBITTORRENT_EXTERNAL_URL", "")).rstrip("/")
+    remote_path = str(config.get("QBITTORRENT_EXTERNAL_REMOTE_PATH", "")).rstrip("/\\")
+    local_path = str(config.get("QBITTORRENT_EXTERNAL_LOCAL_PATH", "")).rstrip("/\\")
+    parsed = urlsplit(qbit_url)
+    if not parsed.hostname or not remote_path or not local_path:
+        console.print("[red]External qBittorrent is missing its URL or download path mapping.[/red]")
+        return
+
+    qbit_host = parsed.hostname
+    qbit_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    qbit_url_base = parsed.path.strip("/")
+    category_fields = {
+        "SONARR": ("Sonarr", "v3", "tvCategory", "tv"),
+        "RADARR": ("Radarr", "v3", "movieCategory", "movies"),
+        "LIDARR": ("Lidarr", "v1", "musicCategory", "music"),
+    }
+    configured = 0
+    failed: list[str] = []
+
+    for prefix, (title, api_version, category_name, category) in category_fields.items():
+        if not config.get(f"{prefix}_ENABLED", False):
+            continue
+        if config.get(f"{prefix}_MODE") == "external":
+            failed.append(f"{title} (configure qBittorrent and its download path mapping in the external app)")
+            continue
+        else:
+            port = {"SONARR": 8989, "RADARR": 7878, "LIDARR": 8686}[prefix]
+            app_url = f"http://127.0.0.1:{port}"
+            api_key = str(config.get(f"{prefix}_API_KEY", ""))
+        if not app_url or not api_key:
+            failed.append(f"{title} (missing URL or API key)")
+            continue
+
+        root = f"{app_url}/api/{api_version}"
+        headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
+        try:
+            ready = False
+            for _ in range(15):
+                try:
+                    status = requests.get(f"{root}/system/status", headers=headers, timeout=5)
+                    if status.ok:
+                        ready = True
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(2)
+            if not ready:
+                failed.append(f"{title} (not reachable)")
+                continue
+
+            schema_response = requests.get(
+                f"{root}/downloadclient/schema", headers=headers, timeout=15
+            )
+            schema_response.raise_for_status()
+            schemas = schema_response.json()
+            schema = next(
+                (
+                    item for item in schemas
+                    if str(item.get("implementation", "")).casefold() == "qbittorrent"
+                ),
+                None,
+            )
+            if schema is None:
+                failed.append(f"{title} (qBittorrent client type unavailable)")
+                continue
+
+            updates: dict[str, Any] = {
+                "host": qbit_host,
+                "port": qbit_port,
+                "useSsl": parsed.scheme == "https",
+                "urlBase": qbit_url_base,
+                "username": str(config.get("QBITTORRENT_EXTERNAL_USERNAME", "")),
+                "password": str(config.get("QBITTORRENT_EXTERNAL_PASSWORD", "")),
+                category_name: category,
+            }
+            schema["name"] = "qBittorrent (NYAMS)"
+            schema["enable"] = True
+            schema["fields"] = _merge_fields(schema.get("fields", []), updates)
+
+            clients_response = requests.get(f"{root}/downloadclient", headers=headers, timeout=15)
+            clients_response.raise_for_status()
+            clients = clients_response.json()
+            existing = next(
+                (
+                    item for item in clients
+                    if item.get("name") == "qBittorrent (NYAMS)"
+                    or str(item.get("implementation", "")).casefold() == "qbittorrent"
+                ),
+                None,
+            )
+            if existing:
+                schema["id"] = existing["id"]
+                response = requests.put(
+                    f"{root}/downloadclient/{existing['id']}",
+                    headers=headers,
+                    json={**existing, **schema},
+                    timeout=20,
+                )
+            else:
+                response = requests.post(
+                    f"{root}/downloadclient", headers=headers, json=schema, timeout=20
+                )
+            response.raise_for_status()
+
+            mapping_response = requests.get(
+                f"{root}/remotepathmapping", headers=headers, timeout=15
+            )
+            mapping_response.raise_for_status()
+            mappings = mapping_response.json()
+            mapping = next(
+                (
+                    item for item in mappings
+                    if item.get("host", "").casefold() == qbit_host.casefold()
+                    and item.get("remotePath", "").rstrip("/\\") == remote_path
+                ),
+                None,
+            )
+            path_payload = {
+                "host": qbit_host,
+                "remotePath": remote_path,
+                "localPath": "/external-downloads",
+            }
+            if mapping:
+                path_payload["id"] = mapping["id"]
+                path_response = requests.put(
+                    f"{root}/remotepathmapping/{mapping['id']}",
+                    headers=headers,
+                    json={**mapping, **path_payload},
+                    timeout=15,
+                )
+            else:
+                path_response = requests.post(
+                    f"{root}/remotepathmapping",
+                    headers=headers,
+                    json=path_payload,
+                    timeout=15,
+                )
+            path_response.raise_for_status()
+            configured += 1
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            failed.append(f"{title} (configuration failed: {exc.__class__.__name__})")
+
+    if configured:
+        console.print(f"[green]Connected {configured} Arr app(s) to external qBittorrent.[/green]")
+    if failed:
+        console.print("[yellow]Could not configure: " + ", ".join(failed) + ".[/yellow]")
