@@ -263,18 +263,6 @@ services:
       - "8191:8191"
     restart: unless-stopped
 
-  # Homepage provides static links to NYAMS and user-managed services.
-  homepage:
-    image: ghcr.io/gethomepage/homepage:latest
-    container_name: nyams-homepage
-    environment:
-      HOMEPAGE_ALLOWED_HOSTS: ${DASHBOARD_ALLOWED_HOSTS:-localhost:3000}
-    volumes:
-      - ${INSTALL_DIRECTORY}/homepage:/app/config
-    ports:
-      - 3000:3000
-    restart: unless-stopped
-
   # Watchtower is going to keep our instances updated
   watchtower:
     image: docker.io/nickfedor/watchtower

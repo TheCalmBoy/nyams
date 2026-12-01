@@ -23,7 +23,7 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 - Route qBittorrent, and optionally Prowlarr, through Gluetun.
 - Configure WireGuard or OpenVPN settings for Gluetun.
 - Generate per-install API keys and configure service integrations.
-- Optionally run a simple Homepage link page for local and external services.
+- Bring setup, service links, controls, logs, and resource readings into one browser dashboard.
 - Start, stop, restart, update, inspect, back up, and restore the stack.
 - Use the same CLI on Linux and Windows with OS-specific Compose files.
 
@@ -37,7 +37,6 @@ NYAMS configures these services in its Compose stack:
 - **Indexer and subtitles:** Prowlarr and Bazarr.
 - **Optional VPN and indexer proxy:** Gluetun and FlareSolverr.
 - **Container updates:** Watchtower.
-- **Optional dashboard:** Homepage, with editable local and external service links.
 
 Jellyfin receives NYAMS's automatic first-run setup. Emby, Plex, and Silo are launched with persistent configuration and media mounts; finish their first-run setup in their web interfaces. Silo is pre-release and its configuration or migrations may change; back up its data and secret key before updating.
 
@@ -79,7 +78,7 @@ Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/gettin
 
 ## Getting started
 
-Run NYAMS to open the control center. On first use, choose **Configure stack** there to enter your settings; saving creates and starts the stack. If you run `nyams install`, the browser setup flow starts the stack and then opens the same control center. Later `nyams` runs bring the saved stack up and open it again:
+Run NYAMS to open the control center. On first use, choose **Configure stack** there to enter your settings; saving creates and starts the stack. `nyams install` opens the same control center. Later `nyams` runs bring the saved stack up and open it again. Configuration stays in the same browser tab, and startup output appears under Activity:
 
 ```bash
 nyams
@@ -113,10 +112,6 @@ Use the **Additional containers** box to add services alongside the default NYAM
 During setup, choose a local Prowlarr container or an existing external instance. In external mode NYAMS skips its local Prowlarr and FlareSolverr containers and registers Sonarr, Radarr, and Lidarr with the remote Prowlarr using its URL and API key. Sonarr is required for automatic app registration; Radarr and Lidarr are optional. Remote FlareSolverr and Prowlarr's own qBittorrent download-client workflow are not provisioned automatically; configure those on the remote Prowlarr if you use them. The *Arr apps can still send downloads to NYAMS's qBittorrent directly.
 
 Prowlarr must reach Sonarr, Radarr, and Lidarr at the app URLs entered during setup. Those apps also need to reach the Prowlarr URL for indexer sync. The apps do not have to be hosted externally: they can stay on the NYAMS machine if a private tunnel or restricted route connects both sides. Sonarr is required for automatic registration; Radarr and Lidarr can be left blank to skip them. `localhost` and Compose service names only work when both sides share a network. Railway private networking only connects services within the same Railway project and environment, so a Railway Prowlarr needs another route to apps at home. See [Railway private networking](https://docs.railway.com/networking/private-networking/how-it-works) and the [Prowlarr application settings](https://wiki.servarr.com/en/prowlarr/settings).
-
-### Homepage dashboard
-
-The installer can enable Homepage's simple link page on port `3000`. It contains links only and does not manage containers. NYAMS's management dashboard opens separately on port `8765` after setup. Homepage links include selected local services and any external service URLs entered in setup. Add other links by editing `~/.config/nyams/homepage/bookmarks.yaml` (Windows: `%APPDATA%/nyams/homepage/bookmarks.yaml`).
 
 ### Silo
 

@@ -51,15 +51,18 @@
     #form-status { min-height:1.4em; color:var(--muted); font-size:.9rem; }
     #success { display:none; padding:28px; border:1px solid #45624d; border-radius:18px; background:#19271f; }
     #success h2 { margin-bottom:7px; color:#c5f2ce; font-size:1.5rem; }
+    .back-link { display:inline-flex; align-items:center; gap:8px; margin:0 0 20px; color:var(--accent2); text-decoration:none; font-size:.9rem; font-weight:650; }
+    .back-link:hover { color:#fff; }
     @media(max-width:640px) { main { margin:24px auto 44px; } section { padding:17px; } .grid,.choice-row { grid-template-columns:1fr; } .wide { grid-column:auto; } .actions { align-items:stretch; flex-direction:column-reverse; } button.primary { width:100%; } }
   </style>
 </head>
 <body>
 <main>
+  <a class="back-link" href="{{RETURN_URL}}" {{RETURN_LINK_HIDDEN}}>← Back to NYAMS</a>
   <header>
     <div class="eyebrow">NYAMS · Initial setup</div>
     <h1>Build your media server</h1>
-    <p>Choose your services and enter their settings here. NYAMS saves the configuration and starts the stack when you submit.</p>
+    <p>Choose your services and enter their settings here. NYAMS saves your choices and shows the apply process in the control center.</p>
   </header>
 
   <form id="setup-form" autocomplete="off">
@@ -140,13 +143,7 @@
     </section>
 
     <section>
-      <div class="section-head"><span class="number">5</span><div><h2>Optional service links</h2><p>Homepage is a simple link page. NYAMS management opens separately after setup.</p></div></div>
-      <label class="checkline"><input id="DASHBOARD_ENABLED" name="DASHBOARD_ENABLED" type="checkbox" {{DASHBOARD_ENABLED_CHECKED}}> Install Homepage link page on port 3000</label>
-      <div id="dashboard-host" class="conditional" hidden style="margin-top:14px"><label for="DASHBOARD_SERVER">Name or IP you use to open Homepage</label><input id="DASHBOARD_SERVER" name="DASHBOARD_SERVER" value="{{DASHBOARD_SERVER}}" placeholder="localhost or 192.168.1.20"><span class="field-error" data-error-for="DASHBOARD_SERVER"></span></div>
-    </section>
-
-    <section>
-      <div class="section-head"><span class="number">6</span><div><h2>VPN routing</h2><p>Optionally route qBittorrent through Gluetun.</p></div></div>
+      <div class="section-head"><span class="number">5</span><div><h2>VPN routing</h2><p>Optionally route qBittorrent through Gluetun.</p></div></div>
       <label class="checkline"><input id="USE_VPN" name="USE_VPN" type="checkbox" {{USE_VPN_CHECKED}}> Route qBittorrent through a VPN</label>
       <div id="vpn-settings" class="conditional subpanel" hidden>
         <div class="grid">
@@ -162,12 +159,12 @@
     </section>
 
     <section>
-      <div class="section-head"><span class="number">7</span><div><h2>Maintenance</h2><p>Watchtower can check for and apply container updates.</p></div></div>
+      <div class="section-head"><span class="number">6</span><div><h2>Maintenance</h2><p>Watchtower can check for and apply container updates.</p></div></div>
       <label class="checkline"><input id="WATCHTOWER_ENABLED" name="WATCHTOWER_ENABLED" type="checkbox" {{WATCHTOWER_ENABLED_CHECKED}}> Run Watchtower locally</label>
     </section>
 
     <section>
-      <div class="section-head"><span class="number">8</span><div><h2>Optional additions</h2><p>Enable extra services when you want their features.</p></div></div>
+      <div class="section-head"><span class="number">7</span><div><h2>Optional additions</h2><p>Enable extra services when you want their features.</p></div></div>
       <div class="addon-list">
         <label class="checkline"><input id="SEERR_ENABLED" name="SEERR_ENABLED" type="checkbox" {{SEERR_ENABLED_CHECKED}}> Include Seerr (formerly Jellyseerr)</label><span class="field-error" data-error-for="SEERR_ENABLED"></span>
         <p>Gives you and your household a searchable page to request movies and shows. Connects to your media server and Sonarr/Radarr from its first-run setup.</p>
@@ -188,7 +185,7 @@
     </section>
 
     <div id="form-status" role="status" aria-live="polite"></div>
-    <div class="actions"><button class="secondary" id="cancel" type="button">Cancel setup</button><button class="primary" id="save" type="submit">Save and start NYAMS</button></div>
+    <div class="actions"><button class="secondary" id="cancel" type="button">Cancel</button><button class="primary" id="save" type="submit">Save and start NYAMS</button></div>
   </form>
 
   <section id="success" role="status"><h2>Configuration saved</h2><p>You can close this tab. NYAMS is preparing and starting the selected services.</p></section>
@@ -196,7 +193,6 @@
 <script nonce="{{SCRIPT_NONCE}}">
   const form = document.getElementById('setup-form');
   const prowlarrPanel = document.getElementById('external-prowlarr');
-  const dashboardHost = document.getElementById('dashboard-host');
   const vpnPanel = document.getElementById('vpn-settings');
   const vpnForwarding = document.getElementById('port-forwarding-provider');
   const vpnLocalProwlarr = document.getElementById('USE_PROWLARR_VPN');
@@ -207,6 +203,7 @@
   const externalApiKeyRequired = externalApiKey.required;
   const sonarrUrl = document.getElementById('SONARR_PROWLARR_URL');
   const csrf = '{{CSRF_TOKEN}}';
+  const returnUrl = '{{RETURN_URL}}';
   const serviceModes = [
     ['MEDIA_SERVER_ENABLED','MEDIA_SERVER_MODE','MEDIA_SERVER_EXTERNAL_PANEL','MEDIA_SERVER_EXTERNAL_URL'],
     ['SONARR_ENABLED','SONARR_MODE','SONARR_PANEL','SONARR_EXTERNAL_URL'],
@@ -238,7 +235,6 @@
     externalApiKey.required = external && externalApiKeyRequired;
     sonarrUrl.required = external && document.getElementById('SONARR_ENABLED').checked;
     vpnLocalProwlarr.closest('.checkline').hidden = !prowlarrEnabled || selectedMode() === 'external';
-    dashboardHost.hidden = !document.getElementById('DASHBOARD_ENABLED').checked;
     const qbitLocal = document.getElementById('QBITTORRENT_ENABLED').checked && document.getElementById('QBITTORRENT_MODE').value === 'local';
     if (!qbitLocal) document.getElementById('USE_VPN').checked = false;
     vpnPanel.hidden = !document.getElementById('USE_VPN').checked || !qbitLocal;
@@ -282,6 +278,10 @@
         button.disabled = false;
         return;
       }
+      if (result.jobId && returnUrl) {
+        window.location.replace(`${returnUrl}?job=${encodeURIComponent(result.jobId)}`);
+        return;
+      }
       form.hidden = true;
       status.hidden = true;
       document.getElementById('success').style.display = 'block';
@@ -294,7 +294,9 @@
     status.textContent = 'Cancelling setup…';
     try {
       const response = await fetch(window.location.pathname, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'cancel',csrf})});
-      if (!response.ok) throw new Error('cancel failed');
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error('cancel failed');
+      if (returnUrl) { window.location.replace(returnUrl); return; }
       form.hidden = true;
       status.textContent = 'Setup cancelled. No configuration was saved.';
     } catch (_) {

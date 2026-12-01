@@ -85,13 +85,11 @@ _FORM_DEFAULTS: dict[str, Any] = {
     "SONARR_PROWLARR_URL": "",
     "RADARR_PROWLARR_URL": "",
     "LIDARR_PROWLARR_URL": "",
-    "DASHBOARD_ENABLED": True,
     "WATCHTOWER_ENABLED": True,
     "SEERR_ENABLED": False,
     "UNPACKERR_ENABLED": False,
     "RECYCLARR_ENABLED": False,
     "RECYCLARR_API_KEY": "",
-    "DASHBOARD_SERVER": "localhost",
     "USE_VPN": False,
     "VPN_SERVICE": "",
     "VPN_TYPE": "openvpn",
@@ -139,31 +137,6 @@ def _valid_http_url(value: str) -> str | None:
     return value.rstrip("/")
 
 
-def _valid_dashboard_host(value: str) -> str | None:
-    """Accept a hostname or IP (optionally entered as an HTTP URL)."""
-    value = value.strip()
-    if not value:
-        return None
-    candidate = value if "://" in value else f"http://{value}"
-    try:
-        parsed = urlsplit(candidate)
-        parsed.port
-    except ValueError:
-        return None
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in {"", "/"}
-        or parsed.port is not None
-    ):
-        return None
-    return parsed.hostname
-
-
 def _secret_status(initial: dict[str, Any]) -> dict[str, bool]:
     """Read non-secret indicators supplied by the caller for saved credentials."""
     supplied = initial.get("_saved_secrets", {})
@@ -182,10 +155,13 @@ def _render_page(
     saved_secrets: dict[str, bool],
     csrf_token: str,
     script_nonce: str,
+    return_url: str = "",
 ) -> str:
     replacements: dict[str, str] = {
         "{{CSRF_TOKEN}}": html.escape(csrf_token, quote=True),
         "{{SCRIPT_NONCE}}": html.escape(script_nonce, quote=True),
+        "{{RETURN_URL}}": html.escape(return_url, quote=True),
+        "{{RETURN_LINK_HIDDEN}}": "" if return_url else "hidden",
     }
     for key in _FORM_DEFAULTS:
         value = values.get(key, _FORM_DEFAULTS[key])
@@ -204,9 +180,6 @@ def _render_page(
             replacements[f"{{{{{mode_name}_{mode.upper()}_SELECTED}}}}"] = (
                 "selected" if values.get(mode_name, "local") == mode else ""
             )
-    replacements["{{DASHBOARD_ENABLED_CHECKED}}"] = (
-        "checked" if _is_checked(values.get("DASHBOARD_ENABLED", True)) else ""
-    )
     replacements["{{WATCHTOWER_ENABLED_CHECKED}}"] = (
         "checked" if _is_checked(values.get("WATCHTOWER_ENABLED", True)) else ""
     )
@@ -422,18 +395,6 @@ def _validate_submission(
                 "LIDARR_PROWLARR_URL": "",
             }
         )
-
-    dashboard_enabled = checkbox("DASHBOARD_ENABLED")
-    values["DASHBOARD_ENABLED"] = dashboard_enabled
-    if dashboard_enabled:
-        server = text("DASHBOARD_SERVER", "dashboard hostname")
-        normalized_server = _valid_dashboard_host(server)
-        if not normalized_server:
-            errors["DASHBOARD_SERVER"] = "Enter a hostname or IP without a port or path."
-        else:
-            values["DASHBOARD_SERVER"] = normalized_server
-    else:
-        values["DASHBOARD_SERVER"] = str(initial.get("DASHBOARD_SERVER", "localhost"))
 
     values["WATCHTOWER_ENABLED"] = checkbox("WATCHTOWER_ENABLED")
     for toggle_name in ("SEERR_ENABLED", "UNPACKERR_ENABLED", "RECYCLARR_ENABLED"):

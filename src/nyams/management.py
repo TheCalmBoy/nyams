@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import ipaddress
+import os
+import re
 import secrets
 import shutil
 import socket
@@ -40,7 +42,6 @@ SERVICE_INFO = {
     "sabnzbd": ("SABnzbd", "Usenet downloads", 8080),
     "bazarr": ("Bazarr", "Subtitles", 6767),
     "flaresolverr": ("FlareSolverr", "Indexer helper", 8191),
-    "homepage": ("Homepage", "Service links", 3000),
     "watchtower": ("Watchtower", "Container updates", None),
     "seerr": ("Seerr", "Media requests", 5055),
     "unpackerr": ("Unpackerr", "Archive extraction", None),
@@ -145,6 +146,38 @@ def _json_lines(raw: str) -> list[dict[str, Any]]:
         return values
 
 
+def _parse_percent(value: Any) -> float | None:
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*", str(value or ""))
+    return float(match.group(1)) if match else None
+
+
+def _parse_used_bytes(value: Any) -> int | None:
+    """Parse the used side of Podman's `MemUsage` reading into bytes."""
+    used = str(value or "").split("/", 1)[0].strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?i?B)", used, re.IGNORECASE)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2).upper()
+    if unit == "B":
+        return int(amount)
+    exponent = "KMGTPE".index(unit[0]) + 1
+    base = 1024 if "I" in unit else 1000
+    return int(amount * (base ** exponent))
+
+
+def _host_memory_bytes() -> int | None:
+    """Read total physical memory on Linux; return None where unavailable."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as memory_info:
+            for line in memory_info:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def _lan_ipv4() -> str:
     """Pick a private LAN address, skipping VPN and container interfaces."""
     excluded = ("lo", "docker", "podman", "virbr", "tun", "tap", "wg", "tailscale", "mihomo")
@@ -237,6 +270,7 @@ def _snapshot() -> dict[str, Any]:
                 stats_by_name[str(name).lstrip("/")] = stat
 
     services: list[dict[str, Any]] = []
+    host_cpu_count = os.cpu_count() or 0
     custom_names: dict[str, Any] = {}
     custom_file = get_install_path() / "custom-services.yml"
     if custom_file.exists():
@@ -274,10 +308,6 @@ def _snapshot() -> dict[str, Any]:
             enabled = bool(settings.get("USE_VPN", False))
             mode = "local"
             external_url = ""
-        elif name == "homepage":
-            enabled = bool(settings.get("DASHBOARD_ENABLED", True))
-            mode = "local"
-            external_url = ""
         elif name in SERVICE_INFO:
             enabled = bool(settings.get(enabled_key, name not in {"seerr", "unpackerr", "recyclarr", "flaresolverr", "gluetun"}))
             mode = settings.get(f"{name.upper()}_MODE", "local")
@@ -295,6 +325,18 @@ def _snapshot() -> dict[str, Any]:
             container_name = str(names).lstrip("/") or name
         stat = stats_by_name.get(container_name, {})
         urls = external_url or (f"http://localhost:{port}" if port and mode == "local" else "")
+        cpu_value = stat.get("CPUPerc") or stat.get("CPU %") or stat.get("cpu_percent")
+        memory_value = stat.get("MemUsage") or stat.get("MemUsageStr") or stat.get("mem_usage")
+        # Podman's percentage is expressed relative to one logical CPU core.
+        # Normalize to total host CPU capacity so the dashboard meter stays
+        # meaningful on machines with more than one core.
+        raw_cpu_percent = _parse_percent(cpu_value)
+        cpu_percent = (
+            raw_cpu_percent / host_cpu_count
+            if raw_cpu_percent is not None and host_cpu_count > 0
+            else None
+        )
+        memory_bytes = _parse_used_bytes(memory_value)
         services.append({
             "name": name,
             "title": title,
@@ -307,12 +349,27 @@ def _snapshot() -> dict[str, Any]:
             "containerName": container_name,
             "url": urls,
             "port": port,
-            "cpu": stat.get("CPUPerc") or stat.get("CPU %") or stat.get("cpu_percent") or "—",
-            "memory": stat.get("MemUsage") or stat.get("MemUsageStr") or stat.get("mem_usage") or "—",
-            "memoryPercent": stat.get("MemPerc") or stat.get("Mem %") or stat.get("mem_percent") or "—",
+            "cpuPercent": cpu_percent,
+            "memoryBytes": memory_bytes,
             "network": stat.get("NetIO") or stat.get("net_io") or "—",
             "image": str(container.get("Image", "")) if container else "",
         })
+    running_local = [
+        service for service in services
+        if service["configured"]
+        and service["mode"] == "local"
+        and str(service["state"]).casefold() == "running"
+    ]
+    cpu_samples = [item["cpuPercent"] for item in running_local]
+    memory_samples = [item["memoryBytes"] for item in running_local]
+    metrics_complete = stats_result.returncode == 0
+    if running_local:
+        metrics_complete = metrics_complete and all(value is not None for value in cpu_samples)
+        memory_complete = stats_result.returncode == 0 and all(
+            value is not None for value in memory_samples
+        )
+    else:
+        memory_complete = stats_result.returncode == 0
     return {
         "configured": (get_install_path() / "podman-compose.yml").exists(),
         "services": services,
@@ -323,6 +380,20 @@ def _snapshot() -> dict[str, Any]:
             "external": sum(x["enabled"] and x["mode"] == "external" for x in services),
         },
         "jobs": _recent_jobs(),
+        "resources": {
+            "available": stats_result.returncode == 0,
+            "runningContainers": len(running_local),
+            "cpuPercent": round(sum(value for value in cpu_samples if value is not None), 2)
+            if metrics_complete and host_cpu_count > 0 else None,
+            "hostCpuCount": host_cpu_count or None,
+            "cpuCores": round(
+                sum(value for value in cpu_samples if value is not None) * host_cpu_count / 100,
+                3,
+            ) if metrics_complete and host_cpu_count > 0 else None,
+            "memoryBytes": sum(value for value in memory_samples if value is not None)
+            if memory_complete else None,
+            "hostMemoryBytes": _host_memory_bytes(),
+        },
         "engine": "Podman",
         "engineError": result.stderr if result.returncode else "",
         "mediaDirectory": str(settings.get("MEDIA_DIRECTORY", "")),
@@ -525,8 +596,6 @@ def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str
         settings["PROWLARR_ENABLED"] = enabled
     elif service == "gluetun":
         settings["USE_VPN"] = enabled
-    elif service == "homepage":
-        settings["DASHBOARD_ENABLED"] = enabled
     elif service not in SERVICE_INFO:
         custom_path = get_install_path() / "custom-services.yml"
         custom_data = yaml.safe_load(custom_path.read_text(encoding="utf-8")) if custom_path.exists() else {}
@@ -578,10 +647,10 @@ def _safe_initial() -> tuple[dict[str, Any], dict[str, bool]]:
     return initial, _secret_status(initial)
 
 
-def _setup_page(csrf: str, nonce: str) -> str:
+def _setup_page(csrf: str, nonce: str, return_url: str) -> str:
     initial, saved = _safe_initial()
     template = files("nyams.templates").joinpath("setup.html").read_text(encoding="utf-8")
-    return _render_page(template, initial, saved, csrf, nonce)
+    return _render_page(template, initial, saved, csrf, nonce, return_url)
 
 
 def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
@@ -594,7 +663,7 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
     dashboard = html_page.replace("{{TOKEN}}", token).replace("{{CSRF}}", csrf).replace("{{NONCE}}", nonce)
     route = f"/{token}"
     setup_route = f"{route}/configure/{csrf}"
-    setup = _setup_page(csrf, nonce)
+    setup = _setup_page(csrf, nonce, route)
     class LocalServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
@@ -680,6 +749,9 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
                 return
             path = urlsplit(self.path).path
             if path == setup_route:
+                if payload.get("action") == "cancel":
+                    self.send_json(200, {"ok": True, "cancelled": True})
+                    return
                 initial, saved = _safe_initial()
                 result, errors = _validate_submission(payload, initial, saved)
                 if errors:

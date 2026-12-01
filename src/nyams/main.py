@@ -3,7 +3,6 @@ import yaml
 from typing import Any
 from . import __version__
 from .config import INSTALL_PATH, settings
-from .install import Installer
 from .containers import (
     start_containers,
     stop_containers,
@@ -18,7 +17,7 @@ from .containers import (
 from .vpn import check_vpn as vpn_check
 from .utils import backup_data, restore_data
 from .doctor import run_doctor
-from .integrations import configure_external_qbittorrent, register_external_prowlarr
+from .integrations import register_external_prowlarr
 from .management import serve_dashboard
 
 app: typer.Typer = typer.Typer(
@@ -72,21 +71,14 @@ def common(
     serve_dashboard()
 
 
-@app.command(help="Install and configure NYAMS on your system.")
+@app.command(help="Open the NYAMS setup and management dashboard.")
 def install() -> None:
-    installer: Installer = Installer()
-    if not installer.run():
-        raise typer.Exit(code=1)
-    # Reconcile the running project with the newly generated Compose file.
-    start_containers()
-    configure_external_qbittorrent(installer.config)
-    if (
-        installer.config.get("PROWLARR_ENABLED", True)
-        and installer.config.get("PROWLARR_MODE") == "external"
-        and (installer.install_path / "podman-compose.yml").exists()
-    ):
-        register_external_prowlarr(installer.config)
-    typer.echo("Opening the NYAMS management dashboard. Press Ctrl+C to close it.")
+    compose_file = INSTALL_PATH / "podman-compose.yml"
+    if compose_file.exists():
+        start_containers()
+    else:
+        INSTALL_PATH.mkdir(parents=True, exist_ok=True)
+    typer.echo("Opening the NYAMS setup and management dashboard. Press Ctrl+C to close it.")
     serve_dashboard()
 
 

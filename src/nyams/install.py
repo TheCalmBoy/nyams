@@ -35,15 +35,6 @@ class Installer:
         self.custom_services: dict[str, Any] = {}
 
     @staticmethod
-    def dashboard_host(value: str) -> str:
-        """Normalize a dashboard host or URL to a hostname for link generation."""
-        value = value.strip()
-        parsed = urlsplit(value if "://" in value else f"http://{value}")
-        if not parsed.hostname or parsed.path not in {"", "/"}:
-            raise ValueError("Enter a hostname or IP address without a path")
-        return parsed.hostname
-
-    @staticmethod
     def form_bool(value: Any) -> bool:
         """Read a checkbox value from the browser form."""
         if isinstance(value, bool):
@@ -179,20 +170,11 @@ class Installer:
                     required=service == "SONARR",
                 )
 
-        dashboard_enabled = self.form_bool(submitted.get("DASHBOARD_ENABLED", False))
-        self.config["DASHBOARD_ENABLED"] = dashboard_enabled
         self.config["WATCHTOWER_ENABLED"] = self.form_bool(
             submitted.get("WATCHTOWER_ENABLED", True)
         )
         for key in ("SEERR_ENABLED", "UNPACKERR_ENABLED", "RECYCLARR_ENABLED"):
             self.config[key] = self.form_bool(submitted.get(key, False))
-        if dashboard_enabled:
-            server = self.dashboard_host(str(submitted.get("DASHBOARD_SERVER", "localhost")))
-            self.config["DASHBOARD_SERVER"] = server
-            dashboard_host_port = f"[{server}]:3000" if ":" in server else f"{server}:3000"
-            self.config["DASHBOARD_ALLOWED_HOSTS"] = ",".join(
-                [dashboard_host_port, "localhost:3000", "127.0.0.1:3000"]
-            )
 
         use_vpn = self.form_bool(submitted.get("USE_VPN", False))
         self.config["USE_VPN"] = use_vpn
@@ -620,10 +602,6 @@ class Installer:
         console.print(
             f"[bold green]Media directory set to {self.config['MEDIA_DIRECTORY']}[/bold green]"
         )
-        if self.config["DASHBOARD_ENABLED"]:
-            console.print(
-                f"[bold green]Homepage service links (optional): http://{self.config['DASHBOARD_SERVER']}:3000[/bold green]"
-            )
         if self.config["MEDIA_SERVICE"] == "silo":
             console.print(
                 "[yellow]Silo is pre-release. Keep its generated secret key safe and back up Silo's data before updating.[/yellow]"
@@ -699,9 +677,6 @@ class Installer:
                 for service, (enabled_key, mode_key) in mode_services.items():
                     if not self.config.get(enabled_key, True) or self.config.get(mode_key, "local") == "external":
                         compose_data["services"].pop(service, None)
-
-                if not self.config["DASHBOARD_ENABLED"]:
-                    compose_data["services"].pop("homepage", None)
 
                 if not self.config.get("WATCHTOWER_ENABLED", True):
                     compose_data["services"].pop("watchtower", None)
@@ -914,9 +889,6 @@ class Installer:
                 elif custom_services_path.exists():
                     custom_services_path.unlink()
 
-                if self.config["DASHBOARD_ENABLED"]:
-                    self.write_homepage_config(compose_data)
-
             except Exception as e:
                 console.print(f"[red]Failed to generate configuration: {e}[/red]")
 
@@ -962,75 +934,6 @@ class Installer:
                     f"[yellow]Could not remove obsolete NYAMS container {container_name}; check it before starting the new setup.[/yellow]"
                 )
 
-    def write_homepage_config(self, compose_data: dict[str, Any]) -> None:
-        """Write Homepage's local service cards and external bookmarks."""
-        homepage_path = self.install_path / "homepage"
-        homepage_path.mkdir(parents=True, exist_ok=True)
-
-        server = self.config.get("DASHBOARD_SERVER", "localhost")
-        if ":" in server and not server.startswith("["):
-            server = f"[{server}]"
-
-        ports = {
-            "jellyfin": (8096, "Media server"),
-            "emby": (8096, "Media server"),
-            "plex": (32400, "Media server"),
-            "silo": (8090, "Media server"),
-            "qbittorrent": (8081, "Torrent downloads"),
-            "sabnzbd": (8080, "Usenet downloads"),
-            "sonarr": (8989, "TV series"),
-            "radarr": (7878, "Movies"),
-            "lidarr": (8686, "Music"),
-            "prowlarr": (9696, "Indexer management"),
-            "bazarr": (6767, "Subtitles"),
-            "seerr": (5055, "Media requests"),
-            "unpackerr": (5656, "Archive extraction"),
-            "recyclarr": (7982, "Quality profile sync"),
-        }
-        groups: dict[str, list[dict[str, dict[str, str]]]] = {}
-        for name, (port, description) in ports.items():
-            if name not in compose_data.get("services", {}):
-                continue
-            group = (
-                "Media" if name in {"jellyfin", "emby", "plex", "silo"}
-                else "Downloads" if name in {"qbittorrent", "sabnzbd"}
-                else "Library"
-            )
-            title = name.title() if name != "qbittorrent" else "qBittorrent"
-            groups.setdefault(group, []).append(
-                {title: {"href": f"http://{server}:{port}", "description": description}}
-            )
-
-        services_yaml = [
-            {group: services} for group, services in groups.items()
-        ]
-        services_file = homepage_path / "services.yaml"
-        services_file.write_text(yaml.safe_dump(services_yaml, sort_keys=False))
-
-        bookmarks_file = homepage_path / "bookmarks.yaml"
-        if not bookmarks_file.exists():
-            external_links = []
-            service_links = [
-                ("Prowlarr", self.config.get("EXTERNAL_PROWLARR_URL", "") if self.config.get("PROWLARR_ENABLED", True) else "", "prowlarr.png"),
-                ("Media server", self.config.get("MEDIA_SERVER_EXTERNAL_URL", "") if self.config.get("MEDIA_SERVER_ENABLED", True) else "", "jellyfin.png"),
-                ("Sonarr", self.config.get("SONARR_EXTERNAL_URL", "") if self.config.get("SONARR_ENABLED", True) else "", "sonarr.png"),
-                ("Radarr", self.config.get("RADARR_EXTERNAL_URL", "") if self.config.get("RADARR_ENABLED", True) else "", "radarr.png"),
-                ("Lidarr", self.config.get("LIDARR_EXTERNAL_URL", "") if self.config.get("LIDARR_ENABLED", True) else "", "lidarr.png"),
-                ("Bazarr", self.config.get("BAZARR_EXTERNAL_URL", "") if self.config.get("BAZARR_ENABLED", True) else "", "bazarr.png"),
-                ("qBittorrent", self.config.get("QBITTORRENT_EXTERNAL_URL", "") if self.config.get("QBITTORRENT_ENABLED", True) else "", "qbittorrent.png"),
-                ("SABnzbd", self.config.get("SABNZBD_EXTERNAL_URL", "") if self.config.get("SABNZBD_ENABLED", True) else "", "sabnzbd.png"),
-                ("FlareSolverr", self.config.get("FLARESOLVERR_EXTERNAL_URL", "") if self.config.get("FLARESOLVERR_ENABLED", True) else "", "flaresolverr.png"),
-            ]
-            for title, href, icon in service_links:
-                if href:
-                    external_links.append({title: {"href": href, "icon": icon}})
-            bookmarks = [{"External services": external_links}] if external_links else []
-            bookmarks_file.write_text(yaml.safe_dump(bookmarks, sort_keys=False))
-
-        settings_file = homepage_path / "settings.yaml"
-        if not settings_file.exists():
-            settings_file.write_text("title: NYAMS\ntheme: dark\ncolor: slate\n")
-
     def create_directories(self) -> None:
         """Create necessary directories for configuration and media."""
         with console.status("[blue]Creating directory structure..."):
@@ -1068,9 +971,6 @@ class Installer:
                         os.chmod(service_config_path, 0o777)
                     except PermissionError:
                         pass
-
-            if self.config["DASHBOARD_ENABLED"]:
-                (self.install_path / "homepage").mkdir(parents=True, exist_ok=True)
 
             if self.config["MEDIA_SERVICE"] == "plex":
                 (self.install_path / "transcode" / "plex").mkdir(

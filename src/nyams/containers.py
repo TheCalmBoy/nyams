@@ -8,7 +8,7 @@ import yaml
 from rich.console import Console
 from rich.prompt import Confirm
 from rich.table import Table
-from .config import settings, INSTALL_PATH, IS_WINDOWS
+from .config import settings, INSTALL_PATH
 
 console: Console = Console()
 
