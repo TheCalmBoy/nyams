@@ -105,6 +105,7 @@ nyams destroy
 - The installer generates service API keys and configures integrations among Prowlarr, Sonarr, Radarr, and Lidarr.
 - Jellyfin, Sonarr, Radarr, and Lidarr use the current first-run scripts in the project. Review the generated service credentials and change any defaults before exposing services beyond your trusted network.
 - Optional VPN routing is configured during `nyams install`; Gluetun is omitted when VPN is disabled.
+- Portainer is not bundled because its documented Podman support is limited to rootful Podman 5 on CentOS Stream 9, which does not match NYAMS's Arch Linux and rootless Podman target.
 - NYAMS currently focuses on the services listed above. YAMS's optional custom-container examples (such as request managers, dashboards, and Filebrowser) are not installed automatically.
 
 ## Contributing
