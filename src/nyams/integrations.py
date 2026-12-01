@@ -1,5 +1,8 @@
 """Integrations with services hosted outside the NYAMS Compose project."""
 
+import json
+import socket
+import subprocess
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,6 +37,37 @@ def _merge_fields(
         else:
             fields.append({"name": name, "value": value})
     return fields
+
+
+def _is_local_host(host: str) -> bool:
+    """Return whether a URL host resolves to an address assigned to this machine."""
+    try:
+        target_addresses = {
+            result[4][0].split("%", 1)[0]
+            for result in socket.getaddrinfo(host, None)
+        }
+    except OSError:
+        return False
+    if not target_addresses:
+        return False
+
+    try:
+        result = subprocess.run(
+            ["ip", "-json", "address", "show"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        interfaces = json.loads(result.stdout)
+        local_addresses = {
+            address.get("local", "").split("%", 1)[0]
+            for interface in interfaces
+            for address in interface.get("addr_info", [])
+        }
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return False
+    return bool(target_addresses & local_addresses)
 
 
 def register_external_prowlarr(config: dict[str, Any]) -> None:
@@ -156,6 +190,12 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
         return
 
     qbit_host = parsed.hostname
+    if qbit_host.casefold() in {"localhost", "localhost.localdomain"} or _is_local_host(
+        qbit_host
+    ):
+        # A host's LAN IP is not necessarily reachable from rootless Podman
+        # containers; this alias is provided for container-to-host traffic.
+        qbit_host = "host.containers.internal"
     qbit_port = parsed.port or (443 if parsed.scheme == "https" else 80)
     qbit_url_base = parsed.path.strip("/")
     category_fields = {
