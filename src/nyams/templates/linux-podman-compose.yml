@@ -185,6 +185,15 @@ services:
   prowlarr:
     image: lscr.io/linuxserver/prowlarr
     container_name: prowlarr
+    # Prowlarr uses the host's Mihomo proxy when TUN is disabled. Keep this
+    # loopback bridge scoped to Prowlarr instead of exposing Mihomo on the LAN.
+    network_mode: "pasta:--map-host-loopback,169.254.1.2"
+    extra_hosts:
+      - "host.containers.internal:169.254.1.2"
+      - "sonarr:169.254.1.2"
+      - "radarr:169.254.1.2"
+      - "lidarr:169.254.1.2"
+      - "flaresolverr:169.254.1.2"
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
@@ -193,6 +202,7 @@ services:
       - SONARR_API_KEY=${SONARR_API_KEY}
       - RADARR_API_KEY=${RADARR_API_KEY}
       - LIDARR_API_KEY=${LIDARR_API_KEY}
+      - PROWLARR_HOST=host.containers.internal
       - FLARESOLVERR_URL=${FLARESOLVERR_EXTERNAL_URL:-http://flaresolverr:8191}
       - FLARESOLVERR_ENABLED=${FLARESOLVERR_ENABLED:-true}
       - QBITTORRENT_LOCAL_ENABLED=${QBITTORRENT_LOCAL_ENABLED:-true}
