@@ -287,14 +287,14 @@ services:
   seerr:
     image: ghcr.io/seerr-team/seerr:latest
     container_name: seerr
+    # Host networking lets Seerr reach Mihomo's loopback proxy and local Arr endpoints.
+    network_mode: host
     user: "${PUID}:${PGID}"
     environment:
       - TZ=${TZ}
       - PORT=5055
     volumes:
       - ${INSTALL_DIRECTORY}/config/seerr:/app/config
-    ports:
-      - 5055:5055
     restart: unless-stopped
 
   # Unpackerr extracts completed archives for the Arr apps.
