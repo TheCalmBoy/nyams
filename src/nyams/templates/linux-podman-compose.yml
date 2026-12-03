@@ -202,7 +202,12 @@ services:
       - SONARR_API_KEY=${SONARR_API_KEY}
       - RADARR_API_KEY=${RADARR_API_KEY}
       - LIDARR_API_KEY=${LIDARR_API_KEY}
-      - PROWLARR_HOST=host.containers.internal
+      # Keep the default service-network addresses; set PROWLARR_HOST and the
+      # app URL overrides to 127.0.0.1 when these services share the host network.
+      - PROWLARR_HOST=${PROWLARR_HOST:-host.containers.internal}
+      - PROWLARR_SONARR_URL=${PROWLARR_SONARR_URL:-http://sonarr:8989}
+      - PROWLARR_RADARR_URL=${PROWLARR_RADARR_URL:-http://radarr:7878}
+      - PROWLARR_LIDARR_URL=${PROWLARR_LIDARR_URL:-http://lidarr:8686}
       - FLARESOLVERR_URL=${FLARESOLVERR_EXTERNAL_URL:-http://flaresolverr:8191}
       - FLARESOLVERR_ENABLED=${FLARESOLVERR_ENABLED:-true}
       - QBITTORRENT_LOCAL_ENABLED=${QBITTORRENT_LOCAL_ENABLED:-true}

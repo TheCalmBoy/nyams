@@ -5,6 +5,9 @@ CONFIG_FILE="/config/config.xml"
 API_KEY=${API_KEY:-"nyams-secret-key-123"}
 PORT=9696
 FLARESOLVERR_URL=${FLARESOLVERR_URL:-"http://flaresolverr:8191"}
+SONARR_URL=${PROWLARR_SONARR_URL:-"http://sonarr:8989"}
+RADARR_URL=${PROWLARR_RADARR_URL:-"http://radarr:7878"}
+LIDARR_URL=${PROWLARR_LIDARR_URL:-"http://lidarr:8686"}
 
 echo "Starting Prowlarr initialization..."
 
@@ -101,7 +104,7 @@ echo "Starting Prowlarr initialization..."
                 "syncLevel": "addOnly",
                 "fields": [
                     {"name": "prowlarrUrl", "value": "http://'"$PROWL_HOST"':9696"},
-                    {"name": "baseUrl", "value": "http://sonarr:8989"},
+                    {"name": "baseUrl", "value": "'"$SONARR_URL"'"},
                     {"name": "apiKey", "value": "'"$SONARR_API_KEY"'"}
                 ]
             }'
@@ -119,7 +122,7 @@ echo "Starting Prowlarr initialization..."
                 "syncLevel": "addOnly",
                 "fields": [
                     {"name": "prowlarrUrl", "value": "http://'"$PROWL_HOST"':9696"},
-                    {"name": "baseUrl", "value": "http://radarr:7878"},
+                    {"name": "baseUrl", "value": "'"$RADARR_URL"'"},
                     {"name": "apiKey", "value": "'"$RADARR_API_KEY"'"}
                 ]
             }'
@@ -137,7 +140,7 @@ echo "Starting Prowlarr initialization..."
                 "syncLevel": "addOnly",
                 "fields": [
                     {"name": "prowlarrUrl", "value": "http://'"$PROWL_HOST"':9696"},
-                    {"name": "baseUrl", "value": "http://lidarr:8686"},
+                    {"name": "baseUrl", "value": "'"$LIDARR_URL"'"},
                     {"name": "apiKey", "value": "'"$LIDARR_API_KEY"'"}
                 ]
             }'
