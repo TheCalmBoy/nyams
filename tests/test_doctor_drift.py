@@ -1,0 +1,48 @@
+"""Doctor drift detection for legacy installs (user diag 2026-12-22)."""
+from nyams.doctor import compose_drift, stale_mapping_warnings
+
+LEGACY = {"services": {
+    "sonarr": {"network_mode": "host", "ports": ["8989:8989"]},
+    "radarr": {"network_mode": "host", "ports": ["0.0.0.0:7878:7878"]},
+    "flaresolverr": {"ports": ["8191:8191"], "volumes": ["/config"]},
+    "watchtower": {"image": "containrrr/watchtower"},
+    "seerr": {"network_mode": "host", "ports": ["5055:5055"]},
+}}
+GENERATED = {"services": {
+    "sonarr": {"ports": ["127.0.0.1:8989:8989"],
+               "volumes": ["/home/u/.config/nyams/config/sonarr:/config"]},
+    "seerr": {"network_mode": "host", "ports": ["127.0.0.1:5055:5055"]},
+}}
+
+
+def checks(warnings):
+    return {name for name, _ in warnings}
+
+
+def test_legacy_host_net_lan_watchtower_anon_detected():
+    found = checks(compose_drift(LEGACY, {"WATCHTOWER_ENABLED": True}))
+    assert {"Host Networking", "LAN-Exposed Ports", "Anonymous Volumes",
+            "Watchtower"} <= found
+
+
+def test_host_net_detail_names_services_and_fix():
+    detail = dict(compose_drift(LEGACY, {}))["Host Networking"]
+    assert "sonarr" in detail and "radarr" in detail
+    assert "127.0.0.1" in detail and "re-save" in detail
+
+
+def test_generated_compose_no_drift():
+    assert compose_drift(GENERATED, {"WATCHTOWER_ENABLED": False}) == []
+
+
+def test_watchtower_setting_alone_warns():
+    assert "Watchtower" in checks(compose_drift(GENERATED, {"WATCHTOWER_ENABLED": True}))
+
+
+def test_stale_mapping_guidance():
+    found = checks(stale_mapping_warnings({
+        "PROWLARR_MODE": "external",
+        "QBITTORRENT_EXTERNAL_REMOTE_PATH": "/downloads",
+    }))
+    assert found == {"External Prowlarr", "Remote Path Mapping"}
+    assert stale_mapping_warnings({}) == []

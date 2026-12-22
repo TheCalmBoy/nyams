@@ -60,6 +60,83 @@ def _compose_ports(compose_file: Path) -> list[int]:
     return sorted(ports)
 
 
+# Services whose generated Compose legitimately uses host networking.
+_HOST_NET_OK = {"seerr"}
+
+
+def compose_drift(data: dict, cfg: dict) -> list[tuple[str, str]]:
+    """Detect legacy/drifted Compose vs what NYAMS generates today.
+
+    Returns (check, detail) warnings: host-network drift, LAN-exposed
+    ports, anonymous volumes, legacy Watchtower. Pure function for tests.
+    """
+    warnings: list[tuple[str, str]] = []
+    services = (data or {}).get("services") or {}
+    if not isinstance(services, dict):
+        return warnings
+    host_net, lan_ports, anon_vols = [], [], []
+    for name, svc in services.items():
+        if not isinstance(svc, dict):
+            continue
+        if str(svc.get("network_mode", "")).casefold() == "host" and name not in _HOST_NET_OK:
+            host_net.append(name)
+        for entry in svc.get("ports") or []:
+            host_ip = ""
+            if isinstance(entry, dict):
+                host_ip = str(entry.get("host_ip") or "")
+            elif isinstance(entry, (str, int)):
+                parts = str(entry).split(":")
+                host_ip = parts[0] if len(parts) >= 3 else ""
+            if host_ip not in ("127.0.0.1", "localhost", "[::1]", "::1"):
+                lan_ports.append(f"{name}:{entry}")
+        for vol in svc.get("volumes") or []:
+            target = vol.get("target") if isinstance(vol, dict) else str(vol)
+            source = vol.get("source") if isinstance(vol, dict) else (
+                str(vol).split(":")[0] if ":" in str(vol) else "")
+            if target and not source:
+                anon_vols.append(f"{name}:{target}")
+    if host_net:
+        warnings.append(("Host Networking",
+            f"{', '.join(sorted(host_net))} use network_mode: host (legacy compose); "
+            "generated stack uses the container network — re-save setup in the "
+            "dashboard to regenerate, then restart. Until then Arr->qBittorrent "
+            "must use 127.0.0.1, not host.containers.internal"))
+    if lan_ports:
+        warnings.append(("LAN-Exposed Ports",
+            f"{', '.join(sorted(lan_ports)[:8])} publish on all interfaces (0.0.0.0/*); "
+            "generated stack binds 127.0.0.1 only — re-save setup to regenerate, "
+            "or keep only if you deliberately want LAN access with strong passwords"))
+    if anon_vols:
+        warnings.append(("Anonymous Volumes",
+            f"{', '.join(sorted(anon_vols))} use anonymous volumes (data hides in "
+            "podman volume ls, not ~/.config/nyams); re-save setup to regenerate "
+            "with bind mounts before removing containers"))
+    if "watchtower" in services or cfg.get("WATCHTOWER_ENABLED"):
+        warnings.append(("Watchtower",
+            "Watchtower is enabled (legacy installs had it on by default); it holds "
+            "the Podman socket and auto-updates labelled services — disable it in "
+            "dashboard Configuration unless you deliberately want unattended updates"))
+    return warnings
+
+
+def stale_mapping_warnings(cfg: dict) -> list[tuple[str, str]]:
+    warnings = []
+    if str(cfg.get("PROWLARR_MODE", "")).casefold() == "external":
+        warnings.append(("External Prowlarr",
+            "Prowlarr is external: NYAMS does not health-check it, and Arr app "
+            "URLs inside Prowlarr must match current networking (127.0.0.1 under "
+            "host networking, container names/host.containers.internal on the "
+            "container network) — check Prowlarr Settings > Apps for stale hosts"))
+    if cfg.get("QBITTORRENT_EXTERNAL_REMOTE_PATH") or cfg.get("QBITTORRENT_EXTERNAL_LOCAL_PATH"):
+        warnings.append(("Remote Path Mapping",
+            "qBittorrent remote/local path mapping is configured: if downloads "
+            "land but Arr cannot import, check Settings > Download Clients > "
+            "Remote Path Mappings in each Arr for a stale host "
+            "(host.containers.internal vs 127.0.0.1) or old download path, "
+            "delete the stale mapping, and re-save setup"))
+    return warnings
+
+
 def run_doctor() -> bool:
     """Run real health checks. Returns False (nonzero exit) if any check
     fails; warnings are reported but do not fail the run."""
@@ -197,6 +274,17 @@ def run_doctor() -> bool:
         else:
             row(".env File", "PASS", "present, permissions OK")
 
+    # 4b. Legacy compose drift (host-net, LAN ports, watchtower, mappings).
+    if compose_file.exists():
+        try:
+            drift_data = yaml.safe_load(compose_file.read_text()) or {}
+        except Exception:
+            drift_data = {}
+        for check, detail in compose_drift(drift_data, settings):
+            row(check, "WARN", detail)
+    for check, detail in stale_mapping_warnings(settings):
+        row(check, "WARN", detail)
+
     # 5. Media directory.
     media_dir = settings.get("MEDIA_DIRECTORY")
     if media_dir:
@@ -247,14 +335,17 @@ def run_doctor() -> bool:
 
     # 8. Disk space.
     try:
-        _, _, free = shutil.disk_usage(
+        total, _used, free = shutil.disk_usage(
             install_path if install_path.exists() else Path.home()
         )
         free_gb = free // (2**30)
+        pct_used = round(100 * (total - free) / total) if total else 0
         row(
             "Disk Space",
-            "PASS" if free_gb > 5 else "WARN",
-            f"{free_gb}GB free",
+            "WARN" if free_gb <= 5 or pct_used >= 85 else "PASS",
+            f"{free_gb}GB free ({pct_used}% used)"
+            + ("; media stacks fill disks — check downloads/transcode folders"
+               if pct_used >= 85 else ""),
         )
     except OSError as e:
         row("Disk Space", "WARN", f"could not check: {e}")
