@@ -1,6 +1,6 @@
 # NYAMS (Yet Another Media Server)
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10--3.14-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform: Arch Linux / Linux / Windows](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#installation)
 
@@ -162,7 +162,7 @@ nyams recycle [service ...]
 nyams doctor
 nyams check-vpn
 nyams sync-prowlarr
-nyams backup [destination] [--media]
+nyams backup [destination] [--media] [--list] [--verify <backup-file>]
 nyams restore <backup-file>
 nyams remove
 nyams destroy
