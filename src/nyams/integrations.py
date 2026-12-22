@@ -18,18 +18,29 @@ EXTERNAL_PROWLARR_APPS = (
     ("LIDARR", "Lidarr", "LidarrSettings", "LIDARR_API_KEY"),
 )
 
+# Only objects carrying this exact name are owned by NYAMS and may be updated.
+# Anything else the user created themselves is left strictly alone.
+NYAMS_QBIT_CLIENT_NAME = "qBittorrent (NYAMS)"
+
 
 def _field_value(app: dict[str, Any], name: str) -> Any:
-    for field in app.get("fields", []):
-        if field.get("name") == name:
+    fields = app.get("fields")
+    if not isinstance(fields, list):
+        return None
+    for field in fields:
+        if isinstance(field, dict) and field.get("name") == name:
             return field.get("value")
     return None
 
 
 def _merge_fields(
-    existing: list[dict[str, Any]], updates: dict[str, Any]
+    existing: Any, updates: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    fields = [dict(field) for field in existing]
+    fields = (
+        [dict(field) for field in existing if isinstance(field, dict)]
+        if isinstance(existing, list)
+        else []
+    )
     by_name = {field.get("name"): field for field in fields}
     for name, value in updates.items():
         if name in by_name:
@@ -37,6 +48,38 @@ def _merge_fields(
         else:
             fields.append({"name": name, "value": value})
     return fields
+
+
+def _check_response(response: Any) -> None:
+    """Raise for HTTP errors and for redirects.
+
+    Every request in this module is made with ``allow_redirects=False`` so an
+    API key is never forwarded to a redirect target. ``raise_for_status``
+    alone would let a 3xx through as success, so reject it explicitly.
+    """
+    status = getattr(response, "status_code", 0)
+    if isinstance(status, int) and 300 <= status < 400:
+        raise requests.RequestException(
+            f"Unexpected redirect (HTTP {status}); refusing to follow it with an API key"
+        )
+    response.raise_for_status()
+
+
+def _json_list(response: Any, what: str) -> list[dict[str, Any]]:
+    """Parse a JSON response that must be a list of objects.
+
+    Malformed payloads (non-JSON, a dict, a list of scalars, ...) raise
+    ValueError instead of crashing later with AttributeError/TypeError.
+    Non-object entries are dropped rather than trusted.
+    """
+    data = response.json()
+    if not isinstance(data, list):
+        raise ValueError(f"{what} returned an unexpected response (expected a list)")
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _valid_id(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _is_local_host(host: str) -> bool:
@@ -63,11 +106,73 @@ def _is_local_host(host: str) -> bool:
         local_addresses = {
             address.get("local", "").split("%", 1)[0]
             for interface in interfaces
+            if isinstance(interface, dict)
             for address in interface.get("addr_info", [])
+            if isinstance(address, dict)
         }
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return False
     return bool(target_addresses & local_addresses)
+
+
+def _container_network_mode(container_name: str) -> str | None:
+    """Return a container's NetworkMode via podman inspect, or None.
+
+    The generated Compose file puts Arr apps on the bridge network, but a
+    hand-edited/older install may run them with host networking. The correct
+    address for a qBittorrent on this machine depends on that mode, so ask
+    Podman instead of assuming. Any failure (no podman, container not
+    created yet) returns None and the caller falls back to bridge behaviour.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "podman",
+                "inspect",
+                "--format",
+                "{{.HostConfig.NetworkMode}}",
+                "--",
+                container_name,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    mode = result.stdout.strip().casefold()
+    return mode or None
+
+
+def _is_host_network_mode(network_mode: str | None) -> bool:
+    return bool(network_mode) and network_mode.casefold() == "host"
+
+
+def _resolve_qbit_host(qbit_host: str, network_mode: str | None) -> str:
+    """Pick the host an Arr app should use to reach this machine's qBittorrent.
+
+    - Host networking: the Arr app shares the host network namespace, so
+      loopback is correct and ``host.containers.internal`` is meaningless.
+    - Bridge networking (the generated Compose default, and the fallback
+      when the mode cannot be detected): ``localhost`` would point back
+      into the Arr container, so use ``host.containers.internal``.
+    - A qBittorrent on some other machine is left exactly as entered.
+    """
+    host = qbit_host.strip()
+    lowered = host.casefold()
+    is_this_machine = lowered in {
+        "localhost",
+        "localhost.localdomain",
+        "127.0.0.1",
+        "::1",
+        "host.containers.internal",
+    } or _is_local_host(host)
+    if not is_this_machine:
+        return host
+    if _is_host_network_mode(network_mode):
+        return "127.0.0.1"
+    return "host.containers.internal"
 
 
 def register_external_prowlarr(config: dict[str, Any]) -> None:
@@ -83,11 +188,11 @@ def register_external_prowlarr(config: dict[str, Any]) -> None:
     endpoint = f"{prowlarr_url}/api/v1/applications"
     headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
     try:
-        response = requests.get(endpoint, headers=headers, timeout=20)
-        response.raise_for_status()
-        applications: list[dict[str, Any]] = response.json()
-        if not isinstance(applications, list):
-            raise ValueError("Prowlarr returned an unexpected applications response")
+        response = requests.get(
+            endpoint, headers=headers, timeout=20, allow_redirects=False
+        )
+        _check_response(response)
+        applications = _json_list(response, "Prowlarr")
     except (requests.RequestException, ValueError) as exc:
         console.print(
             "[red]Could not connect to external Prowlarr. Check its base URL, URL base, API key, and network access.[/red]"
@@ -116,25 +221,43 @@ def register_external_prowlarr(config: dict[str, Any]) -> None:
             "baseUrl": app_url,
             "apiKey": service_api_key,
         }
+        # Only ever update an app NYAMS created (exact NYAMS name). An app
+        # the user registered themselves -- even for the same Arr instance --
+        # must not be renamed, downgraded, or otherwise hijacked.
         existing = next(
-            (
-                app
-                for app in applications
-                if app.get("name") == name
-                or (
-                    app.get("implementation") == implementation
-                    and _field_value(app, "baseUrl") == app_url
-                )
-            ),
+            (app for app in applications if app.get("name") == name),
             None,
         )
+        if existing is None:
+            foreign = next(
+                (
+                    app
+                    for app in applications
+                    if app.get("implementation") == implementation
+                    and _field_value(app, "baseUrl") == app_url
+                ),
+                None,
+            )
+            if foreign is not None:
+                skipped.append(
+                    f"{implementation} (an app you created already points at "
+                    f"{app_url}; NYAMS will not modify it)"
+                )
+                continue
+        elif not _valid_id(existing.get("id")):
+            skipped.append(f"{implementation} (existing NYAMS app has no valid id)")
+            continue
 
         payload: dict[str, Any] = {
             "name": name,
             "implementation": implementation,
             "configContract": contract,
-            "syncLevel": "addOnly",
-            "fields": _merge_fields(existing.get("fields", []), fields_update)
+            # Preserve the sync level on an app NYAMS already owns instead
+            # of silently resetting it on every run.
+            "syncLevel": existing.get("syncLevel", "addOnly")
+            if existing
+            else "addOnly",
+            "fields": _merge_fields(existing.get("fields"), fields_update)
             if existing
             else [
                 {"name": field_name, "value": value}
@@ -150,12 +273,17 @@ def register_external_prowlarr(config: dict[str, Any]) -> None:
                     headers=headers,
                     json={**existing, **payload},
                     timeout=20,
+                    allow_redirects=False,
                 )
             else:
                 app_response = requests.post(
-                    endpoint, headers=headers, json=payload, timeout=20
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=20,
+                    allow_redirects=False,
                 )
-            app_response.raise_for_status()
+            _check_response(app_response)
             registered += 1
         except requests.RequestException as exc:
             console.print(
@@ -170,7 +298,7 @@ def register_external_prowlarr(config: dict[str, Any]) -> None:
         )
     if skipped:
         console.print(
-            "[yellow]Skipped app registration because no Prowlarr-reachable URL was provided for: "
+            "[yellow]Skipped app registration for: "
             + ", ".join(skipped)
             + ".[/yellow]"
         )
@@ -185,18 +313,18 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
     remote_path = str(config.get("QBITTORRENT_EXTERNAL_REMOTE_PATH", "")).rstrip("/\\")
     local_path = str(config.get("QBITTORRENT_EXTERNAL_LOCAL_PATH", "")).rstrip("/\\")
     parsed = urlsplit(qbit_url)
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        parsed_port = None
+        console.print("[red]External qBittorrent URL has an invalid port.[/red]")
+        return
     if not parsed.hostname or not remote_path or not local_path:
         console.print("[red]External qBittorrent is missing its URL or download path mapping.[/red]")
         return
 
-    qbit_host = parsed.hostname
-    if qbit_host.casefold() in {"localhost", "localhost.localdomain"} or _is_local_host(
-        qbit_host
-    ):
-        # A host's LAN IP is not necessarily reachable from rootless Podman
-        # containers; this alias is provided for container-to-host traffic.
-        qbit_host = "host.containers.internal"
-    qbit_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    entered_host = parsed.hostname
+    qbit_port = parsed_port or (443 if parsed.scheme == "https" else 80)
     qbit_url_base = parsed.path.strip("/")
     category_fields = {
         "SONARR": ("Sonarr", "v3", "tvCategory", "tv"),
@@ -220,14 +348,31 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
             failed.append(f"{title} (missing URL or API key)")
             continue
 
+        # The right qBittorrent host depends on how this Arr container is
+        # networked: host networking -> 127.0.0.1, bridge -> the
+        # container-to-host alias. An explicit <PREFIX>_NETWORK_MODE in the
+        # config wins (useful when the container does not exist yet);
+        # otherwise ask Podman. Unknown mode falls back to bridge, which is
+        # what the generated Compose file creates.
+        network_mode = (
+            str(config.get(f"{prefix}_NETWORK_MODE", "")).strip().casefold()
+            or _container_network_mode(prefix.casefold())
+        )
+        qbit_host = _resolve_qbit_host(entered_host, network_mode)
+
         root = f"{app_url}/api/{api_version}"
         headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
         try:
             ready = False
             for _ in range(15):
                 try:
-                    status = requests.get(f"{root}/system/status", headers=headers, timeout=5)
-                    if status.ok:
+                    status = requests.get(
+                        f"{root}/system/status",
+                        headers=headers,
+                        timeout=5,
+                        allow_redirects=False,
+                    )
+                    if status.status_code == 200:
                         ready = True
                         break
                 except requests.RequestException:
@@ -238,10 +383,13 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                 continue
 
             schema_response = requests.get(
-                f"{root}/downloadclient/schema", headers=headers, timeout=15
+                f"{root}/downloadclient/schema",
+                headers=headers,
+                timeout=15,
+                allow_redirects=False,
             )
-            schema_response.raise_for_status()
-            schemas = schema_response.json()
+            _check_response(schema_response)
+            schemas = _json_list(schema_response, f"{title} download client schema")
             schema = next(
                 (
                     item for item in schemas
@@ -262,49 +410,101 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                 "password": str(config.get("QBITTORRENT_EXTERNAL_PASSWORD", "")),
                 category_name: category,
             }
-            schema["name"] = "qBittorrent (NYAMS)"
-            schema["enable"] = True
-            schema["fields"] = _merge_fields(schema.get("fields", []), updates)
 
-            clients_response = requests.get(f"{root}/downloadclient", headers=headers, timeout=15)
-            clients_response.raise_for_status()
-            clients = clients_response.json()
+            clients_response = requests.get(
+                f"{root}/downloadclient",
+                headers=headers,
+                timeout=15,
+                allow_redirects=False,
+            )
+            _check_response(clients_response)
+            clients = _json_list(clients_response, f"{title} download clients")
+            # Only ever update the client NYAMS created. A qBittorrent
+            # client the user added themselves is never overwritten,
+            # renamed, or schema-reset.
             existing = next(
                 (
                     item for item in clients
-                    if item.get("name") == "qBittorrent (NYAMS)"
-                    or str(item.get("implementation", "")).casefold() == "qbittorrent"
+                    if item.get("name") == NYAMS_QBIT_CLIENT_NAME
                 ),
                 None,
             )
+            if existing is None and any(
+                str(item.get("implementation", "")).casefold() == "qbittorrent"
+                for item in clients
+            ):
+                failed.append(
+                    f"{title} (you already have a qBittorrent download client; "
+                    "NYAMS will not modify it -- point it at "
+                    f"{qbit_host}:{qbit_port} yourself if needed)"
+                )
+                continue
+            if existing is not None and not _valid_id(existing.get("id")):
+                failed.append(f"{title} (existing NYAMS qBittorrent client has no valid id)")
+                continue
+
             if existing:
-                schema["id"] = existing["id"]
+                # Merge into the existing client's fields so settings NYAMS
+                # does not manage survive, instead of resetting to schema.
+                payload = {
+                    **existing,
+                    "name": NYAMS_QBIT_CLIENT_NAME,
+                    "enable": True,
+                    "fields": _merge_fields(existing.get("fields"), updates),
+                }
                 response = requests.put(
                     f"{root}/downloadclient/{existing['id']}",
                     headers=headers,
-                    json={**existing, **schema},
+                    json=payload,
                     timeout=20,
+                    allow_redirects=False,
                 )
             else:
+                payload = {
+                    **schema,
+                    "name": NYAMS_QBIT_CLIENT_NAME,
+                    "enable": True,
+                    "fields": _merge_fields(schema.get("fields"), updates),
+                }
                 response = requests.post(
-                    f"{root}/downloadclient", headers=headers, json=schema, timeout=20
+                    f"{root}/downloadclient",
+                    headers=headers,
+                    json=payload,
+                    timeout=20,
+                    allow_redirects=False,
                 )
-            response.raise_for_status()
+            _check_response(response)
 
             mapping_response = requests.get(
-                f"{root}/remotepathmapping", headers=headers, timeout=15
+                f"{root}/remotepathmapping",
+                headers=headers,
+                timeout=15,
+                allow_redirects=False,
             )
-            mapping_response.raise_for_status()
-            mappings = mapping_response.json()
+            _check_response(mapping_response)
+            mappings = _json_list(mapping_response, f"{title} remote path mappings")
             mapping = next(
                 (
                     item for item in mappings
-                    if item.get("host", "").casefold() == qbit_host.casefold()
-                    and item.get("remotePath", "").rstrip("/\\") == remote_path
+                    if isinstance(item.get("host"), str)
+                    and item["host"].casefold() == qbit_host.casefold()
+                    and isinstance(item.get("remotePath"), str)
+                    and item["remotePath"].rstrip("/\\") == remote_path
                 ),
                 None,
             )
-            path_payload = {
+            if mapping is not None and mapping.get("localPath") != "/external-downloads":
+                # A mapping the user created for this host/path: do not
+                # silently rewrite where their downloads import from.
+                failed.append(
+                    f"{title} (remote path mapping for {qbit_host} already "
+                    "exists with a different local path; NYAMS will not modify it)"
+                )
+                continue
+            if mapping is not None and not _valid_id(mapping.get("id")):
+                failed.append(f"{title} (existing remote path mapping has no valid id)")
+                continue
+            path_payload: dict[str, Any] = {
                 "host": qbit_host,
                 "remotePath": remote_path,
                 "localPath": "/external-downloads",
@@ -316,6 +516,7 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                     headers=headers,
                     json={**mapping, **path_payload},
                     timeout=15,
+                    allow_redirects=False,
                 )
             else:
                 path_response = requests.post(
@@ -323,8 +524,9 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                     headers=headers,
                     json=path_payload,
                     timeout=15,
+                    allow_redirects=False,
                 )
-            path_response.raise_for_status()
+            _check_response(path_response)
             configured += 1
         except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
             failed.append(f"{title} (configuration failed: {exc.__class__.__name__})")

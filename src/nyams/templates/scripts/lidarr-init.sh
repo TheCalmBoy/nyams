@@ -2,13 +2,30 @@
 
 # --- CONFIGURATION ---
 CONFIG_FILE="/config/config.xml"
-API_KEY=${API_KEY:-"nyams-secret-key-123"}
+API_KEY=${API_KEY:-}
 PORT=8686
+
+# Configure-once: NYAMS first-run setup runs a single time, then leaves
+# credentials/auth alone forever (restarts must never reset them).
+MARKER_FILE="/config/.nyams-init-done"
+# Admin password comes from the environment (generated per install and
+# stored in NYAMS's protected .env). There is deliberately no default:
+# when unset, no known password is set and the user sets one in the web UI.
+ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
 echo "Starting Lidarr initialization..."
 
 # --- 2. BACKGROUND AUTOMATION ---
 (
+  if [ -f "$MARKER_FILE" ]; then
+    echo "NYAMS first-run setup already ran once; leaving credentials and settings untouched. Delete $MARKER_FILE from this service's config folder to run it again."
+    exit 0
+  fi
+  if [ -z "$API_KEY" ]; then
+    echo "API_KEY is not set; skipping NYAMS first-run setup (no known fallback key will be used)."
+    exit 0
+  fi
   echo "Waiting for config.xml to be created..."
   while [ ! -f "$CONFIG_FILE" ]; do sleep 2; done
 
@@ -63,26 +80,32 @@ echo "Starting Lidarr initialization..."
                 {"name": "host", "value": "'"$QBIT_HOST"'"},
                 {"name": "port", "value": 8081},
                 {"name": "username", "value": "admin"},
-                {"name": "password", "value": "changeme"}
+                {"name": "password", "value": "'"$(json_escape "$ADMIN_PASSWORD")"'"}
             ]
         }'
 
   sleep 1
   fi
 
-  # C. Finalize Host Config: Enable Forms Auth + Set admin/changeme
+  # C. Finalize Host Config: Enable forms auth (required) + set admin password from NYAMS_ADMIN_PASSWORD if provided
   # We fetch current config to preserve other settings
   CURRENT_HOST_CONFIG=$(curl -s "http://localhost:$PORT/api/v1/config/host?apikey=$API_KEY")
 
   sleep 1
 
   # Replace values carefully, handling both string values and nulls
-  NEW_HOST_CONFIG=$(echo "$CURRENT_HOST_CONFIG" |
-    sed -E 's/"authenticationMethod": *(null|"[^"]*")/"authenticationMethod":"forms"/' |
-    sed -E 's/"authenticationRequired": *(null|"[^"]*")/"authenticationRequired":"disabledForLocalAddresses"/' |
-    sed -E 's/"username": *(null|"[^"]*")/"username":"admin"/' |
-    sed -E 's/"password": *(null|"[^"]*")/"password":"changeme"/' |
-    sed -E 's/"passwordConfirmation": *(null|"[^"]*")/"passwordConfirmation":"changeme"/')
+  NEW_HOST_CONFIG=$(printf '%s' "$CURRENT_HOST_CONFIG" |
+    sed -E 's#"authenticationMethod": *(null|"[^"]*")#"authenticationMethod":"forms"#' |
+    sed -E 's#"authenticationRequired": *(null|"[^"]*")#"authenticationRequired":"enabled"#' |
+    sed -E 's#"username": *(null|"[^"]*")#"username":"admin"#')
+  if [ -n "$ADMIN_PASSWORD" ]; then
+    ESCAPED_PASSWORD=$(json_escape "$ADMIN_PASSWORD" | sed -e 's/[&#\\]/\\&/g')
+    NEW_HOST_CONFIG=$(printf '%s' "$NEW_HOST_CONFIG" |
+      sed -E "s#\"password\": *(null|\"[^\"]*\")#\"password\":\"$ESCAPED_PASSWORD\"#" |
+      sed -E "s#\"passwordConfirmation\": *(null|\"[^\"]*\")#\"passwordConfirmation\":\"$ESCAPED_PASSWORD\"#")
+  else
+    echo "NYAMS_ADMIN_PASSWORD is not set; leaving the admin password unset. Set it in the web UI on first sign-in."
+  fi
 
   curl -s -X PUT "http://localhost:$PORT/api/v1/config/host/1?apikey=$API_KEY" \
     -H "Content-Type: application/json" \
@@ -90,5 +113,6 @@ echo "Starting Lidarr initialization..."
 
   sleep 1
 
+  touch "$MARKER_FILE"
   echo "Lidarr Zero-Config Complete!"
 ) &

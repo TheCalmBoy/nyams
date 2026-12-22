@@ -3,7 +3,10 @@ services:
   jellyfin:
     image: lscr.io/linuxserver/jellyfin
     container_name: jellyfin
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
+      - NYAMS_ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
@@ -13,12 +16,20 @@ services:
       - ./config/jellyfin:/config
       - ./scripts/jellyfin-init.sh:/custom-cont-init.d/01-nyams-init.sh
     ports:
-      - 8096:8096
+      - "127.0.0.1:8096:8096"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8096/health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 90s
     restart: unless-stopped
 
   emby:
     image: lscr.io/linuxserver/emby:latest
     container_name: emby
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
@@ -28,12 +39,14 @@ services:
       - ./media:/data
       - ./config/emby:/config
     ports:
-      - 8096:8096
+      - "127.0.0.1:8096:8096"
     restart: unless-stopped
 
   plex:
     image: lscr.io/linuxserver/plex:latest
     container_name: plex
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
@@ -44,18 +57,20 @@ services:
       - ./config/plex:/config
       - ./transcode/plex:/transcode
     ports:
-      - 32400:32400/tcp
-      - 3005:3005/tcp
-      - 8324:8324/tcp
-      - 32469:32469/tcp
-      - 1900:1900/udp
-      - 32410-32414:32410-32414/udp
+      - "127.0.0.1:32400:32400/tcp"
+      - "127.0.0.1:3005:3005/tcp"
+      - "127.0.0.1:8324:8324/tcp"
+      - "127.0.0.1:32469:32469/tcp"
+      - "127.0.0.1:1900:1900/udp"
+      - "127.0.0.1:32410-32414:32410-32414/udp"
     restart: unless-stopped
 
   # Silo is an alternative media server. Its image bundles PostgreSQL and Redis.
   silo:
     image: ghcr.io/silo-server/silo-server:latest
     container_name: silo
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       PORT: "8080"
       JF_PORT: "8096"
@@ -79,17 +94,20 @@ services:
       - /proc/stat:/host/proc/stat:ro
       - /proc/loadavg:/host/proc/loadavg:ro
     ports:
-      - 8090:8080
-      - 8096:8096
-      - 13378:13378
-      - 8094:8094/udp
+      - "127.0.0.1:8090:8080"
+      - "127.0.0.1:8096:8096"
+      - "127.0.0.1:13378:13378"
+      - "127.0.0.1:8094:8094/udp"
     restart: unless-stopped
 
   # qBitorrent is used to download torrents
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest
     container_name: qbittorrent
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
+      - NYAMS_ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
       - PUID=${PUID}
       - PGID=${PGID}
       - WEBUI_PORT=8081
@@ -98,14 +116,22 @@ services:
       - ./media:/data
       - ./config/qbittorrent:/config
       - ./scripts/qbittorrent-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8081/"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
     ports:
-      - 8081:8081
+      - "127.0.0.1:8081:8081"
 
   # SABnzbd is used to download from usenet
   sabnzbd:
     image: lscr.io/linuxserver/sabnzbd:latest
     container_name: sabnzbd
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
@@ -114,14 +140,23 @@ services:
       - ./media:/data
       - ./config/sabnzbd:/config
     ports:
-      - 8080:8080
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   # Sonarr is used to query, add downloads to the download queue and index TV shows
   sonarr:
     image: lscr.io/linuxserver/sonarr
     container_name: sonarr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
+      - NYAMS_ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
@@ -132,14 +167,23 @@ services:
       - ./config/sonarr:/config
       - ./scripts/sonarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
     ports:
-      - 8989:8989
+      - "127.0.0.1:8989:8989"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8989/ping"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   # Radarr is used to query, add downloads to the download queue and index Movies
   radarr:
     image: lscr.io/linuxserver/radarr
     container_name: radarr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
+      - NYAMS_ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
@@ -150,13 +194,22 @@ services:
       - ./config/radarr:/config
       - ./scripts/radarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
     ports:
-      - 7878:7878
+      - "127.0.0.1:7878:7878"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:7878/ping"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   lidarr:
     image: lscr.io/linuxserver/lidarr:latest
     container_name: lidarr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
+      - NYAMS_ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
@@ -167,14 +220,23 @@ services:
       - ./config/lidarr:/config
       - ./scripts/lidarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
     ports:
-      - 8686:8686
+      - "127.0.0.1:8686:8686"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8686/ping"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   # Prowlarr is our torrent indexer/searcher.
   prowlarr:
     image: lscr.io/linuxserver/prowlarr
     container_name: prowlarr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
+      - NYAMS_ADMIN_PASSWORD=${NYAMS_ADMIN_PASSWORD:-}
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
@@ -189,13 +251,21 @@ services:
       - ./config/prowlarr:/config
       - ./scripts/prowlarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
     ports:
-      - 9696:9696
+      - "127.0.0.1:9696:9696"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:9696/ping"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   # Bazarr is used to download subtitles for your media
   bazarr:
     image: lscr.io/linuxserver/bazarr
     container_name: bazarr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - PUID=${PUID}
       - PGID=${PGID}
@@ -208,7 +278,13 @@ services:
       - ./config/bazarr:/config
       - ./scripts/bazarr-init.sh:/custom-cont-init.d/01-nyams-init.sh:ro
     ports:
-      - 6767:6767
+      - "127.0.0.1:6767:6767"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:6767/"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   # Gluetun is our VPN
@@ -217,11 +293,9 @@ services:
     container_name: gluetun
     cap_add:
       - NET_ADMIN
-    ports:
-      - 8888:8888/tcp # HTTP proxy
-      - 8388:8388/tcp # Shadowsocks
-      - 8388:8388/udp # Shadowsocks
-      - 8003:8000/tcp # Admin
+    # Gluetun proxy/Shadowsocks/control ports are deliberately not
+    # published: they are unauthenticated. Services sharing Gluetun's
+    # network namespace are reached via their own loopback ports.
     environment:
       - VPN_SERVICE_PROVIDER=${VPN_SERVICE}
       - VPN_TYPE=${VPN_TYPE}
@@ -239,13 +313,15 @@ services:
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
     container_name: flaresolverr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - LOG_HTML=${LOG_HTML:-false}
       - CAPTCHA_SOLVER=${CAPTCHA_SOLVER:-none}
       - TZ=${TZ}
     ports:
-      - "8191:8191"
+      - "127.0.0.1:8191:8191"
     restart: unless-stopped
 
   # Watchtower is going to keep our instances updated
@@ -254,6 +330,7 @@ services:
     container_name: watchtower
     environment:
       - WATCHTOWER_CLEANUP=true
+      - WATCHTOWER_LABEL_ENABLE=true
     volumes:
       - /mnt/wsl/podman-sockets/podman-machine-default/podman-user.sock:/var/run/docker.sock
     restart: unless-stopped
@@ -262,6 +339,8 @@ services:
   seerr:
     image: ghcr.io/seerr-team/seerr:latest
     container_name: seerr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     user: "${PUID}:${PGID}"
     environment:
       - TZ=${TZ}
@@ -269,13 +348,15 @@ services:
     volumes:
       - ${INSTALL_DIRECTORY}/config/seerr:/app/config
     ports:
-      - 5055:5055
+      - "127.0.0.1:5055:5055"
     restart: unless-stopped
 
   # Unpackerr extracts completed archives for the Arr apps.
   unpackerr:
     image: golift/unpackerr:latest
     container_name: unpackerr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     user: "${PUID}:${PGID}"
     environment:
       - TZ=${TZ}
@@ -295,13 +376,15 @@ services:
       - ${INSTALL_DIRECTORY}/config/unpackerr:/config
       - ${MEDIA_DIRECTORY}:/data
     ports:
-      - 5656:5656
+      - "127.0.0.1:5656:5656"
     restart: unless-stopped
 
   # Recyclarr syncs TRaSH Guides quality configuration into Sonarr/Radarr.
   recyclarr:
     image: ghcr.io/recyclarr/recyclarr:9
     container_name: recyclarr
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     user: "${PUID}:${PGID}"
     environment:
       - TZ=${TZ}
@@ -310,5 +393,5 @@ services:
     volumes:
       - ${INSTALL_DIRECTORY}/config/recyclarr:/config
     ports:
-      - 7982:7982
+      - "127.0.0.1:7982:7982"
     restart: unless-stopped

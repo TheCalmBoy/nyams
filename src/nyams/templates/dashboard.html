@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#F4F6F9">
   <title>NYAMS · Control center</title>
-  <script nonce="{{NONCE}}">try { document.documentElement.dataset.theme = localStorage.getItem('nyams-theme') === 'dark' ? 'dark' : 'light'; } catch (_) { document.documentElement.dataset.theme = 'light'; }</script>
+  <script nonce="{{NONCE}}">try { const stored = localStorage.getItem('nyams-theme'); document.documentElement.dataset.theme = stored ? (stored === 'dark' ? 'dark' : 'light') : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch (_) { document.documentElement.dataset.theme = 'light'; }</script>
   <style>
     :root {
       color-scheme: light;
@@ -30,8 +30,8 @@
       --meter-track: #E5EAF1;
       --row-rule: #E2E7EE;
       --surface-hover: #F7F9FC;
-      --inactive-dot: #8491A2;
-      --switch-line: #ADB8C8;
+      --inactive-dot: #5F7189;
+      --switch-line: #7E8FA6;
       --switch-off: #EDF1F5;
       --switch-on-line: #155F41;
       --switch-on: #18734E;
@@ -65,8 +65,8 @@
       --meter-track: #2C384C;
       --row-rule: #2D3A50;
       --surface-hover: #202C41;
-      --inactive-dot: #74839A;
-      --switch-line: #596982;
+      --inactive-dot: #9DB0C8;
+      --switch-line: #8498B4;
       --switch-off: #263249;
       --switch-on-line: #50A77E;
       --switch-on: #227B57;
@@ -89,27 +89,27 @@
     .brand { display: flex; align-items: center; gap: 12px; flex: none; }
     .brand-mark { width: 3px; height: 34px; background: var(--brass); }
     .brand-name { font-size: 16px; font-weight: 800; letter-spacing: .07em; }
-    .brand-tag { display: block; margin-top: 3px; color: var(--sage); font-size: 11px; }
+    .brand-tag { display: block; margin-top: 3px; color: var(--sage); font-size: 12px; }
     .nav { height: 72px; display: flex; align-items: stretch; gap: 4px; }
-    .nav-button { position: relative; display: flex; align-items: center; gap: 8px; padding: 0 13px; border: 0; color: var(--sage); background: transparent; font-size: 12px; text-align: left; }
+    .nav-button { position: relative; min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 13px; border: 0; color: var(--sage); background: transparent; font-size: 12px; text-align: left; }
     .nav-button:hover { color: var(--paper); background: var(--nav-hover); }
     .nav-button.active { color: var(--paper); }
     .nav-button.active::after { position: absolute; right: 13px; bottom: 0; left: 13px; height: 2px; background: var(--brass); content: ""; }
-    .nav-count { color: var(--brass); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .nav-count { color: var(--brass); font-size: 12px; font-variant-numeric: tabular-nums; }
     .engine-card { margin-left: auto; text-align: right; }
-    .engine-line { display: flex; align-items: center; justify-content: flex-end; gap: 8px; font-size: 11px; font-weight: 650; }
+    .engine-line { display: flex; align-items: center; justify-content: flex-end; gap: 8px; font-size: 12px; font-weight: 650; }
     .engine-dot, .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--green); }
     .engine-dot.warning { background: var(--amber); }
-    .engine-details { display: block; max-width: 260px; margin-top: 4px; overflow: hidden; color: var(--sage); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+    .engine-details { display: block; max-width: 260px; margin-top: 4px; overflow: hidden; color: var(--sage); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
     .main { width: 100%; max-width: 1440px; min-width: 0; margin: 0 auto; padding: 0 34px 48px; }
     .topbar { min-height: 54px; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--rule); }
-    .breadcrumb { color: var(--sage); font-size: 11px; }
+    .breadcrumb { color: var(--sage); font-size: 12px; }
     .breadcrumb strong { color: var(--paper); font-weight: 600; }
     .topbar-actions { display: flex; align-items: center; gap: 10px; }
     .theme-toggle { min-height: 38px; display: inline-flex; align-items: center; gap: 8px; padding: 8px 11px; border: 1px solid var(--rule); border-radius: 6px; background: transparent; color: var(--paper); font-size: 12px; font-weight: 620; cursor: pointer; }
     .theme-toggle:hover { border-color: var(--brass); background: var(--button-hover); }
     .theme-toggle-icon { color: var(--brass); font-size: 16px; line-height: 1; }
-    .updated-at { color: var(--sage); font-size: 10px; white-space: nowrap; }
+    .updated-at { color: var(--sage); font-size: 12px; white-space: nowrap; }
     .button, .button-primary, .button-danger { min-height: 38px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--rule); border-radius: 6px; background: transparent; color: var(--paper); font-size: 12px; font-weight: 620; transition: background .15s, border-color .15s; }
     .button:hover { border-color: var(--brass); background: var(--button-hover); }
     .button-primary { border-color: var(--brass); background: var(--brass); color: var(--button-text); }
@@ -132,29 +132,29 @@
     .health-primary { display: flex; align-items: center; gap: 11px; min-width: 0; }
     .health-primary .status-dot { width: 10px; height: 10px; }
     .health-primary h2 { margin: 0; font-size: 14px; font-weight: 680; }
-    .health-primary p { margin: 4px 0 0; color: var(--sage); font-size: 11px; line-height: 1.4; }
+    .health-primary p { margin: 4px 0 0; color: var(--sage); font-size: 12px; line-height: 1.4; }
     .summary-grid { display: flex; align-items: center; flex: none; }
     .summary-card { min-width: 94px; padding: 2px 16px; border-left: 1px solid var(--rule); }
     .summary-card:first-child { border-left: 0; }
-    .summary-label { display: block; color: var(--sage); font-size: 10px; }
+    .summary-label { display: block; color: var(--sage); font-size: 12px; }
     .summary-value { display: inline-block; margin-top: 4px; font-size: 17px; line-height: 1; font-weight: 700; font-variant-numeric: tabular-nums; }
     .summary-note { display: none; }
     .resource-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 34px; margin-bottom: 10px; padding: 4px 18px 18px; border-bottom: 1px solid var(--rule); }
     .resource-card { min-width: 0; padding: 5px 0 0; }
     .resource-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-    .resource-title { color: var(--sage); font-size: 11px; font-weight: 600; }
+    .resource-title { color: var(--sage); font-size: 12px; font-weight: 600; }
     .resource-value { display: block; margin-top: 8px; font-family: Georgia, "Times New Roman", serif; font-size: clamp(26px, 3vw, 34px); font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
-    .resource-context { min-height: 30px; margin-top: 4px; color: var(--sage); font-size: 11px; line-height: 1.45; }
+    .resource-context { min-height: 30px; margin-top: 4px; color: var(--sage); font-size: 12px; line-height: 1.45; }
     .meter { height: 3px; margin-top: 11px; overflow: hidden; background: var(--meter-track); }
     .meter-fill { width: 0; height: 100%; background: var(--brass); transition: width .25s ease; }
     .meter-fill.memory { background: var(--green); }
-    .resource-footnote { margin: 0 0 22px; padding: 0 18px; color: var(--sage); font-size: 10px; line-height: 1.5; }
+    .resource-footnote { margin: 0 0 22px; padding: 0 18px; color: var(--sage); font-size: 12px; line-height: 1.5; }
     .content-grid { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(250px, .7fr); gap: 32px; align-items: start; }
     .panel { min-width: 0; }
     .panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 9px; padding-bottom: 12px; border-bottom: 1px solid var(--rule); }
     .panel-heading h2 { margin: 0; font-family: Georgia, "Times New Roman", serif; font-size: 21px; font-weight: 500; }
-    .panel-note { color: var(--sage); font-size: 10px; }
-    .text-button { padding: 5px 0; border: 0; color: var(--brass); background: transparent; font-size: 11px; font-weight: 650; }
+    .panel-note { color: var(--sage); font-size: 12px; }
+    .text-button { min-height: 28px; padding: 6px 4px; border: 0; color: var(--brass); background: transparent; font-size: 12px; font-weight: 650; }
     .text-button:hover { color: var(--accent-hover); text-decoration: underline; }
     .service-grid { display: grid; grid-template-columns: minmax(0, 1fr); }
     .service-card { min-width: 0; display: grid; grid-template-columns: minmax(180px, 1.45fr) minmax(120px, .8fr) minmax(150px, 1fr) minmax(105px, .65fr) auto; align-items: center; gap: 14px; padding: 13px 8px; border-bottom: 1px solid var(--row-rule); background: transparent; transition: background .12s; }
@@ -163,12 +163,12 @@
     .service-icon { display: none; }
     .service-info { min-width: 0; flex: 1; }
     .service-name { overflow: hidden; color: var(--paper); font-size: 12px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
-    .service-description { margin-top: 3px; color: var(--sage); font-size: 10px; line-height: 1.35; }
-    .service-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; color: var(--sage); font-size: 10px; }
-    .service-readings { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--paper); font-size: 10px; font-variant-numeric: tabular-nums; }
+    .service-description { margin-top: 3px; color: var(--sage); font-size: 12px; line-height: 1.35; }
+    .service-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; color: var(--sage); font-size: 12px; }
+    .service-readings { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--paper); font-size: 12px; font-variant-numeric: tabular-nums; }
     .service-readings span { white-space: nowrap; }
     .service-state { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
-    .status-pill { display: inline-flex; align-items: center; gap: 6px; color: var(--sage); font-size: 10px; font-weight: 620; white-space: nowrap; }
+    .status-pill { display: inline-flex; align-items: center; gap: 6px; color: var(--sage); font-size: 12px; font-weight: 620; white-space: nowrap; }
     .status-pill .status-dot { width: 7px; height: 7px; background: var(--inactive-dot); }
     .status-pill.running { color: var(--green); }
     .status-pill.running .status-dot { background: var(--green); }
@@ -178,11 +178,11 @@
     .status-pill.external .status-dot { background: var(--brass); }
     .status-pill.disabled { color: var(--sage); }
     .service-actions { display: flex; justify-content: flex-end; }
-    .service-actions .button { min-height: 33px; padding: 6px 10px; font-size: 10px; }
-    .service-switch { width: 34px; height: 20px; flex: none; position: relative; padding: 0; border: 1px solid var(--switch-line); border-radius: 99px; background: var(--switch-off); transition: background .15s, border-color .15s; }
-    .service-switch::after { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--paper); content: ""; transition: transform .15s; }
+    .service-actions .button { min-height: 38px; padding: 7px 12px; font-size: 12px; }
+    .service-switch { width: 42px; height: 26px; min-height: 26px; flex: none; position: relative; padding: 0; border: 1px solid var(--switch-line); border-radius: 99px; background: var(--switch-off); transition: background .15s, border-color .15s; }
+    .service-switch::after { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--paper); content: ""; transition: transform .15s; }
     .service-switch[aria-checked="true"] { border-color: var(--switch-on-line); background: var(--switch-on); }
-    .service-switch[aria-checked="true"]::after { transform: translateX(14px); background: var(--switch-knob); }
+    .service-switch[aria-checked="true"]::after { transform: translateX(16px); background: var(--switch-knob); }
     .service-switch:disabled { opacity: .45; cursor: not-allowed; }
     .service-link { color: var(--brass); font-weight: 620; }
     .service-link:hover { color: var(--accent-hover); text-decoration: underline; }
@@ -195,13 +195,13 @@
     .activity-mark.completed { background: var(--green); }
     .activity-mark.failed { background: var(--red); }
     .activity-copy { min-width: 0; flex: 1; }
-    .activity-title { font-size: 11px; font-weight: 620; }
-    .activity-meta { display: block; margin-top: 4px; color: var(--sage); font-size: 10px; }
+    .activity-title { font-size: 12px; font-weight: 620; }
+    .activity-meta { display: block; margin-top: 4px; color: var(--sage); font-size: 12px; }
     .filter-bar { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 13px; }
     .filter-bar input, .filter-bar select { min-height: 39px; padding: 8px 11px; border: 1px solid var(--rule); border-radius: 5px; color: var(--paper); background: var(--surface); }
     .filter-bar input { min-width: 220px; flex: 1; }
     .filter-bar select { min-width: 160px; }
-    .notice { margin: 12px 0 15px; padding: 11px 13px; border-left: 2px solid var(--amber); color: var(--amber); background: var(--warning-soft); font-size: 11px; line-height: 1.5; }
+    .notice { margin: 12px 0 15px; padding: 11px 13px; border-left: 2px solid var(--amber); color: var(--amber); background: var(--warning-soft); font-size: 12px; line-height: 1.5; }
     .notice[hidden] { display: none; }
     .notice.error { border-left-color: var(--red); color: var(--red); background: var(--danger-soft); }
     .toast { position: fixed; right: 22px; bottom: 22px; z-index: 9; max-width: min(440px, calc(100vw - 32px)); padding: 12px 15px; border-left: 3px solid var(--green); color: var(--paper); background: var(--success-soft); font-size: 12px; opacity: 0; pointer-events: none; transform: translateY(8px); transition: opacity .18s, transform .18s; }
@@ -211,17 +211,17 @@
     dialog::backdrop { background: var(--backdrop); }
     .dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 18px 19px 14px; border-bottom: 1px solid var(--rule); }
     .dialog-head h2 { margin: 0; font-family: Georgia, "Times New Roman", serif; font-size: 20px; font-weight: 500; }
-    .dialog-description { margin: 5px 0 0; color: var(--sage); font-size: 11px; line-height: 1.5; }
+    .dialog-description { margin: 5px 0 0; color: var(--sage); font-size: 12px; line-height: 1.5; }
     .dialog-body { padding: 17px 19px 19px; }
-    .detail-list { display: grid; grid-template-columns: 110px minmax(0,1fr); gap: 9px 12px; color: var(--sage); font-size: 11px; }
+    .detail-list { display: grid; grid-template-columns: 110px minmax(0,1fr); gap: 9px 12px; color: var(--sage); font-size: 12px; }
     .detail-list dt { color: var(--paper); }
     .detail-list dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: var(--paper); }
     .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
-    .dialog-actions .button, .dialog-actions .button-primary, .dialog-actions .button-danger { min-height: 35px; font-size: 11px; }
-    .confirm-label { display: block; margin-top: 14px; color: var(--sage); font-size: 11px; }
+    .dialog-actions .button, .dialog-actions .button-primary, .dialog-actions .button-danger { min-height: 40px; font-size: 12px; }
+    .confirm-label { display: block; margin-top: 14px; color: var(--sage); font-size: 12px; }
     .confirm-label input { width: 100%; margin-top: 7px; padding: 10px 11px; border: 1px solid var(--rule); border-radius: 4px; color: var(--paper); background: var(--canvas); }
     pre { max-height: 50vh; overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--rule); color: var(--paper); background: var(--code-bg); font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .connection-notice { display: none; margin: 15px 0 0; padding: 12px 14px; border-left: 2px solid var(--red); color: var(--red); background: var(--danger-soft); font-size: 11px; }
+    .connection-notice { display: none; margin: 15px 0 0; padding: 12px 14px; border-left: 2px solid var(--red); color: var(--red); background: var(--danger-soft); font-size: 12px; }
     .connection-notice.visible { display: block; }
     @media (max-width: 1080px) {
       .global-inner { gap: 17px; padding-right: 23px; padding-left: 23px; }
@@ -247,11 +247,11 @@
     @media (max-width: 700px) {
       .global-inner { padding-right: 14px; padding-left: 14px; }
       .nav { gap: 1px; }
-      .nav-button { padding: 0 9px; font-size: 11px; }
+      .nav-button { padding: 0 9px; font-size: 12px; }
       .main { padding: 0 14px 32px; }
       .topbar { min-height: 50px; }
-      .updated-at { max-width: 118px; overflow: hidden; font-size: 9px; text-overflow: ellipsis; }
-      .button, .button-primary { min-height: 36px; padding: 7px 9px; font-size: 11px; }
+      .updated-at { max-width: 118px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; }
+      .button, .button-primary { min-height: 36px; padding: 7px 9px; font-size: 12px; }
       .theme-toggle { width: 36px; min-width: 36px; min-height: 36px; justify-content: center; padding: 0; }
       .theme-toggle-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
       .page { padding-top: 22px; }
@@ -263,23 +263,25 @@
       .service-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "top state" "meta actions" "readings actions"; gap: 8px 12px; padding: 13px 4px; }
       .service-top { grid-area: top; }
       .service-meta { grid-area: meta; }
-      .service-readings { grid-area: readings; font-size: 9px; }
+      .service-readings { grid-area: readings; font-size: 12px; }
       .service-state { grid-area: state; justify-content: flex-end; }
       .service-actions { grid-area: actions; align-items: center; }
       .service-actions .button { white-space: nowrap; }
       .filter-bar input { min-width: 100%; }
       .filter-bar select { flex: 1; }
     }
-    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; } }
+    .noscript-note { margin: 16px; padding: 14px 16px; border-left: 3px solid var(--amber); background: var(--warning-soft); font-size: 13px; line-height: 1.55; }
   </style>
 </head>
 <body>
+  <noscript><p class="noscript-note">NYAMS needs JavaScript for the control center. Enable JavaScript for this local page, or manage the stack from the terminal with <code>nyams status</code>, <code>nyams start</code>, and <code>nyams stop</code>.</p></noscript>
   <div class="app-shell">
     <header class="global-header" aria-label="NYAMS navigation">
       <div class="global-inner">
         <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div><div class="brand-name">NYAMS</div><span class="brand-tag">Media stack manager</span></div></div>
         <nav class="nav" aria-label="Main navigation">
-          <button class="nav-button active" data-action="view" data-view="overview">Overview</button>
+          <button class="nav-button active" data-action="view" data-view="overview" aria-current="page">Overview</button>
           <button class="nav-button" data-action="view" data-view="services">Services <span class="nav-count" id="nav-count">—</span></button>
           <button class="nav-button" data-action="view" data-view="activity">Activity</button>
           <button class="nav-button" data-action="configure">Configuration</button>
@@ -375,6 +377,8 @@
 
     function notify(message, error = false) {
       const toast = document.getElementById('toast');
+      toast.setAttribute('role', error ? 'alert' : 'status');
+      toast.setAttribute('aria-live', error ? 'assertive' : 'polite');
       toast.textContent = message;
       toast.className = `toast show${error ? ' error' : ''}`;
       clearTimeout(toastTimer);
@@ -411,6 +415,7 @@
       if (status === 'running') return ['Running', 'running'];
       if (status === 'paused') return ['Paused', 'stopped'];
       if (!service.configured) return ['Not installed', 'stopped'];
+      if (status && status !== 'stopped') return [status.charAt(0).toUpperCase() + status.slice(1), 'stopped'];
       return ['Stopped', 'stopped'];
     }
 
@@ -447,7 +452,7 @@
       const healthTitle = document.getElementById('health-title');
       const healthDetail = document.getElementById('health-detail');
       const healthDot = document.getElementById('health-dot');
-      const needsAttention = Boolean(state.engineError) || state.summary.stopped > 0 || !state.configured;
+      const needsAttention = Boolean(state.engineError) || state.summary.stopped > 0 || !state.configured || (state.configured && !state.summary.running && !state.summary.external);
       health.classList.toggle('warning', needsAttention);
       healthDot.style.background = state.engineError ? 'var(--red)' : needsAttention ? 'var(--amber)' : 'var(--green)';
       if (!state.configured) {
@@ -458,10 +463,16 @@
         healthDetail.textContent = state.engineError;
       } else if (state.summary.stopped) {
         healthTitle.textContent = `${state.summary.stopped} local service${state.summary.stopped === 1 ? '' : 's'} need attention`;
-        healthDetail.textContent = `${state.summary.running} running · ${state.summary.external} hosted externally`;
+        healthDetail.textContent = `${state.summary.running} running · ${state.summary.external} hosted externally (not health-checked by NYAMS)`;
+      } else if (!state.summary.running && state.summary.external) {
+        healthTitle.textContent = 'No local services are running';
+        healthDetail.textContent = `${state.summary.external} external service${state.summary.external === 1 ? '' : 's'} configured; NYAMS does not health-check external instances.`;
+      } else if (!state.summary.running) {
+        healthTitle.textContent = 'No services are running';
+        healthDetail.textContent = 'Enable a service or check Configuration to get started.';
       } else {
         healthTitle.textContent = 'Your local services are running';
-        healthDetail.textContent = `${state.summary.running} local running · ${state.summary.external} hosted externally`;
+        healthDetail.textContent = `${state.summary.running} local running · ${state.summary.external} hosted externally (not health-checked by NYAMS)`;
       }
       document.getElementById('service-overview-note').textContent = `${state.summary.total} enabled · ${state.summary.external} external`;
       document.getElementById('media-dir').textContent = state.mediaDirectory || 'No media folder selected';
@@ -554,6 +565,10 @@
 
     function render() {
       if (!state) return;
+      const active = document.activeElement;
+      const focusKey = active && active.dataset && (active.dataset.service || active.dataset.job)
+        ? {action: active.dataset.action, service: active.dataset.service, job: active.dataset.job}
+        : null;
       services = state.services || [];
       renderSummary();
       renderResources();
@@ -561,9 +576,19 @@
       const jobs = state.jobs || [];
       renderActivity(document.getElementById('recent-activity'), jobs, 4);
       renderActivity(document.getElementById('all-activity'), jobs);
+      if (focusKey && document.activeElement === document.body) {
+        const replacement = [...document.querySelectorAll('[data-action]')].find(element =>
+          element.dataset.action === focusKey.action &&
+          element.dataset.service === focusKey.service &&
+          element.dataset.job === focusKey.job);
+        if (replacement) replacement.focus({preventScroll: true});
+      }
     }
 
+    let refreshing = false;
     async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
       const notice = document.getElementById('connection-notice');
       try {
         state = await api('/api/state');
@@ -572,13 +597,14 @@
         document.getElementById('updated-at').textContent = `Updated ${new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'})}`;
       } catch (error) {
         notice.textContent = state ? `Could not refresh: ${error.message}. Showing the last successful snapshot.` : `Could not load NYAMS: ${error.message}. Check Podman and refresh.`;
+        notice.setAttribute('role', 'alert');
         notice.className = 'connection-notice visible';
-      }
+      } finally { refreshing = false; }
     }
 
     function showView(name) {
       document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `view-${name}`));
-      document.querySelectorAll('.nav-button[data-action="view"]').forEach(button => button.classList.toggle('active', button.dataset.view === name));
+      document.querySelectorAll('.nav-button[data-action="view"]').forEach(button => { const active = button.dataset.view === name; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
       const current = document.querySelector(`.nav-button[data-action="view"][data-view="${name}"]`);
       document.getElementById('crumb-title').textContent = current ? current.textContent.trim() : 'Overview';
       window.scrollTo({top: 0, behavior: 'smooth'});
@@ -589,7 +615,8 @@
       document.getElementById('dialog-title').textContent = title;
       document.getElementById('dialog-description').textContent = description || '';
       document.getElementById('dialog-body').innerHTML = body;
-      document.getElementById('detail-dialog').showModal();
+      const dialog = document.getElementById('detail-dialog');
+      if (!dialog.open) dialog.showModal();
     }
 
     function manageService(name) {

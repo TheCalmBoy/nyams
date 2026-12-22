@@ -89,11 +89,24 @@ The setup page asks for your user and group IDs, timezone, media server, media d
 
 The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `~/.config/nyams/config` and `~/.config/nyams/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
 
-The control center listens on port `8765` and prints a private, random-link URL for this computer and your LAN address. Use the LAN link from your phone; service links automatically use the dashboard's LAN address instead of `localhost`. Keep the generated dashboard link private and use it only on a trusted home network. Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
+The control center listens on port `8765` and prints a private, random-link URL for this computer and your LAN address. Keep the generated dashboard link private and use it only on a trusted home network. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
 
 The dashboard layout takes visual inspiration from the [Tabler](https://github.com/tabler/tabler) open-source admin UI kit (MIT). NYAMS serves its own local HTML and CSS and does not fetch UI assets from a CDN.
 
 NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly selects its generated `podman-compose.yml` and project name. This keeps the CLI attached to Podman even when Docker Compose is also installed.
+
+### Security defaults
+
+NYAMS is local-first by default:
+
+- **Loopback ports.** Every published service port in the generated Compose file is bound to `127.0.0.1`, so service web pages are reachable from this computer only, not from your LAN. To deliberately expose one service on the LAN, edit its port in the generated `podman-compose.yml` from `"127.0.0.1:8096:8096"` to `"8096:8096"` (and re-apply that edit if you re-save setup, which regenerates the file). Only do this on a trusted network, after setting a strong admin password in that service.
+- **No default password.** There is no known default admin password. NYAMS generates a random per-install admin password once and stores it as `NYAMS_ADMIN_PASSWORD` in its protected `.env` file (keep it with your backups; a value you set there yourself is kept). First-run setup uses it for each app's admin sign-in. When `NYAMS_ADMIN_PASSWORD` is unset or empty, NYAMS sets no known password at all: Jellyfin's first-run wizard and each Arr app's first sign-in let you set the admin password yourself, and qBittorrent prints a temporary password to its container log. Authentication is required for local addresses too, and qBittorrent has no LAN auth whitelist.
+- **Configure-once init.** Each service's first-run script runs a single time and then records a `.nyams-init-done` marker in that service's config folder (`config/<service>/.nyams-init-done`). Restarts and updates never reset your credentials or auth settings. Delete the marker to run first-run setup again. Upgrading an existing install runs the scripts one final time, which enables required authentication, removes qBittorrent's old LAN whitelist, and applies `NYAMS_ADMIN_PASSWORD` if set; to opt out of that one run, create the marker files in each service's config folder before upgrading.
+- **Gluetun, FlareSolverr, and Unpackerr are not LAN services.** Gluetun's HTTP proxy, Shadowsocks, and control ports are not published at all (they are unauthenticated); FlareSolverr and Unpackerr are loopback-only like everything else.
+- **Watchtower is label-scoped.** It runs with `WATCHTOWER_LABEL_ENABLE=true` and only updates containers labelled `com.centurylinklabs.watchtower.enable=true`, which NYAMS puts on its own services except Gluetun (updating Gluetun would strand services sharing its network namespace) and Watchtower itself. Other containers on the host are never touched. Watchtower still needs the Podman socket, which is equivalent to control of your rootless containers, so leave it off if you do not want automatic updates.
+- **Healthchecks.** Core services (Jellyfin, Sonarr, Radarr, Lidarr, Prowlarr, Bazarr, qBittorrent, SABnzbd) carry Compose healthchecks against their local web endpoints, so `podman ps` shows real health instead of just "running".
+
+For an existing qBittorrent on this computer, enter its URL as you reach it yourself (for example `http://127.0.0.1:8080`). NYAMS translates a this-computer address for Sonarr/Radarr based on how each Arr container is networked: `127.0.0.1` under host networking, `host.containers.internal` on the container network. Do not enter `host.containers.internal` yourself; it is wrong under host networking. NYAMS also never modifies a qBittorrent download client or Prowlarr application you created yourself; it only updates the ones it created (named `… (NYAMS)`).
 
 ### Existing services and extra containers
 
@@ -146,7 +159,7 @@ nyams destroy
 ## Notes
 
 - The installer generates service API keys and configures integrations among Prowlarr, Sonarr, Radarr, and Lidarr.
-- Jellyfin, Sonarr, Radarr, and Lidarr use the current first-run scripts in the project. Review the generated service credentials and change any defaults before exposing services beyond your trusted network.
+- Jellyfin, Sonarr, Radarr, and Lidarr use configure-once first-run scripts. There are no default credentials: set `NYAMS_ADMIN_PASSWORD` in the protected `.env` file, or set each app's admin password on first sign-in (see Security defaults).
 - Optional VPN routing is configured during `nyams install`; Gluetun is omitted when VPN is disabled.
 - Portainer is not bundled because its documented Podman support is limited to rootful Podman 5 on CentOS Stream 9, which does not match NYAMS's Arch Linux and rootless Podman target.
 - NYAMS currently focuses on the services listed above. YAMS's optional custom-container examples (such as request managers, dashboards, and Filebrowser) are not installed automatically.

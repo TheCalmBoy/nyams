@@ -2,12 +2,17 @@
 
 # --- CONFIGURATION ---
 CONFIG_FILE="/config/config/config.yaml"
-API_KEY=${BAZARR_API_KEY:-"nyams-bazarr-secret-123"}
+MARKER_FILE="/config/.nyams-init-done"
+API_KEY=${BAZARR_API_KEY:-}
 
 echo "Starting Bazarr initialization..."
 
 # --- 2. BACKGROUND AUTOMATION ---
 (
+  if [ -f "$MARKER_FILE" ]; then
+    echo "NYAMS first-run setup already ran once; leaving credentials and settings untouched. Delete $MARKER_FILE from this service's config folder to run it again."
+    exit 0
+  fi
   echo "Waiting for config.yaml to be created at $CONFIG_FILE..."
   # Wait up to 1 minute for Bazarr to generate the initial config
   MAX_WAIT=30
@@ -27,8 +32,11 @@ echo "Starting Bazarr initialization..."
 
   echo "Applying direct configuration to $CONFIG_FILE..."
 
-  # 1. Update Bazarr's own API Key
-  sed -i "/^auth:/,/^[a-z]/ s|apikey:.*|apikey: $API_KEY|" "$CONFIG_FILE"
+  # 1. Update Bazarr's own API Key (only when one was generated for us;
+  # never fall back to a known key)
+  if [ -n "$API_KEY" ]; then
+    sed -i "/^auth:/,/^[a-z]/ s|apikey:.*|apikey: $API_KEY|" "$CONFIG_FILE"
+  fi
 
   # 2. Update Sonarr Settings
   if [ -n "$SONARR_API_KEY" ]; then
@@ -46,5 +54,6 @@ echo "Starting Bazarr initialization..."
   sed -i "/^general:/,/^[a-z]/ s|use_sonarr:.*|use_sonarr: true|" "$CONFIG_FILE"
   sed -i "/^general:/,/^[a-z]/ s|use_radarr:.*|use_radarr: true|" "$CONFIG_FILE"
 
+  touch "$MARKER_FILE"
   echo "Bazarr Zero-Config (Direct File) Complete!"
 ) &
