@@ -1,0 +1,36 @@
+# Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
+pkgname=nyams
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Cross-platform media stack manager with first-class Podman support'
+arch=('any')
+url='https://github.com/TheCalmBoy/nyams'
+license=('MIT')
+depends=('python' 'python-dotenv' 'python-yaml' 'python-requests'
+         'python-rich' 'python-typer')
+optdepends=('podman: run the media stack containers'
+            'podman-compose: compose provider for the stack')
+makedepends=('python-build' 'python-installer' 'python-hatchling' 'python-wheel')
+checkdepends=('python-pytest')
+# Local source tarball: the release workflow creates it with
+# `git archive --prefix=nyams-$pkgver/`. For a manual build, put a
+# nyams-$pkgver.tar.gz of the source tree next to this PKGBUILD.
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  python -m pytest -q
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
