@@ -1,6 +1,6 @@
 # Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
 pkgname=nyams
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='Cross-platform media stack manager with first-class Podman support'
 arch=('any')

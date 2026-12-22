@@ -1,6 +1,6 @@
 [project]
 name = "nyams"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cross-platform media stack manager with first-class Podman support"
 readme = "README.md"
 requires-python = ">=3.10,<3.15"

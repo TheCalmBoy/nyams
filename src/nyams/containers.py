@@ -311,8 +311,24 @@ def _compose_action(
     return True
 
 
-def _reconcile_after_start(ok: bool) -> bool:
-    if ok:
+# Services whose (re)start can change the Arr <-> qBittorrent wiring.
+_RECONCILE_SERVICES = {"sonarr", "radarr", "lidarr", "qbittorrent"}
+
+
+def _should_reconcile(services: list[str] | None) -> bool:
+    """Reconcile on a full start/restart, or when an Arr/qBittorrent
+    service is among those started -- never block an unrelated partial
+    start (e.g. `start jellyfin`) on Arr API readiness waits."""
+    if not services:
+        return True
+    return bool(
+        {service.strip().casefold() for service in services}
+        & _RECONCILE_SERVICES
+    )
+
+
+def _reconcile_after_start(ok: bool, services: list[str] | None = None) -> bool:
+    if ok and _should_reconcile(services):
         try:
             from .integrations import reconcile_qbittorrent
 
@@ -326,7 +342,8 @@ def start_containers(services: list[str] | None = None) -> bool:
     """Start containers, then auto-reconcile Arr qBittorrent host/mappings."""
     extra = ["-d"] + ([] if services else ["--remove-orphans"])
     return _reconcile_after_start(
-        _compose_action("up", "Start", services, TIMEOUT_COMPOSE, extra))
+        _compose_action("up", "Start", services, TIMEOUT_COMPOSE, extra),
+        services)
 
 
 def stop_containers(services: list[str] | None = None) -> bool:
@@ -337,7 +354,8 @@ def stop_containers(services: list[str] | None = None) -> bool:
 def restart_containers(services: list[str] | None = None) -> bool:
     """Restart containers, then auto-reconcile Arr qBittorrent host/mappings."""
     return _reconcile_after_start(
-        _compose_action("restart", "Restart", services, TIMEOUT_COMPOSE))
+        _compose_action("restart", "Restart", services, TIMEOUT_COMPOSE),
+        services)
 
 
 def remove_containers() -> bool:

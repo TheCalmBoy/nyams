@@ -18,15 +18,20 @@ EXTERNAL_PROWLARR_APPS = (
     ("LIDARR", "Lidarr", "LidarrSettings", "LIDARR_API_KEY"),
 )
 
-# Objects carrying this exact name are owned by NYAMS. A qBittorrent client
-# pointing at this machine (loopback/container-host alias) on the configured
-# qBittorrent port is also reconciled automatically -- that is the stale
+# Objects carrying this exact name are owned by NYAMS. When the entered
+# qBittorrent is on this machine, a client pointing at this machine
+# (loopback/container-host alias) on the configured qBittorrent port is
+# also reconciled automatically -- that is the stale
 # host.containers.internal-under-host-networking case, and fixing it by hand
-# in every Arr app is exactly what NYAMS exists to avoid. Clients pointing
-# at other machines are left strictly alone.
+# in every Arr app is exactly what NYAMS exists to avoid. When the entered
+# qBittorrent is another machine, alias clients/mappings are never adopted,
+# and clients pointing at other machines are left strictly alone.
 NYAMS_QBIT_CLIENT_NAME = "qBittorrent (NYAMS)"
 _THIS_MACHINE_HOSTS = {"localhost", "localhost.localdomain", "127.0.0.1", "::1",
                        "host.containers.internal"}
+# Container-side mount of QBITTORRENT_EXTERNAL_LOCAL_PATH (see install.py).
+# A remote-path mapping whose localPath is exactly this is NYAMS-era.
+NYAMS_EXTERNAL_LOCAL_PATH = "/external-downloads"
 
 
 def _field_value(app: dict[str, Any], name: str) -> Any:
@@ -155,7 +160,17 @@ def _is_host_network_mode(network_mode: str | None) -> bool:
     return bool(network_mode) and network_mode.casefold() == "host"
 
 
-def _resolve_qbit_host(qbit_host: str, network_mode: str | None) -> str:
+def _is_this_machine_host(host: str) -> bool:
+    """Whether an entered qBittorrent host is this machine (alias/loopback
+    or an address assigned to a local interface), vs another machine."""
+    return host.strip().casefold() in _THIS_MACHINE_HOSTS or _is_local_host(host)
+
+
+def _resolve_qbit_host(
+    qbit_host: str,
+    network_mode: str | None,
+    is_this_machine: bool | None = None,
+) -> str:
     """Pick the host an Arr app should use to reach this machine's qBittorrent.
 
     - Host networking: the Arr app shares the host network namespace, so
@@ -166,14 +181,8 @@ def _resolve_qbit_host(qbit_host: str, network_mode: str | None) -> str:
     - A qBittorrent on some other machine is left exactly as entered.
     """
     host = qbit_host.strip()
-    lowered = host.casefold()
-    is_this_machine = lowered in {
-        "localhost",
-        "localhost.localdomain",
-        "127.0.0.1",
-        "::1",
-        "host.containers.internal",
-    } or _is_local_host(host)
+    if is_this_machine is None:
+        is_this_machine = _is_this_machine_host(host)
     if not is_this_machine:
         return host
     if _is_host_network_mode(network_mode):
@@ -330,6 +339,11 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
         return
 
     entered_host = parsed.hostname
+    # Alias (non-NYAMS, this-machine) clients/mappings may only be adopted
+    # when the entered qBittorrent is on this machine. If the user entered
+    # another machine, a loopback/alias client or mapping in the Arr app
+    # belongs to some other (local) qBittorrent and is left strictly alone.
+    entered_is_this_machine = _is_this_machine_host(entered_host)
     qbit_port = parsed_port or (443 if parsed.scheme == "https" else 80)
     qbit_url_base = parsed.path.strip("/")
     category_fields = {
@@ -364,7 +378,9 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
             str(config.get(f"{prefix}_NETWORK_MODE", "")).strip().casefold()
             or _container_network_mode(prefix.casefold())
         )
-        qbit_host = _resolve_qbit_host(entered_host, network_mode)
+        qbit_host = _resolve_qbit_host(
+            entered_host, network_mode, entered_is_this_machine
+        )
 
         root = f"{app_url}/api/{api_version}"
         headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
@@ -435,7 +451,13 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                 ),
                 None,
             )
-            if existing is None:
+            adopted_client = False
+            if existing is None and entered_is_this_machine:
+                # Adopt a this-machine-alias client on the configured port:
+                # it is the stale host.containers.internal-under-host-net
+                # (or loopback-under-bridge) case. Never when the entered
+                # qBittorrent is another machine -- then an alias client
+                # is the user's own client for a local qBittorrent.
                 existing = next(
                     (
                         item for item in clients
@@ -445,13 +467,14 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                     ),
                     None,
                 )
+                adopted_client = existing is not None
             if existing is None and any(
                 str(item.get("implementation", "")).casefold() == "qbittorrent"
                 for item in clients
             ):
                 failed.append(
                     f"{title} (you already have a qBittorrent download client "
-                    "pointing at another machine; NYAMS will not modify it)"
+                    "NYAMS did not create; NYAMS will not modify it)"
                 )
                 continue
             if existing is not None and not _valid_id(existing.get("id")):
@@ -461,12 +484,25 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
             if existing:
                 # Merge into the existing client's fields so settings NYAMS
                 # does not manage survive, instead of resetting to schema.
-                payload = {
-                    **existing,
-                    "name": existing.get("name") or NYAMS_QBIT_CLIENT_NAME,
-                    "enable": True,
-                    "fields": _merge_fields(existing.get("fields"), updates),
-                }
+                if adopted_client:
+                    # Adopted (not NYAMS-owned): correct only where the
+                    # client points. Preserve name, enable, category and
+                    # credentials exactly as the user set them.
+                    payload = {
+                        **existing,
+                        "fields": _merge_fields(
+                            existing.get("fields"),
+                            {name: updates[name]
+                             for name in ("host", "port", "useSsl", "urlBase")},
+                        ),
+                    }
+                else:
+                    payload = {
+                        **existing,
+                        "name": existing.get("name") or NYAMS_QBIT_CLIENT_NAME,
+                        "enable": True,
+                        "fields": _merge_fields(existing.get("fields"), updates),
+                    }
                 response = requests.put(
                     f"{root}/downloadclient/{existing['id']}",
                     headers=headers,
@@ -498,47 +534,63 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
             )
             _check_response(mapping_response)
             mappings = _json_list(mapping_response, f"{title} remote path mappings")
+
+            def _norm(value: Any) -> str:
+                return value.rstrip("/\\") if isinstance(value, str) else ""
+
             mapping = next(
                 (
                     item for item in mappings
                     if isinstance(item.get("host"), str)
                     and item["host"].casefold() == qbit_host.casefold()
-                    and isinstance(item.get("remotePath"), str)
-                    and item["remotePath"].rstrip("/\\") == remote_path
+                    and _norm(item.get("remotePath")) == remote_path
                 ),
                 None,
             )
-            if mapping is None:
-                # Stale NYAMS-era mapping: this-machine alias host (wrong
-                # for the current network mode) or NYAMS local path, with
-                # an out-of-date remote path. Correct it from .env instead
-                # of leaving a duplicate the user must fix by hand.
+            adopted_mapping = False
+            if mapping is None and entered_is_this_machine:
+                # Adopt a stale this-machine-alias mapping only on evidence
+                # it is NYAMS-era / for this qBittorrent: the NYAMS local
+                # path marker, or an alias that is wrong for the current
+                # network mode while the remote path matches .env. Any
+                # other alias mapping is the user's own and is left alone
+                # (a fresh mapping is created instead). Never adopt when
+                # the entered qBittorrent is another machine.
                 mapping = next(
                     (
                         item for item in mappings
                         if isinstance(item.get("host"), str)
                         and item["host"].casefold() in _THIS_MACHINE_HOSTS
-                        and (item["host"].casefold() != qbit_host.casefold()
-                             or str(item.get("remotePath", "")).rstrip("/\\") != remote_path
-                             or item.get("localPath") == "/external-downloads")
+                        and (_norm(item.get("localPath")) == NYAMS_EXTERNAL_LOCAL_PATH
+                             or (item["host"].casefold() != qbit_host.casefold()
+                                 and _norm(item.get("remotePath")) == remote_path))
                     ),
                     None,
                 )
-            if (mapping is not None
-                    and mapping.get("host", "").casefold() == qbit_host.casefold()
-                    and str(mapping.get("remotePath", "")).rstrip("/\\") == remote_path
-                    and mapping.get("localPath") != "/external-downloads"):
-                # Already correct host/path with a user-chosen local path:
-                # do not silently rewrite where downloads import from.
+                adopted_mapping = mapping is not None
+            if mapping is not None and not adopted_mapping and _norm(mapping.get("localPath")):
+                # Exact host+remote already, with a local path (the NYAMS
+                # mount, the configured local path, or a user-chosen one):
+                # already correct; do not silently rewrite where downloads
+                # import from. An exact mapping with no local path falls
+                # through and is repaired to the NYAMS mount below.
                 configured += 1
                 continue
             if mapping is not None and not _valid_id(mapping.get("id")):
                 failed.append(f"{title} (existing remote path mapping has no valid id)")
                 continue
+            if adopted_mapping and _norm(mapping.get("localPath")) == local_path:
+                # Adopted, but its local path is the configured one: keep it.
+                mapping_local_path = mapping["localPath"]
+            else:
+                # Adopted mapping: correct a stale local path to the NYAMS
+                # mount instead of preserving it. A new mapping, and an
+                # exact mapping with an empty local path, get it too.
+                mapping_local_path = NYAMS_EXTERNAL_LOCAL_PATH
             path_payload: dict[str, Any] = {
                 "host": qbit_host,
                 "remotePath": remote_path,
-                "localPath": (mapping or {}).get("localPath") or "/external-downloads",
+                "localPath": mapping_local_path,
             }
             if mapping:
                 path_payload["id"] = mapping["id"]

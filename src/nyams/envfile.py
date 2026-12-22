@@ -71,6 +71,10 @@ def _env_content(config: dict[str, Any], existing_text: str) -> str:
     lines: list[str] = []
     for key in sorted(config, key=str):
         value = config[key]
+        if value is None:
+            # Unset (e.g. session TTL falling back to the legacy name):
+            # omit rather than rendering the literal string "None".
+            continue
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)):
             continue
         if key in ("VPN_PORT_FORWARDING", "PORT_FORWARDING"):

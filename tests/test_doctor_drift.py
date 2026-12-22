@@ -73,3 +73,52 @@ def test_alias_client_and_stale_mapping_auto_reconciled():
     mapping = router.writes("/remotepathmapping")[0][2]["json"]
     assert mapping["host"] == "127.0.0.1"
     assert mapping["remotePath"] == "/downloads"  # corrected from .env
+
+
+def test_malformed_compose_shapes_do_not_crash():
+    for data in (None, [], "services: [", 42,
+                 {"services": []}, {"services": "sonarr"},
+                 {"services": {"sonarr": "host", "radarr": None}},
+                 {"services": {"sonarr": {"ports": [None, ["x"], True],
+                                           "volumes": [None, 42, ["/config"]]}}}):
+        assert compose_drift(data, {}) == []
+    assert compose_drift(None, None) == []
+    # Malformed services must not suppress the config-only warning.
+    assert "Watchtower" in checks(
+        compose_drift({"services": []}, {"WATCHTOWER_ENABLED": True}))
+
+
+def test_string_ports_and_volumes_are_single_entries():
+    loopback = {"services": {"sonarr": {
+        "ports": "127.0.0.1:8989:8989",
+        "volumes": "/home/u/config/sonarr:/config"}}}
+    assert compose_drift(loopback, {}) == []
+    exposed = {"services": {"sonarr": {
+        "ports": "8989:8989", "volumes": "/config"}}}
+    found = checks(compose_drift(exposed, {}))
+    assert found == {"LAN-Exposed Ports", "Anonymous Volumes"}
+
+
+def test_loopback_variants_not_lan_exposed():
+    data = {"services": {
+        "a": {"ports": ["[::1]:8989:8989"]},
+        "b": {"ports": ["127.0.0.2:7878:7878"]},
+        "c": {"ports": [{"host_ip": "::1", "published": 5055, "target": 5055}]},
+        "d": {"ports": [{"host_ip": "127.0.0.2", "published": 8191,
+                         "target": 8191}]},
+        "e": {"ports": ["localhost:6767:6767"]},
+    }}
+    assert compose_drift(data, {}) == []
+
+
+def test_non_loopback_variants_still_lan_exposed():
+    data = {"services": {
+        "a": {"ports": ["[::]:8989:8989"]},
+        "b": {"ports": ["192.168.1.5:7878:7878"]},
+        "c": {"ports": [{"host_ip": "0.0.0.0", "published": 5055,
+                         "target": 5055}]},
+        "d": {"ports": ["8191:8191"]},
+    }}
+    detail = dict(compose_drift(data, {}))["LAN-Exposed Ports"]
+    for name in ("a:", "b:", "c:", "d:"):
+        assert name in detail

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import ipaddress
 import json
 import os
@@ -671,6 +673,23 @@ LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 300
 
 
+def _constant_time_eq(given: Any, expected: Any) -> bool:
+    """compare_digest on UTF-8 bytes: the str form raises TypeError for
+    non-ASCII input, so a non-ASCII password/CSRF token would crash the
+    handler instead of simply matching (or not)."""
+    return secrets.compare_digest(
+        str(given).encode("utf-8"), str(expected).encode("utf-8"))
+
+
+def _credential_fingerprint(username: str, password: str) -> str:
+    """Bind a session to the credentials it was issued under, without
+    storing the password itself: rotating username/password in .env
+    changes the fingerprint and revokes existing sessions."""
+    return hashlib.sha256(
+        b"nyams-session-credential\0" + username.encode("utf-8")
+        + b"\0" + password.encode("utf-8")).hexdigest()
+
+
 def _dashboard_credentials() -> tuple[str, str, bool]:
     """(username, password, generated_now) from .env, generating+persisting
     the per-install admin password on first dashboard launch if needed."""
@@ -680,12 +699,46 @@ def _dashboard_credentials() -> tuple[str, str, bool]:
     if env_file.exists() and not env_file.is_symlink():
         settings.update(load_config(env_file=env_file))
     before = str(settings.get("NYAMS_ADMIN_PASSWORD") or "")
+    if env_file.is_symlink() and (not before or before == "changeme"):
+        # Generating would need to persist through the symlink, which the
+        # atomic writer refuses; fail with instructions, not a traceback.
+        raise ValueError(
+            f"NYAMS dashboard cannot generate an admin password because "
+            f"{env_file} is a symlink and no NYAMS_ADMIN_PASSWORD is set. "
+            "Set NYAMS_ADMIN_PASSWORD in the file the symlink points to, "
+            "or replace the symlink with a regular .env file "
+            "(chmod 600), then start the dashboard again.")
     password = ensure_admin_password(settings)
     generated = password != before
     if generated:
         existing = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
-        _atomic_write(env_file, _env_content(settings, existing), 0o600)
+        try:
+            _atomic_write(env_file, _env_content(settings, existing), 0o600)
+        except ValueError as exc:
+            raise ValueError(
+                f"NYAMS dashboard cannot save the generated admin password "
+                f"to {env_file}: {exc} Set NYAMS_ADMIN_PASSWORD in .env "
+                "yourself, or replace any symlink with a regular .env "
+                "file (chmod 600), then start the dashboard again.") from exc
     return str(settings.get("NYAMS_ADMIN_USERNAME") or "admin"), password, generated
+
+
+def _current_credential_fingerprint() -> str:
+    """Fingerprint of the credentials currently in .env, read-only (unlike
+    _dashboard_credentials it never generates/persists a password, so
+    checking a session has no write side effect). A missing .env counts
+    as no password, which revokes sessions issued under the old one."""
+    env_file = get_install_path() / ".env"
+    if env_file.exists() and not env_file.is_symlink():
+        settings.update(load_config(env_file=env_file))
+        username = str(settings.get("NYAMS_ADMIN_USERNAME") or "admin")
+        password = str(settings.get("NYAMS_ADMIN_PASSWORD") or "")
+    elif env_file.is_symlink():
+        username = str(settings.get("NYAMS_ADMIN_USERNAME") or "admin")
+        password = str(settings.get("NYAMS_ADMIN_PASSWORD") or "")
+    else:
+        username, password = "admin", ""
+    return _credential_fingerprint(username, password)
 
 
 def _login_page(nonce: str, error: str = "") -> bytes:
@@ -718,23 +771,40 @@ def _login_page(nonce: str, error: str = "") -> bytes:
 
 def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
     """Build (but do not start) the dashboard server. Split out for tests."""
+    if host == "127.0.0.1":
+        host = str(settings.get("NYAMS_DASHBOARD_HOST") or "127.0.0.1")
+    host = host.strip()
+    _host_candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        _host_ip = ipaddress.ip_address(_host_candidate)
+    except ValueError:
+        _host_ip = None
+    if ":" in host or (_host_ip is not None and _host_ip.version == 6):
+        # ThreadingHTTPServer is AF_INET here; binding ::1 would die with
+        # a gaierror traceback (misreported as "port in use" upstream).
+        raise ValueError(
+            f"NYAMS dashboard host {host!r} is an IPv6 address, which the "
+            "dashboard does not support yet. Set NYAMS_DASHBOARD_HOST to "
+            "127.0.0.1 (loopback) or 0.0.0.0 (LAN) in ~/.config/nyams/.env.")
     install_dir = get_install_path()
     install_dir.mkdir(parents=True, exist_ok=True)
     try:
         install_dir.chmod(0o700)
     except OSError:
         pass
-    if host == "127.0.0.1":
-        host = str(settings.get("NYAMS_DASHBOARD_HOST") or "127.0.0.1")
     if port is None:
         try:
             port = int(settings.get("NYAMS_DASHBOARD_PORT") or 8765)
         except (TypeError, ValueError):
             port = 8765
     username, password, generated = _dashboard_credentials()
+    # Session TTL default is None so the legacy TOKEN_TTL is honoured when
+    # only it is set; an explicit session TTL wins over the legacy name.
+    raw_ttl = settings.get("NYAMS_DASHBOARD_SESSION_TTL_HOURS")
+    if raw_ttl is None or raw_ttl == "":
+        raw_ttl = settings.get("NYAMS_DASHBOARD_TOKEN_TTL_HOURS", 24)
     try:
-        ttl_hours = float(settings.get("NYAMS_DASHBOARD_SESSION_TTL_HOURS")
-                          or settings.get("NYAMS_DASHBOARD_TOKEN_TTL_HOURS", 24))
+        ttl_hours = float(raw_ttl)
     except (TypeError, ValueError):
         ttl_hours = 24.0
     session_ttl = ttl_hours * 3600 if ttl_hours > 0 else 24 * 3600
@@ -742,11 +812,16 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
     html_page = files("nyams.templates").joinpath("dashboard.html").read_text(encoding="utf-8")
     sessions: dict[str, dict[str, Any]] = {}
     failures: dict[str, list[float]] = {}
+    # In-flight login attempts holding a rate-limit slot (see _login).
+    reservations: dict[str, list[float]] = {}
     auth_lock = threading.Lock()
 
     class LocalServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+        # Bound the listen backlog so a flood of parallel sign-in attempts
+        # queues at most this many pending connections.
+        request_queue_size = 64
 
     class Handler(BaseHTTPRequestHandler):
         server: Any
@@ -790,10 +865,23 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
                 return None
             with auth_lock:
                 entry = sessions.get(sid)
-                if entry and entry["expires"] > time.time():
-                    return entry
-                sessions.pop(sid, None)
-            return None
+                if not entry or entry["expires"] <= time.time():
+                    sessions.pop(sid, None)
+                    return None
+            # Revoke if the credentials rotated since sign-in: re-read .env
+            # (outside the lock; it does file IO) and compare fingerprints.
+            try:
+                current_fingerprint = _current_credential_fingerprint()
+            except (OSError, ValueError):
+                with auth_lock:
+                    sessions.pop(sid, None)
+                return None
+            if not _constant_time_eq(
+                    entry.get("credential", ""), current_fingerprint):
+                with auth_lock:
+                    sessions.pop(sid, None)
+                return None
+            return entry
 
         def valid_post(self) -> bool:
             fetch_site = self.headers.get("Sec-Fetch-Site")
@@ -870,7 +958,7 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self.send_json(400, {"error": "Invalid JSON."})
                 return
-            if not isinstance(payload, dict) or not secrets.compare_digest(str(payload.get("csrf", "")), entry["csrf"]):
+            if not isinstance(payload, dict) or not _constant_time_eq(payload.get("csrf", ""), entry["csrf"]):
                 self.send_json(403, {"error": "Invalid request token."})
                 return
             if path == "/logout":
@@ -952,15 +1040,6 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
                     origin is not None and origin != f"http://{self.headers.get('Host', '')}"):
                 self.send_json(403, {"error": "This sign-in request was rejected."})
                 return
-            client = self.client_address[0]
-            now = time.time()
-            with auth_lock:
-                recent = [t for t in failures.get(client, []) if now - t < LOGIN_WINDOW_SECONDS]
-                failures[client] = recent
-            if len(recent) >= LOGIN_MAX_FAILURES:
-                self.send_body(429, _login_page(nonce, "Too many failed sign-ins. Wait a few minutes and try again."),
-                               "text/html; charset=utf-8", [("Retry-After", str(LOGIN_WINDOW_SECONDS))])
-                return
             length = self.headers.get("Content-Length", "")
             if not length.isdigit() or int(length) > 4096:
                 self.send_json(413, {"error": "Request is too large."})
@@ -968,22 +1047,55 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
             form = parse_qs(self.rfile.read(int(length)).decode("utf-8", "replace"))
             given_user = (form.get("username") or [""])[0]
             given_pass = (form.get("password") or [""])[0]
-            # Read fresh so a password changed in .env applies without restart
-            # of anything except this dashboard process's next sign-in.
-            current_user, current_pass, _ = _dashboard_credentials()
-            ok = (secrets.compare_digest(given_user, current_user)
-                  and secrets.compare_digest(given_pass, current_pass))
-            if not ok:
+            client = self.client_address[0]
+            now = time.time()
+            # Reserve a rate-limit slot under the lock *before* checking
+            # credentials: recording the failure only afterwards let a
+            # parallel burst all pass the check before any failure landed.
+            with auth_lock:
+                recent_failures = [t for t in failures.get(client, [])
+                                   if now - t < LOGIN_WINDOW_SECONDS]
+                recent_reserved = [t for t in reservations.get(client, [])
+                                   if now - t < LOGIN_WINDOW_SECONDS]
+                failures[client] = recent_failures
+                reservations[client] = recent_reserved
+                throttled = (len(recent_failures) + len(recent_reserved)
+                             >= LOGIN_MAX_FAILURES)
+                if not throttled:
+                    recent_reserved.append(now)
+            if throttled:
+                self.send_body(429, _login_page(nonce, "Too many failed sign-ins. Wait a few minutes and try again."),
+                               "text/html; charset=utf-8", [("Retry-After", str(LOGIN_WINDOW_SECONDS))])
+                return
+            try:
+                # Read fresh so a password changed in .env applies without
+                # restart of anything except this process's next sign-in.
+                current_user, current_pass, _ = _dashboard_credentials()
+            except (OSError, ValueError) as exc:
                 with auth_lock:
+                    if now in reservations.get(client, []):
+                        reservations[client].remove(now)
+                self.send_json(500, {"error": str(exc)})
+                return
+            ok = (_constant_time_eq(given_user, current_user)
+                  and _constant_time_eq(given_pass, current_pass))
+            with auth_lock:
+                if now in reservations.get(client, []):
+                    reservations[client].remove(now)
+                if ok:
+                    failures.pop(client, None)
+                    sid = secrets.token_urlsafe(32)
+                    sessions[sid] = {
+                        "id": sid, "csrf": secrets.token_urlsafe(24),
+                        "expires": now + session_ttl,
+                        "credential": _credential_fingerprint(
+                            current_user, current_pass)}
+                else:
                     failures.setdefault(client, []).append(now)
+            if not ok:
                 self.send_body(401, _login_page(nonce, "Wrong username or password."),
                                "text/html; charset=utf-8")
                 return
-            with auth_lock:
-                failures.pop(client, None)
-                sid = secrets.token_urlsafe(32)
-                sessions[sid] = {"id": sid, "csrf": secrets.token_urlsafe(24),
-                                 "expires": now + session_ttl}
             cookie = (f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Strict; "
                       f"Max-Age={int(session_ttl)}")
             self.redirect("/", [("Set-Cookie", cookie)])
@@ -1015,12 +1127,22 @@ def serve_dashboard(port: int | None = None, open_browser: bool = True, host: st
     username/password sign-in. No random port, no token in the URL."""
     try:
         server = create_dashboard_server(port=port, host=host)
+    except ValueError as exc:
+        # Config errors (IPv6 host, symlinked .env with no password, ...):
+        # a clean message and exit, not a traceback.
+        raise SystemExit(str(exc)) from exc
     except OSError as exc:
         wanted = port if port is not None else settings.get("NYAMS_DASHBOARD_PORT", 8765)
+        if exc.errno in (errno.EADDRINUSE, 10048):  # 10048: Windows WSAEADDRINUSE
+            raise SystemExit(
+                f"NYAMS dashboard port {wanted} is already in use ({exc.strerror or exc}). "
+                "Stop the other process, or set NYAMS_DASHBOARD_PORT in "
+                "~/.config/nyams/.env (or pass `nyams dashboard --port <port>`)."
+            ) from exc
         raise SystemExit(
-            f"NYAMS dashboard port {wanted} is already in use ({exc.strerror or exc}). "
-            "Stop the other process, or set NYAMS_DASHBOARD_PORT in "
-            "~/.config/nyams/.env (or pass `nyams dashboard --port <port>`)."
+            f"NYAMS dashboard could not start on port {wanted} "
+            f"({exc.strerror or exc}). Check NYAMS_DASHBOARD_HOST and "
+            "NYAMS_DASHBOARD_PORT in ~/.config/nyams/.env."
         ) from exc
     try:
         thread = threading.Thread(target=server.serve_forever, daemon=True)

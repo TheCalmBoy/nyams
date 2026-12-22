@@ -100,6 +100,32 @@ def test_start_failure_returns_false_and_escapes_markup(
     assert "boom" in out.getvalue()  # markup in stderr did not crash
 
 
+def test_reconcile_only_full_or_arr_qbit_start_restart(monkeypatch):
+    from nyams import integrations
+
+    calls = []
+    monkeypatch.setattr(
+        integrations, "reconcile_qbittorrent", lambda cfg: calls.append(cfg)
+    )
+    monkeypatch.setattr(containers, "_compose_action", lambda *a, **k: True)
+
+    assert containers.start_containers(["jellyfin"]) is True
+    assert containers.restart_containers(["prowlarr", "bazarr"]) is True
+    assert calls == []  # unrelated partial start/restart: no reconcile
+
+    assert containers.start_containers() is True
+    assert containers.restart_containers([]) is True
+    assert containers.start_containers(["jellyfin", "sonarr"]) is True
+    assert containers.restart_containers(["qbittorrent"]) is True
+    assert containers.start_containers(["radarr"]) is True
+    assert containers.restart_containers(["lidarr"]) is True
+    assert len(calls) == 6
+
+    monkeypatch.setattr(containers, "_compose_action", lambda *a, **k: False)
+    assert containers.start_containers() is False
+    assert len(calls) == 6  # failed start never reconciles
+
+
 def test_podman_absent_no_traceback(install, out, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))  # empty dir: no podman
     assert containers.stop_containers() is False

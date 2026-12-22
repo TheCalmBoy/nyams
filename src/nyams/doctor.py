@@ -1,3 +1,4 @@
+import ipaddress
 import os
 import shutil
 import socket
@@ -34,21 +35,77 @@ def _run(cmd: list[str]) -> tuple[bool, str]:
     return result.returncode == 0, detail
 
 
+def _as_list(value: object) -> list:
+    """Compose list fields, tolerating malformed YAML: a bare string/dict/
+    int is one entry (not an iterable of characters/keys), anything else
+    non-list is no entries."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, (str, dict)) or (
+            isinstance(value, int) and not isinstance(value, bool)):
+        return [value]
+    return []
+
+
+def _is_loopback_host(host_ip: object) -> bool:
+    """True for localhost and any loopback IP (127.0.0.0/8, ::1), via
+    ipaddress rather than an exact-string allowlist."""
+    host = str(host_ip or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host.casefold() in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _port_host_ip(entry: object) -> str | None:
+    """Host IP a compose port entry binds; "" if it binds all interfaces,
+    None if the entry is malformed and should be skipped."""
+    if isinstance(entry, dict):
+        host_ip = entry.get("host_ip")
+        if host_ip is None:
+            return ""
+        return host_ip if isinstance(host_ip, str) else str(host_ip)
+    if isinstance(entry, bool) or not isinstance(entry, (str, int)):
+        return None
+    text = str(entry).strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        closing = text.find("]")
+        # "[::1]:8989:8989" (bracketed IPv6); no closing bracket is junk.
+        return text[1:closing] if closing > 0 else None
+    parts = text.split(":")
+    if len(parts) < 3:
+        return ""  # "8989:8989" / bare "8989": all interfaces
+    # "127.0.0.1:8989:8989"; joining all but the last two also copes with
+    # unbracketed IPv6 like "::1:8989:8989".
+    return ":".join(parts[:-2])
+
+
 def _compose_ports(compose_file: Path) -> list[int]:
     """Host ports published by the generated compose file."""
     try:
         data = yaml.safe_load(compose_file.read_text()) or {}
     except Exception:
         return []
+    if not isinstance(data, dict):
+        return []
+    services = data.get("services")
+    if not isinstance(services, dict):
+        return []
     ports: set[int] = set()
-    for service in (data.get("services") or {}).values():
+    for service in services.values():
         if not isinstance(service, dict):
             continue
-        for entry in service.get("ports") or []:
+        for entry in _as_list(service.get("ports")):
             host: object = None
             if isinstance(entry, dict):
                 host = entry.get("published")
-            elif isinstance(entry, (str, int)):
+            elif isinstance(entry, (str, int)) and not isinstance(entry, bool):
                 parts = str(entry).split(":")
                 # "8989:8989", "127.0.0.1:8989:8989", or bare "8989"
                 host = parts[-2] if len(parts) >= 2 else None
@@ -71,28 +128,41 @@ def compose_drift(data: dict, cfg: dict) -> list[tuple[str, str]]:
     ports, anonymous volumes, legacy Watchtower. Pure function for tests.
     """
     warnings: list[tuple[str, str]] = []
-    services = (data or {}).get("services") or {}
+    # Malformed YAML can make any of these a list/str/None instead of a
+    # mapping; drift detection must report, never crash doctor.
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    services = data.get("services")
     if not isinstance(services, dict):
-        return warnings
+        services = {}
     host_net, lan_ports, anon_vols = [], [], []
     for name, svc in services.items():
         if not isinstance(svc, dict):
             continue
         if str(svc.get("network_mode", "")).casefold() == "host" and name not in _HOST_NET_OK:
-            host_net.append(name)
-        for entry in svc.get("ports") or []:
-            host_ip = ""
-            if isinstance(entry, dict):
-                host_ip = str(entry.get("host_ip") or "")
-            elif isinstance(entry, (str, int)):
-                parts = str(entry).split(":")
-                host_ip = parts[0] if len(parts) >= 3 else ""
-            if host_ip not in ("127.0.0.1", "localhost", "[::1]", "::1"):
+            host_net.append(str(name))
+        for entry in _as_list(svc.get("ports")):
+            host_ip = _port_host_ip(entry)
+            if host_ip is None:
+                continue
+            if not _is_loopback_host(host_ip):
                 lan_ports.append(f"{name}:{entry}")
-        for vol in svc.get("volumes") or []:
-            target = vol.get("target") if isinstance(vol, dict) else str(vol)
-            source = vol.get("source") if isinstance(vol, dict) else (
-                str(vol).split(":")[0] if ":" in str(vol) else "")
+        for vol in _as_list(svc.get("volumes")):
+            if isinstance(vol, dict):
+                target, source = vol.get("target"), vol.get("source")
+                if not isinstance(target, str) or not target:
+                    continue
+                if source is not None and not isinstance(source, str):
+                    source = str(source)
+            elif isinstance(vol, str):
+                target = vol.strip()
+                if not target:
+                    continue
+                source = target.split(":")[0] if ":" in target else ""
+            else:
+                continue
             if target and not source:
                 anon_vols.append(f"{name}:{target}")
     if host_net:
@@ -121,6 +191,8 @@ def compose_drift(data: dict, cfg: dict) -> list[tuple[str, str]]:
 
 def stale_mapping_warnings(cfg: dict) -> list[tuple[str, str]]:
     warnings = []
+    if not isinstance(cfg, dict):
+        return warnings
     if str(cfg.get("PROWLARR_MODE", "")).casefold() == "external":
         warnings.append(("External Prowlarr",
             "Prowlarr is external: NYAMS does not health-check it, and Arr app "

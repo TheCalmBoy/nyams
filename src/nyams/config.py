@@ -118,7 +118,9 @@ DEFAULTS: dict[str, Any] = {
     # Dashboard binds loopback unless explicitly opted into LAN.
     "NYAMS_DASHBOARD_HOST": "127.0.0.1",
     "NYAMS_DASHBOARD_PORT": 8765,
-    "NYAMS_DASHBOARD_SESSION_TTL_HOURS": 24,
+    # None (not 24) so a legacy TOKEN_TTL set on its own is honoured;
+    # an explicit session TTL wins, otherwise the legacy value applies.
+    "NYAMS_DASHBOARD_SESSION_TTL_HOURS": None,
     # Legacy name, still honoured as the session TTL on upgrade.
     "NYAMS_DASHBOARD_TOKEN_TTL_HOURS": 24,
 }

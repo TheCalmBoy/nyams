@@ -111,12 +111,16 @@ class QbitRouter:
         ]
 
 
-def run_qbit(router, config):
+def run_qbit(router, config, entered_is_local=False):
     with (
         mock.patch.object(integrations.requests, "get", router.get),
         mock.patch.object(integrations.requests, "post", router.post),
         mock.patch.object(integrations.requests, "put", router.put),
         mock.patch.object(integrations.time, "sleep", lambda *_: None),
+        # Deterministic, no DNS/interface probing in tests.
+        mock.patch.object(
+            integrations, "_is_local_host", return_value=entered_is_local
+        ),
     ):
         integrations.configure_external_qbittorrent(config)
 
@@ -241,6 +245,134 @@ class ConfigureQbitTests(unittest.TestCase):
         payload = puts[0][2]["json"]
         self.assertEqual(field(payload, "host"), "127.0.0.1")
         self.assertEqual(field(payload, "initialState"), 1)
+
+    def test_remote_entered_host_never_adopts_alias_client_or_mapping(self):
+        # Entered qBittorrent is another machine; the alias client/mapping
+        # belong to a local qBittorrent and must not be rewritten to it.
+        config = qbit_config("host")
+        config["QBITTORRENT_EXTERNAL_URL"] = "http://192.168.1.50:8080"
+        router = QbitRouter(
+            clients=[{"id": 5, "name": "qBittorrent", "implementation": "QBittorrent",
+                      "fields": [{"name": "host", "value": "127.0.0.1"},
+                                 {"name": "port", "value": 8080}]}],
+            mappings=[{"id": 9, "host": "127.0.0.1", "remotePath": "/old",
+                       "localPath": "/external-downloads"}],
+        )
+        run_qbit(router, config)
+        self.assertEqual(router.writes("/downloadclient"), [])
+        self.assertEqual(router.writes("/remotepathmapping"), [])
+
+    def test_remote_entered_host_creates_mapping_not_adopt_alias(self):
+        config = qbit_config("host")
+        config["QBITTORRENT_EXTERNAL_URL"] = "http://192.168.1.50:8080"
+        router = QbitRouter(
+            clients=[{"id": 3, "name": "qBittorrent (NYAMS)",
+                      "implementation": "QBittorrent", "fields": []}],
+            mappings=[{"id": 9, "host": "127.0.0.1", "remotePath": "/old",
+                       "localPath": "/external-downloads"}],
+        )
+        run_qbit(router, config)
+        writes = router.writes("/remotepathmapping")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][0], "POST")  # alias mapping id 9 untouched
+        self.assertEqual(writes[0][2]["json"]["host"], "192.168.1.50")
+
+    def test_adopted_client_only_host_fields_updated(self):
+        config = qbit_config("host")
+        config["QBITTORRENT_EXTERNAL_URL"] = "https://127.0.0.1:8080/qbit"
+        router = QbitRouter(
+            clients=[{
+                "id": 5, "name": "My qBit", "implementation": "QBittorrent",
+                "enable": False,
+                "fields": [
+                    {"name": "host", "value": "host.containers.internal"},
+                    {"name": "port", "value": 8080},
+                    {"name": "useSsl", "value": False},
+                    {"name": "urlBase", "value": ""},
+                    {"name": "username", "value": "alice"},
+                    {"name": "password", "value": "hunter2"},
+                    {"name": "tvCategory", "value": "my-tv"},
+                ],
+            }],
+        )
+        run_qbit(router, config)
+        payload = router.writes("/downloadclient")[0][2]["json"]
+        self.assertEqual(payload["name"], "My qBit")
+        self.assertIs(payload["enable"], False)
+        self.assertEqual(field(payload, "host"), "127.0.0.1")
+        self.assertEqual(field(payload, "port"), 8080)
+        self.assertIs(field(payload, "useSsl"), True)
+        self.assertEqual(field(payload, "urlBase"), "qbit")
+        self.assertEqual(field(payload, "username"), "alice")
+        self.assertEqual(field(payload, "password"), "hunter2")
+        self.assertEqual(field(payload, "tvCategory"), "my-tv")
+
+    def test_mapping_adopted_wrong_alias_remote_match_stale_local_fixed(self):
+        router = QbitRouter(mappings=[{
+            "id": 9, "host": "host.containers.internal",
+            "remotePath": "/downloads", "localPath": "/old/stale",
+        }])
+        run_qbit(router, qbit_config("host"))
+        writes = router.writes("/remotepathmapping")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][0], "PUT")
+        self.assertEqual(writes[0][2]["json"]["host"], "127.0.0.1")
+        self.assertEqual(writes[0][2]["json"]["localPath"], "/external-downloads")
+
+    def test_mapping_adopted_keeps_configured_local_path(self):
+        router = QbitRouter(mappings=[{
+            "id": 9, "host": "host.containers.internal",
+            "remotePath": "/downloads", "localPath": "/downloads",
+        }])
+        run_qbit(router, qbit_config("host"))  # configured local is /downloads
+        payload = router.writes("/remotepathmapping")[0][2]["json"]
+        self.assertEqual(payload["localPath"], "/downloads")
+
+    def test_mapping_not_adopted_without_marker_or_remote_match(self):
+        for mapping in (
+            # Wrong-for-mode alias but remote path differs, no marker.
+            {"id": 9, "host": "host.containers.internal",
+             "remotePath": "/other", "localPath": "/mnt/user/downloads"},
+            # Correct host, stale remote, no marker.
+            {"id": 9, "host": "127.0.0.1",
+             "remotePath": "/other", "localPath": "/mnt/user/downloads"},
+        ):
+            router = QbitRouter(mappings=[mapping])
+            run_qbit(router, qbit_config("host"))
+            writes = router.writes("/remotepathmapping")
+            self.assertEqual(len(writes), 1, mapping)
+            self.assertEqual(writes[0][0], "POST", mapping)  # id 9 untouched
+            self.assertEqual(writes[0][2]["json"]["localPath"],
+                             "/external-downloads")
+
+    def test_mapping_adopted_on_nyams_marker_alone(self):
+        router = QbitRouter(mappings=[{
+            "id": 9, "host": "127.0.0.1", "remotePath": "/old/downloads",
+            "localPath": "/external-downloads",
+        }])
+        run_qbit(router, qbit_config("host"))
+        writes = router.writes("/remotepathmapping")
+        self.assertEqual(writes[0][0], "PUT")
+        self.assertEqual(writes[0][2]["json"]["remotePath"], "/downloads")
+
+    def test_exact_mapping_local_path_preserved_no_write(self):
+        for local in ("/external-downloads", "/downloads", "/mnt/user/downloads"):
+            router = QbitRouter(mappings=[{
+                "id": 9, "host": "127.0.0.1", "remotePath": "/downloads",
+                "localPath": local,
+            }])
+            run_qbit(router, qbit_config("host"))
+            self.assertEqual(router.writes("/remotepathmapping"), [], local)
+
+    def test_exact_mapping_empty_local_path_repaired(self):
+        router = QbitRouter(mappings=[{
+            "id": 9, "host": "127.0.0.1", "remotePath": "/downloads",
+            "localPath": "",
+        }])
+        run_qbit(router, qbit_config("host"))
+        writes = router.writes("/remotepathmapping")
+        self.assertEqual(writes[0][0], "PUT")
+        self.assertEqual(writes[0][2]["json"]["localPath"], "/external-downloads")
 
     def test_foreign_remote_path_mapping_not_rewritten(self):
         router = QbitRouter(
