@@ -1,16 +1,18 @@
+import json
 import os
 import re
-import subprocess
-import json
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
+
 import yaml
 from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
 from rich.table import Table
-from .config import settings, INSTALL_PATH
+
+from .config import INSTALL_PATH, settings
 
 console: Console = Console()
 
@@ -117,7 +119,7 @@ def print_container_summary(services: list[str] | None = None) -> bool:
         return False
 
     try:
-        with open(compose_file, "r") as f:
+        with open(compose_file) as f:
             compose_data: dict[str, Any] = yaml.safe_load(f) or {}
         all_services: list[str] = list(
             (compose_data.get("services") or {}).keys()

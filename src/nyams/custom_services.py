@@ -10,7 +10,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-
 MANAGED_SERVICES = {
     "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd",
     "sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr",
@@ -147,7 +146,7 @@ def validate_custom_services(
         env_items = env.items() if isinstance(env, dict) else (
             (str(e).split("=", 1) + [""])[:2] for e in env
         )
-        for key, value in env_items:
+        for _key, value in env_items:
             _check_interpolation(str(value), service_name)
         labels = service.get("labels") or []
         label_values = labels.values() if isinstance(labels, dict) else labels

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import ipaddress
+import json
 import os
 import secrets
 import shutil
@@ -12,10 +12,10 @@ import subprocess
 import threading
 import time
 import webbrowser
-from queue import Empty, Queue
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from queue import Empty, Queue
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -24,6 +24,7 @@ import yaml
 from .config import INSTALL_PATH, load_config, settings
 from .containers import compose_command, get_compose_env, get_install_path
 from .install import WATCHTOWER_WARNING, Installer
+from .integrations import configure_external_qbittorrent, register_external_prowlarr
 from .parse import (  # noqa: F401  (re-exported for existing callers/tests)
     _host_memory_bytes,
     _json_lines,
@@ -32,9 +33,7 @@ from .parse import (  # noqa: F401  (re-exported for existing callers/tests)
     _published_host_port,
     _token_expired,
 )
-from .integrations import configure_external_qbittorrent, register_external_prowlarr
 from .wizard import CONTAINER_NAME_RE, SECRET_FIELDS, _render_page, _secret_status, _validate_submission
-
 
 SERVICE_INFO = {
     "jellyfin": ("Jellyfin", "Media server", 8096),

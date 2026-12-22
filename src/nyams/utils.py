@@ -17,7 +17,7 @@ from rich.prompt import Confirm
 from rich.table import Table
 
 from .config import settings
-from .containers import get_install_path, stop_containers, start_containers
+from .containers import get_install_path, start_containers, stop_containers
 
 console: Console = Console()
 

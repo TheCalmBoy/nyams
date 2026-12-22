@@ -2,9 +2,9 @@ import os
 import secrets
 import shutil
 import subprocess
-from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from rich.console import Console
@@ -698,7 +698,7 @@ class Installer:
                 except OSError:
                     pass
 
-            with open(self.install_path / "podman-compose.yml", "r") as f:
+            with open(self.install_path / "podman-compose.yml") as f:
                 compose_data: dict[str, Any] = yaml.safe_load(f)
 
             for service_name in compose_data.get("services", {}).keys():

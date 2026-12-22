@@ -30,3 +30,14 @@ include = ["src/nyams", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# E501: long strings/URLs in templates-facing code; wrapping them is
+# churn, not correctness. B008: typer.Option/Argument in defaults is
+# the documented Typer idiom.
+ignore = ["E501", "B008"]

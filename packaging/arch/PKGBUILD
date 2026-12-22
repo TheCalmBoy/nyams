@@ -20,6 +20,10 @@ sha256sums=('SKIP')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"
+  # Reproducible wheel: hatchling pins zip timestamps to
+  # SOURCE_DATE_EPOCH when set (the release workflow sets it from the
+  # packaged commit). Fall back to the source tarball's mtime.
+  export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(stat -c %Y "$srcdir/$pkgname-$pkgver.tar.gz" 2>/dev/null || echo 0)}"
   python -m build --wheel --no-isolation
 }
 

@@ -23,7 +23,6 @@ from .custom_services import (  # noqa: F401  (re-exported)
     validate_custom_services,
 )
 
-
 SECRET_FIELDS = (
     "NYAMS_ADMIN_PASSWORD",
     "EXTERNAL_PROWLARR_API_KEY",
@@ -130,7 +129,7 @@ def _valid_http_url(value: str) -> str | None:
     try:
         parsed = urlsplit(value)
         # Accessing .port also validates malformed/out-of-range ports.
-        parsed.port
+        _ = parsed.port  # noqa: B018 -- property access validates the port
     except ValueError:
         return None
 
@@ -651,7 +650,7 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
                 "<!doctype html><html lang='en'><meta charset='utf-8'>"
                 f"<title>{safe_title}</title><body><h1>{safe_title}</h1>"
                 f"<p>{safe_message}</p></body></html>"
-            ).encode("utf-8")
+            ).encode()
             self._send(status, document, "text/html; charset=utf-8")
 
         def _valid_request_origin(self) -> bool:

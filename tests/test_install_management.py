@@ -25,7 +25,6 @@ from nyams import management as mgmt  # noqa: E402
 from nyams import wizard as wizard_mod  # noqa: E402
 from nyams.install import Installer  # noqa: E402
 
-
 # ---------------------------------------------------------------- helpers
 
 def make_installer(tmp_path, monkeypatch, *, rootless=True, ps_names=""):

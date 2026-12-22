@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from .config import settings, INSTALL_PATH, IS_WINDOWS
+from .config import INSTALL_PATH, IS_WINDOWS, settings
 
 console: Console = Console()
 

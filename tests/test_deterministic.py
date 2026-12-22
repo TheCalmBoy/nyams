@@ -11,9 +11,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from test_install_management import make_installer  # noqa: E402
+
 from nyams import config as config_mod  # noqa: E402
 from nyams import envfile, images, utils  # noqa: E402
-from test_install_management import make_installer  # noqa: E402
 
 DIGEST = "sha256:" + "a" * 64
 
