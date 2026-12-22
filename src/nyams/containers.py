@@ -7,14 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from rich.console import Console
-from rich.markup import escape
 from rich.prompt import Confirm
 from rich.table import Table
 
+from ._console import console, escape
 from .config import INSTALL_PATH, settings
-
-console: Console = Console()
 
 # Generous but finite: a hung podman must not hang the CLI forever.
 TIMEOUT_PS = 30

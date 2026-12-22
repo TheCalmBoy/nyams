@@ -1,7 +1,19 @@
-import importlib.metadata
+"""NYAMS package. __version__ is lazy: importlib.metadata is heavy
+and every dashboard import paid for it."""
+from __future__ import annotations
 
-try:
-    __version__ = importlib.metadata.version("nyams")
-except importlib.metadata.PackageNotFoundError:
-    # Fallback for development where the package isn't "installed"
-    __version__ = "0.1.0-dev"
+__all__ = ["__version__"]
+
+def __getattr__(name: str) -> str:
+    if name == "__version__":
+        import importlib.metadata
+        try:
+            value = importlib.metadata.version("nyams") or "0.1.3-dev"
+        except Exception:
+            value = "0.1.3-dev"
+        globals()["__version__"] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"__version__"})

@@ -7,13 +7,10 @@ import subprocess
 from pathlib import Path
 
 import yaml
-from rich.console import Console
-from rich.markup import escape
 from rich.table import Table
 
+from ._console import console, escape
 from .config import INSTALL_PATH, IS_WINDOWS, settings
-
-console: Console = Console()
 
 _TIMEOUT = 15
 
@@ -421,6 +418,27 @@ def run_doctor() -> bool:
         )
     except OSError as e:
         row("Disk Space", "WARN", f"could not check: {e}")
+
+    # 9. Dashboard autostart drift (flag vs unit file).
+    try:
+        from .autostart import unit_path
+        flag = bool(settings.get("NYAMS_DASHBOARD_AUTOSTART"))
+        unit = unit_path()
+        if flag and not unit.exists():
+            row("Dashboard Autostart", "WARN",
+                "NYAMS_DASHBOARD_AUTOSTART=true but no systemd user unit; "
+                "run `nyams dashboard --install-autostart`")
+        elif unit.exists() and not flag:
+            row("Dashboard Autostart", "WARN",
+                f"{unit} exists but NYAMS_DASHBOARD_AUTOSTART is off; "
+                "run `nyams dashboard --install-autostart` to sync")
+        elif flag:
+            row("Dashboard Autostart", "PASS", f"enabled ({unit})")
+        else:
+            row("Dashboard Autostart", "PASS",
+                "off (enable: nyams dashboard --install-autostart)")
+    except Exception as exc:
+        row("Dashboard Autostart", "WARN", f"could not check: {exc}")
 
     console.print(table)
     if failures:

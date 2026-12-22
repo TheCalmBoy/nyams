@@ -1,6 +1,7 @@
 """Integrations with services hosted outside the NYAMS Compose project."""
 
 import json
+import re
 import socket
 import subprocess
 import time
@@ -8,9 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
-from rich.console import Console
 
-console = Console()
+from ._console import console
 
 EXTERNAL_PROWLARR_APPS = (
     ("SONARR", "Sonarr", "SonarrSettings", "SONARR_API_KEY"),
@@ -61,7 +61,16 @@ def _merge_fields(
     return fields
 
 
-def _check_response(response: Any) -> None:
+def _scrub(text: str, secrets: Any = ()) -> str:
+    out = " ".join(str(text).split())[:300]
+    for secret in secrets:
+        if secret and len(str(secret)) >= 4:
+            out = out.replace(str(secret), "***")
+    return re.sub(r"(?i)(apikey=)[^&\s]+", r"\1***", out)
+
+
+def _check_response(response: Any, method: str = "", path: str = "",
+                    secrets: Any = ()) -> None:
     """Raise for HTTP errors and for redirects.
 
     Every request in this module is made with ``allow_redirects=False`` so an
@@ -69,11 +78,30 @@ def _check_response(response: Any) -> None:
     alone would let a 3xx through as success, so reject it explicitly.
     """
     status = getattr(response, "status_code", 0)
+    where = f"{method} {path} " if method and path else ""
     if isinstance(status, int) and 300 <= status < 400:
         raise requests.RequestException(
-            f"Unexpected redirect (HTTP {status}); refusing to follow it with an API key"
+            f"{where}unexpected redirect (HTTP {status}); refusing to follow it with an API key"
         )
-    response.raise_for_status()
+    if isinstance(status, int) and status >= 400:
+        snippet = ""
+        try:
+            data = response.json()
+        except Exception:
+            data = None
+        if isinstance(data, list):
+            parts = [f"{item.get('propertyName', '')}: {item.get('errorMessage', '')}"
+                     for item in data[:3] if isinstance(item, dict)]
+            snippet = _scrub("; ".join(parts), secrets)
+        elif isinstance(data, dict):
+            snippet = _scrub(str(data.get("message") or data.get("errorMessage")
+                                 or data.get("title") or ""), secrets)
+        if not snippet:
+            text = getattr(response, "text", "") or ""
+            snippet = _scrub(text, secrets) if "<" not in text[:50] else ""
+        raise requests.HTTPError(
+            f"{where}-> HTTP {status}" + (f": {snippet}" if snippet else ""),
+            response=response)
 
 
 def _json_list(response: Any, what: str) -> list[dict[str, Any]]:
@@ -386,6 +414,7 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
         headers = {"X-Api-Key": api_key, "Content-Type": "application/json"}
         try:
             ready = False
+            last_status = ""
             for _ in range(15):
                 try:
                     status = requests.get(
@@ -394,14 +423,15 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                         timeout=5,
                         allow_redirects=False,
                     )
+                    last_status = f"HTTP {status.status_code}"
                     if status.status_code == 200:
                         ready = True
                         break
-                except requests.RequestException:
-                    pass
+                except requests.RequestException as exc:
+                    last_status = type(exc).__name__
                 time.sleep(2)
             if not ready:
-                failed.append(f"{title} (not reachable)")
+                failed.append(f"{title} (not reachable; last: {last_status or 'no response'} from GET /api/{api_version}/system/status)")
                 continue
 
             schema_response = requests.get(
@@ -410,7 +440,7 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                 timeout=15,
                 allow_redirects=False,
             )
-            _check_response(schema_response)
+            _check_response(schema_response, "GET", f"/api/{api_version}/downloadclient/schema", (api_key,))
             schemas = _json_list(schema_response, f"{title} download client schema")
             schema = next(
                 (
@@ -439,7 +469,7 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                 timeout=15,
                 allow_redirects=False,
             )
-            _check_response(clients_response)
+            _check_response(clients_response, "GET", f"/api/{api_version}/downloadclient", (api_key,))
             clients = _json_list(clients_response, f"{title} download clients")
             # Only ever update the client NYAMS created. A qBittorrent
             # client the user added themselves is never overwritten,
@@ -503,13 +533,26 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                         "enable": True,
                         "fields": _merge_fields(existing.get("fields"), updates),
                     }
-                response = requests.put(
-                    f"{root}/downloadclient/{existing['id']}",
-                    headers=headers,
-                    json=payload,
-                    timeout=20,
-                    allow_redirects=False,
-                )
+                # Skip no-op PUT: Servarr re-tests qBit login on save,
+                # which can re-trigger an IP ban on every restart.
+                desired = {name: updates[name] for name in
+                           ("host", "port", "useSsl", "urlBase")}
+                if not adopted_client:
+                    desired[category_name] = category
+                    if updates.get("username"):
+                        desired["username"] = updates["username"]
+                if all(_field_value(existing, k) == v or
+                       str(_field_value(existing, k)) == str(v)
+                       for k, v in desired.items()):
+                    response = None
+                else:
+                    response = requests.put(
+                        f"{root}/downloadclient/{existing['id']}",
+                        headers=headers,
+                        json=payload,
+                        timeout=20,
+                        allow_redirects=False,
+                    )
             else:
                 payload = {
                     **schema,
@@ -524,7 +567,8 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                     timeout=20,
                     allow_redirects=False,
                 )
-            _check_response(response)
+            if response is not None:
+                _check_response(response, "PUT" if existing else "POST", f"/api/{api_version}/downloadclient", (api_key, updates.get('password')))
 
             mapping_response = requests.get(
                 f"{root}/remotepathmapping",
@@ -532,7 +576,7 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                 timeout=15,
                 allow_redirects=False,
             )
-            _check_response(mapping_response)
+            _check_response(mapping_response, "GET", f"/api/{api_version}/remotepathmapping", (api_key,))
             mappings = _json_list(mapping_response, f"{title} remote path mappings")
 
             def _norm(value: Any) -> str:
@@ -609,10 +653,13 @@ def configure_external_qbittorrent(config: dict[str, Any]) -> None:
                     timeout=15,
                     allow_redirects=False,
                 )
-            _check_response(path_response)
+            _check_response(path_response, "PUT" if mapping else "POST", f"/api/{api_version}/remotepathmapping", (api_key,))
             configured += 1
         except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
-            failed.append(f"{title} (configuration failed: {exc.__class__.__name__})")
+            detail = _scrub(str(exc), (api_key, config.get("QBITTORRENT_EXTERNAL_PASSWORD")))
+            failed.append(
+                f"{title} (configuration failed: {detail or exc.__class__.__name__}; "
+                f"network_mode={network_mode or 'unknown'}, qbit_host={qbit_host})")
 
     if configured:
         console.print(f"[green]Connected {configured} Arr app(s) to external qBittorrent.[/green]")

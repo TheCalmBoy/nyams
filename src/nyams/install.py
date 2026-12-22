@@ -7,14 +7,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
-from rich.console import Console
 
+from ._console import console
 from .config import INSTALL_PATH, IS_LINUX, IS_WINDOWS, OS, settings
 from .custom_services import CONTAINER_NAME_RE, MANAGED_SERVICES, validate_custom_services
 from .envfile import _atomic_write, _env_content, ensure_admin_password  # noqa: F401  (re-exported)
 from .images import apply_image_overrides
-
-console: Console = Console()
 
 WATCHTOWER_WARNING = (
     "Watchtower is enabled: it holds the Podman socket (equivalent to "

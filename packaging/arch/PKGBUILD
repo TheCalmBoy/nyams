@@ -1,15 +1,14 @@
 # Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
 pkgname=nyams
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc='Cross-platform media stack manager with first-class Podman support'
 arch=('any')
 url='https://github.com/TheCalmBoy/nyams'
 license=('MIT')
-depends=('python' 'python-dotenv' 'python-yaml' 'python-requests'
-         'python-rich' 'python-typer')
-optdepends=('podman: run the media stack containers'
-            'podman-compose: compose provider for the stack')
+depends=('python' 'python-dotenv>=1.2.2' 'python-yaml>=6.0.3'
+         'python-requests>=2.33.1' 'python-rich>=14.3.4' 'python-typer>=0.24.1'
+         'podman' 'podman-compose')
 makedepends=('python-build' 'python-installer' 'python-hatchling' 'python-wheel')
 checkdepends=('python-pytest')
 # Local source tarball: the release workflow creates it with

@@ -11,15 +11,12 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 import yaml
-from rich.console import Console
-from rich.markup import escape
 from rich.prompt import Confirm
 from rich.table import Table
 
+from ._console import console, escape
 from .config import settings
 from .containers import get_install_path, start_containers, stop_containers
-
-console: Console = Console()
 
 # Exact relative paths excluded from backups (never substring matches:
 # a file named e.g. media-database.db must be backed up).

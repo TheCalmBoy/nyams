@@ -118,6 +118,7 @@ DEFAULTS: dict[str, Any] = {
     # Dashboard binds loopback unless explicitly opted into LAN.
     "NYAMS_DASHBOARD_HOST": "127.0.0.1",
     "NYAMS_DASHBOARD_PORT": 8765,
+    "NYAMS_DASHBOARD_AUTOSTART": False,
     # None (not 24) so a legacy TOKEN_TTL set on its own is honoured;
     # an explicit session TTL wins, otherwise the legacy value applies.
     "NYAMS_DASHBOARD_SESSION_TTL_HOURS": None,
@@ -135,7 +136,7 @@ def load_config(env_file: Path | None = None) -> dict[str, Any]:
         return config
 
     try:
-        loaded: dict[str, Any | None] = dotenv_values(env_file)
+        loaded: dict[str, Any | None] = dotenv_values(env_file, interpolate=False)
         for key, value in loaded.items():
             if value is None:
                 continue
@@ -168,8 +169,9 @@ def load_config(env_file: Path | None = None) -> dict[str, Any]:
                     "RECYCLARR_ENABLED",
                     "VPN_PORT_FORWARDING",
                     "PORT_FORWARDING",
+                    "NYAMS_DASHBOARD_AUTOSTART",
                 ]:
-                    config[key] = value.lower() in ["true", "on"]
+                    config[key] = value.strip().lower() in (["true", "on", "1", "yes"] if key == "NYAMS_DASHBOARD_AUTOSTART" else ["true", "on"])
                 elif key in ["MEDIA_DIRECTORY", "INSTALL_DIRECTORY"]:
                     config[key] = Path(value)
                 else:

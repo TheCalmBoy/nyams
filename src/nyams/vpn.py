@@ -3,10 +3,8 @@ import re
 import subprocess
 
 import requests
-from rich.console import Console
-from rich.markup import escape
 
-console: Console = Console()
+from ._console import console, escape
 
 IP_ENDPOINTS: list[str] = [
     "https://api.ipify.org",

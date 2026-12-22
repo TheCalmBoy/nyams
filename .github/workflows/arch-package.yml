@@ -57,10 +57,38 @@ jobs:
             /tmp/build/SHA256SUMS
           if-no-files-found: error
 
-      - name: Upload to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+  clean-install:
+    needs: arch-package
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e5b32812f7c7a73e31 # v4
+        with:
+          name: nyams-arch-package
+      - name: Install only declared depends and smoke dashboard
+        run: |
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm nyams-*.pkg.tar.zst
+          ! pacman -Q python-pytest python-build python-hatchling
+          nyams --help
+          python -c "from rich.console import Console; Console(emoji=False).print('[green]ok[/green]')"
+          python -c "import pkgutil, nyams, importlib; [importlib.import_module(m.name) for m in pkgutil.walk_packages(nyams.__path__, 'nyams.')]"
+          ls /usr/lib/python3*/site-packages/nyams/templates/dashboard.html
+          useradd -m tester
+          runuser -u tester -- bash -c 'mkdir -p ~/.config/nyams && printf "NYAMS_ADMIN_PASSWORD=testpass\n" > ~/.config/nyams/.env && chmod 600 ~/.config/nyams/.env && timeout 5 nyams dashboard --no-browser --port 18765 & sleep 2; curl -sf http://127.0.0.1:18765/login | grep -qi NYAMS'
+
+  release:
+    needs: [arch-package, clean-install]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e5b32812f7c7a73e31 # v4
+        with:
+          name: nyams-arch-package
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            /tmp/build/nyams-*.pkg.tar.zst
-            /tmp/build/SHA256SUMS
+            nyams-*.pkg.tar.zst
+            SHA256SUMS

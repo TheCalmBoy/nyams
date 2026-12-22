@@ -13,10 +13,9 @@ import socket
 import subprocess
 import threading
 import time
-import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
+from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -24,9 +23,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import yaml
 
 from .config import INSTALL_PATH, load_config, settings
-from .containers import compose_command, get_compose_env, get_install_path
-from .install import WATCHTOWER_WARNING, Installer
-from .integrations import configure_external_qbittorrent, register_external_prowlarr
 from .parse import (  # noqa: F401  (re-exported for existing callers/tests)
     _host_memory_bytes,
     _json_lines,
@@ -36,6 +32,23 @@ from .parse import (  # noqa: F401  (re-exported for existing callers/tests)
     _token_expired,
 )
 from .wizard import CONTAINER_NAME_RE, SECRET_FIELDS, _render_page, _secret_status, _validate_submission
+
+
+# Heavy modules (install/integrations/containers -> rich/requests) are
+# imported lazily at toggle/configure time so the idle dashboard stays
+# a light stdlib server. These three helpers are trivial; keep local
+# copies (tests monkeypatch get_install_path here).
+def get_install_path() -> Path:
+    return INSTALL_PATH
+
+def get_compose_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PODMAN_COMPOSE_PROVIDER"] = "podman-compose"
+    return env
+
+def compose_command(*arguments: str) -> list[str]:
+    return ["podman", "compose", "--project-name", "nyams",
+            "--file", "podman-compose.yml", *arguments]
 
 SERVICE_INFO = {
     "jellyfin": ("Jellyfin", "Media server", 8096),
@@ -422,7 +435,12 @@ def _create_job(title: str, work: Any) -> str:
         except Exception as exc:
             with _jobs_lock:
                 prior = _jobs[job_id].get("output", "")
-                _jobs[job_id]["output"] = (prior + f"\n{type(exc).__name__}: {exc}")[-12000:]
+                import traceback as _tb
+                detail = "".join(_tb.format_exception(type(exc), exc, exc.__traceback__))
+                hint = ("\nHint: a module vanished under this long-running dashboard "
+                        "(package upgrade?). Restart the dashboard and retry."
+                        if isinstance(exc, ModuleNotFoundError) else "")
+                _jobs[job_id]["output"] = (prior + f"\n{type(exc).__name__}: {exc}{hint}\n{detail}")[-12000:]
                 _jobs[job_id]["status"] = "failed"
                 _jobs[job_id]["finished"] = time.time()
 
@@ -508,12 +526,14 @@ def _apply_saved_compose(job_id: str = "") -> str:
         note = "Configuring the external qBittorrent connection…"
         if job_id:
             _append_job_output(job_id, "\n" + note + "\n")
+        from .integrations import configure_external_qbittorrent
         configure_external_qbittorrent(settings)
         integration_notes.append("External qBittorrent setup attempted.")
     if settings.get("PROWLARR_ENABLED") and settings.get("PROWLARR_MODE") == "external":
         note = "Registering NYAMS apps with external Prowlarr…"
         if job_id:
             _append_job_output(job_id, "\n" + note + "\n")
+        from .integrations import register_external_prowlarr
         register_external_prowlarr(settings)
         integration_notes.append("External Prowlarr app registration attempted.")
     return "\n".join([item for item in [result.stdout.strip(), *integration_notes] if item]) or "Configuration saved and services reconciled."
@@ -562,6 +582,9 @@ def _toggle_service(service: str, enabled: bool, job_id: str = "") -> str:
 
 
 def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str:
+    _env = get_install_path() / ".env"
+    if _env.exists() and not _env.is_symlink():
+        settings.update(load_config(env_file=_env))
     custom_service = service not in SERVICE_INFO
     current_media_enabled = bool(settings.get("MEDIA_SERVER_ENABLED", True))
     current_arrs = {
@@ -617,6 +640,7 @@ def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str
     else:
         settings[f"{service.upper()}_ENABLED"] = enabled
     settings["QBITTORRENT_LOCAL_ENABLED"] = bool(settings.get("QBITTORRENT_ENABLED")) and settings.get("QBITTORRENT_MODE") == "local"
+    from .install import Installer
     installer = Installer()
     installer.config.update(settings)
     if service == "watchtower" and enabled:
@@ -635,6 +659,7 @@ def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str
     apply_note = _apply_saved_compose(job_id)
     notes = [operation_note, apply_note]
     if service == "watchtower" and enabled:
+        from .install import WATCHTOWER_WARNING
         notes.append(WATCHTOWER_WARNING)
     return "\n".join(note for note in notes if note)
 
@@ -659,7 +684,7 @@ def _safe_initial() -> tuple[dict[str, Any], dict[str, bool]]:
 
 def _setup_page(csrf: str, nonce: str, return_url: str) -> str:
     initial, saved = _safe_initial()
-    template = files("nyams.templates").joinpath("setup.html").read_text(encoding="utf-8")
+    template = (Path(__file__).parent / "templates" / "setup.html").read_text(encoding="utf-8")
     return _render_page(template, initial, saved, csrf, nonce, return_url)
 
 
@@ -742,7 +767,8 @@ def _current_credential_fingerprint() -> str:
 
 
 def _login_page(nonce: str, error: str = "") -> bytes:
-    error_html = f'<p class="error" role="alert">{error}</p>' if error else ""
+    import html as _html
+    error_html = f'<p class="error" role="alert">{_html.escape(error)}</p>' if error else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -756,17 +782,52 @@ def _login_page(nonce: str, error: str = "") -> bytes:
  button{{width:100%;margin-top:20px;padding:12px;border:0;border-radius:6px;background:#2f9e6e;color:#fff;font-size:15px;font-weight:650;cursor:pointer;min-height:44px}}
  .error{{color:#ff9c9c}} input:focus,button:focus{{outline:2px solid #7cc7ff;outline-offset:2px}}
 </style></head><body><main>
-<h1>NYAMS</h1><p>Sign in with your NYAMS admin username and password
+<h1>NYAMS</h1><p>Sign in as <code>admin</code> (default username) with your NYAMS admin password
 (<code>NYAMS_ADMIN_USERNAME</code> / <code>NYAMS_ADMIN_PASSWORD</code> in
 <code>~/.config/nyams/.env</code>).</p>
 {error_html}
 <form method="post" action="/login">
 <label for="username">Username</label>
-<input id="username" name="username" autocomplete="username" required autofocus>
+<input id="username" name="username" value="admin" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required autofocus>
 <label for="password">Password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required>
 <button type="submit">Sign in</button>
 </form></main></body></html>""".encode()
+
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+def _origin_ok(headers: Any, server_port: int) -> bool:
+    """Origin check accepting loopback spelling equivalence.
+
+    localhost <-> 127.0.0.1 (same port) is the same machine and port;
+    rejecting it broke sign-in when the page was opened via one
+    spelling and posted via the other. Non-loopback Host still
+    requires an exact Origin match; wrong port / https / null /
+    userinfo / path Origins always reject. A valid Origin is
+    authoritative: Sec-Fetch-Site must not veto it. With no Origin,
+    Sec-Fetch-Site absent/same-origin/none is accepted.
+    """
+    host = headers.get("Host", "")
+    origin = headers.get("Origin")
+    if origin is None:
+        return headers.get("Sec-Fetch-Site") in (None, "same-origin", "none")
+    parts = urlsplit(origin)
+    if parts.scheme != "http" or parts.username or parts.password:
+        return False
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return False
+    try:
+        origin_port = parts.port
+    except ValueError:
+        return False
+    if origin_port != server_port:
+        return False
+    origin_host = (parts.hostname or "").casefold().rstrip(".")
+    host_name = host.rsplit(":", 1)[0].strip("[]").casefold().rstrip(".")
+    if origin_host == host_name:
+        return True
+    return origin_host in _LOOPBACK_HOSTS and host_name in _LOOPBACK_HOSTS
 
 
 def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
@@ -809,7 +870,7 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
         ttl_hours = 24.0
     session_ttl = ttl_hours * 3600 if ttl_hours > 0 else 24 * 3600
     nonce = secrets.token_urlsafe(18)
-    html_page = files("nyams.templates").joinpath("dashboard.html").read_text(encoding="utf-8")
+    html_page = (Path(__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
     sessions: dict[str, dict[str, Any]] = {}
     failures: dict[str, list[float]] = {}
     # In-flight login attempts holding a rate-limit slot (see _login).
@@ -884,18 +945,22 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
             return entry
 
         def valid_post(self) -> bool:
-            fetch_site = self.headers.get("Sec-Fetch-Site")
             return (
                 self.host_ok()
-                and self.headers.get("Origin") == f"http://{self.headers.get('Host', '')}"
-                and fetch_site in (None, "same-origin")
+                and _origin_ok(self.headers, self.server.server_address[1])
                 and self.headers.get_content_type() == "application/json"
             )
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path
             if not self.host_ok():
-                self.send_json(403, {"error": "This NYAMS dashboard is not valid here."})
+                if path.startswith("/api/"):
+                    self.send_json(403, {"error": "This NYAMS dashboard is not valid here."})
+                else:
+                    self.send_body(403, _login_page(
+                        nonce, "Open the dashboard at http://127.0.0.1:"
+                        f"{self.server.server_address[1]}/login directly."),
+                        "text/html; charset=utf-8")
                 return
             entry = self.session()
             if path == "/login":
@@ -977,6 +1042,7 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
                     return
                 try:
                     with _config_lock:
+                        from .install import Installer
                         installer = Installer()
                         installer.apply_wizard_config(result or {})
                         if installer.config.get("WATCHTOWER_ENABLED", False):
@@ -1031,18 +1097,26 @@ def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
                 self.send_json(404, {"error": "Not found."})
 
         def _login(self) -> None:
-            if not self.host_ok():
-                self.send_json(403, {"error": "This NYAMS dashboard is not valid here."})
-                return
-            fetch_site = self.headers.get("Sec-Fetch-Site")
-            origin = self.headers.get("Origin")
-            if fetch_site not in (None, "same-origin") or (
-                    origin is not None and origin != f"http://{self.headers.get('Host', '')}"):
-                self.send_json(403, {"error": "This sign-in request was rejected."})
+            if not self.host_ok() or not _origin_ok(
+                    self.headers, self.server.server_address[1]):
+                # Friendly HTML, never raw JSON in a browser navigation.
+                # Log header values only (never credentials) for diagnosis.
+                print("NYAMS sign-in rejected: "
+                      f"Host={str(self.headers.get('Host'))[:200]!r} "
+                      f"Origin={str(self.headers.get('Origin'))[:200]!r} "
+                      f"Sec-Fetch-Site={str(self.headers.get('Sec-Fetch-Site'))[:50]!r}",
+                      flush=True)
+                self.send_body(403, _login_page(
+                    nonce, "This sign-in request was rejected because it did not "
+                    "come from the NYAMS dashboard address. Open "
+                    f"http://127.0.0.1:{self.server.server_address[1]}/login "
+                    "directly and sign in as admin."),
+                    "text/html; charset=utf-8")
                 return
             length = self.headers.get("Content-Length", "")
-            if not length.isdigit() or int(length) > 4096:
-                self.send_json(413, {"error": "Request is too large."})
+            if not length.isdigit() or int(length) > 16384:
+                self.send_body(413, _login_page(nonce, "Sign-in request too large."),
+                               "text/html; charset=utf-8")
                 return
             form = parse_qs(self.rfile.read(int(length)).decode("utf-8", "replace"))
             given_user = (form.get("username") or [""])[0]
@@ -1134,6 +1208,15 @@ def serve_dashboard(port: int | None = None, open_browser: bool = True, host: st
     except OSError as exc:
         wanted = port if port is not None else settings.get("NYAMS_DASHBOARD_PORT", 8765)
         if exc.errno in (errno.EADDRINUSE, 10048):  # 10048: Windows WSAEADDRINUSE
+            from .autostart import probe_dashboard
+            wanted_port = int(wanted) if str(wanted).isdigit() else 8765
+            settings["NYAMS_DASHBOARD_PORT"] = wanted_port
+            if probe_dashboard():
+                url = f"http://127.0.0.1:{wanted_port}/"
+                print(f"NYAMS dashboard already running: {url} "
+                      "(unverified process on that port; if it is an old "
+                      "dashboard, restart it to pick up new code)")
+                return
             raise SystemExit(
                 f"NYAMS dashboard port {wanted} is already in use ({exc.strerror or exc}). "
                 "Stop the other process, or set NYAMS_DASHBOARD_PORT in "
@@ -1150,13 +1233,14 @@ def serve_dashboard(port: int | None = None, open_browser: bool = True, host: st
         url = f"{server.origin}/"
         print(f"NYAMS dashboard: {url}  (sign in as {server.username!r}; "
               "password is NYAMS_ADMIN_PASSWORD in ~/.config/nyams/.env)")
-        if server.generated_password:
+        if server.generated_password and __import__("sys").stdout.isatty():
             print(f"Generated your NYAMS admin password: {server.generated_password} "
                   "(saved to ~/.config/nyams/.env)")
         if server.lan_address:
             print(f"NYAMS dashboard on your LAN (plaintext HTTP, password sign-in): "
                   f"http://{server.lan_address}:{server.server_address[1]}/")
         if open_browser:
+            import webbrowser
             webbrowser.open(url, new=1, autoraise=True)
         try:
             thread.join()

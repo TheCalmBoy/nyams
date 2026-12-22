@@ -6,9 +6,7 @@ import html
 import json
 import secrets
 import threading
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -566,7 +564,7 @@ def run_setup_wizard(initial: dict[str, Any]) -> dict[str, Any] | None:
     saved_secrets = _secret_status(initial)
     csrf_token = secrets.token_urlsafe(32)
     script_nonce = secrets.token_urlsafe(18)
-    template = files("nyams.templates").joinpath("setup.html").read_text(encoding="utf-8")
+    template = (Path(__file__).parent / "templates" / "setup.html").read_text(encoding="utf-8")
     page = _render_page(template, initial_values, saved_secrets, csrf_token, script_nonce)
     result_box: dict[str, Any] = {"result": None}
     finished = threading.Event()
@@ -595,6 +593,7 @@ def run_setup_wizard(initial: dict[str, Any]) -> dict[str, Any] | None:
     url = f"{expected_origin}{route}"
     try:
         thread.start()
+        import webbrowser
         opened = webbrowser.open(url, new=1, autoraise=True)
         if not opened:
             print(f"Open this NYAMS setup page in your browser: {url}")
