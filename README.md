@@ -1,6 +1,6 @@
 # NYAMS (Yet Another Media Server)
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10--3.14-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform: Arch Linux / Linux / Windows](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#installation)
 
@@ -62,7 +62,7 @@ If you want the user socket to start at boot when you are not logged in, enable 
 sudo loginctl enable-linger "$USER"
 ```
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the repository and install NYAMS:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the private repository (GitHub access is required) and install NYAMS:
 
 ```bash
 git clone https://github.com/TheCalmBoy/nyams.git
@@ -70,11 +70,11 @@ cd nyams
 uv tool install .
 ```
 
-NYAMS does not install Podman for you: install Podman and a Compose provider (`podman-compose`) with your distribution's package manager first, then run `nyams doctor` to check the setup.
+The installer can also offer to install Podman and podman-compose when they are missing. On Arch Linux it uses `pacman`; it also recognizes apt, dnf, and zypper on other Linux distributions.
 
 ### Windows
 
-Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/getting-started/installation/). Clone the repository and install from the checkout as shown above. Start the Podman machine yourself (Podman Desktop or `podman machine start`) before running NYAMS; NYAMS does not start it for you. NYAMS uses its Windows Compose template on Windows.
+Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/getting-started/installation/). Clone the repository and install from the checkout as shown above. NYAMS starts the Podman machine when needed and uses its Windows Compose template.
 
 ## Getting started
 
@@ -89,7 +89,7 @@ The setup page asks for your user and group IDs, timezone, media server, media d
 
 The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `~/.config/nyams/config` and `~/.config/nyams/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
 
-The control center listens on port `8765` on this computer only (`127.0.0.1`) by default and prints a private, random-link URL. To reach it from your LAN instead, set `NYAMS_DASHBOARD_HOST=0.0.0.0` in the protected `.env` file and restart NYAMS; it then also prints a LAN URL. That link is full admin over plaintext HTTP, so keep it private and use it only on a trusted home network. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
+The control center listens on the dedicated port `8765` (override with `NYAMS_DASHBOARD_PORT` in `.env` or `nyams dashboard --port <port>`; if the port is taken it says so instead of silently moving). Open `http://127.0.0.1:8765/` and sign in with `NYAMS_ADMIN_USERNAME` / `NYAMS_ADMIN_PASSWORD` from `~/.config/nyams/.env` (generated on first launch if missing; failed sign-ins are rate-limited, sessions are HttpOnly cookies). There is no random token in the URL — old token bookmarks redirect to the sign-in page. Only expose it on your LAN (`NYAMS_DASHBOARD_HOST=0.0.0.0`) on a trusted home network: sign-in is plaintext HTTP. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
 
 The dashboard layout takes visual inspiration from the [Tabler](https://github.com/tabler/tabler) open-source admin UI kit (MIT). NYAMS serves its own local HTML and CSS and does not fetch UI assets from a CDN.
 
@@ -105,20 +105,6 @@ NYAMS is local-first by default:
 - **Gluetun, FlareSolverr, and Unpackerr are not LAN services.** Gluetun's HTTP proxy, Shadowsocks, and control ports are not published at all (they are unauthenticated); FlareSolverr and Unpackerr are loopback-only like everything else.
 - **Watchtower is label-scoped.** It runs with `WATCHTOWER_LABEL_ENABLE=true` and only updates containers labelled `com.centurylinklabs.watchtower.enable=true`, which NYAMS puts on its own services except Gluetun (updating Gluetun would strand services sharing its network namespace) and Watchtower itself. Other containers on the host are never touched. Watchtower still needs the Podman socket, which is equivalent to control of your rootless containers, so leave it off if you do not want automatic updates.
 - **Healthchecks.** Core services (Jellyfin, Sonarr, Radarr, Lidarr, Prowlarr, Bazarr, qBittorrent, SABnzbd) carry Compose healthchecks against their local web endpoints, so `podman ps` shows real health instead of just "running".
-
-### Image versions and reproducibility
-
-Service images in the templates float (`:latest`, or untagged, which means the same): a fresh install gets current upstream images, and Watchtower (if you enable it) auto-updates labelled services. That is convenient, not reproducible — two installs a week apart can run different code, and an upstream change can break a working stack.
-
-To pin services you care about, set `NYAMS_IMAGE_OVERRIDES` in the protected `.env` file to a comma-separated `service=image` list, then re-save setup in the dashboard so the generated Compose file picks it up:
-
-```bash
-NYAMS_IMAGE_OVERRIDES="sonarr=lscr.io/linuxserver/sonarr@sha256:<64-hex-digest>,jellyfin=lscr.io/linuxserver/jellyfin:10.10.7"
-```
-
-Use a digest (`@sha256:...`, from the registry or `podman image inspect`) for an exact pin; a version tag pins the release line but can still move. NYAMS validates overrides on every save: a malformed reference or unknown service name fails the save before anything is written, and an override for a disabled/external service is reported and ignored. The process environment variable of the same name takes precedence over `.env`. Note Watchtower will still try to update a pinned service to its pinned reference; leave Watchtower off for a fully frozen stack.
-
-Generated files are deterministic: the same configuration renders byte-identical `.env` (sorted keys, unknown keys/comments preserved) and `podman-compose.yml` (sorted keys) on every save. Backups strip owner identity and pin the gzip header; set `SOURCE_DATE_EPOCH=<unix-seconds>` when running `nyams backup` to also pin member timestamps, making identical content produce an identical archive (file mtimes inside are then the epoch, not the originals).
 
 For an existing qBittorrent on this computer, enter its URL as you reach it yourself (for example `http://127.0.0.1:8080`). NYAMS translates a this-computer address for Sonarr/Radarr based on how each Arr container is networked: `127.0.0.1` under host networking, `host.containers.internal` on the container network. Do not enter `host.containers.internal` yourself; it is wrong under host networking. NYAMS also never modifies a qBittorrent download client or Prowlarr application you created yourself; it only updates the ones it created (named `… (NYAMS)`).
 
@@ -162,7 +148,7 @@ nyams recycle [service ...]
 nyams doctor
 nyams check-vpn
 nyams sync-prowlarr
-nyams backup [destination] [--media] [--list] [--verify <backup-file>]
+nyams backup [destination] [--media]
 nyams restore <backup-file>
 nyams remove
 nyams destroy

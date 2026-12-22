@@ -164,10 +164,10 @@
     .service-info { min-width: 0; flex: 1; }
     .service-name { overflow: hidden; color: var(--paper); font-size: 12px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
     .service-description { margin-top: 3px; color: var(--sage); font-size: 12px; line-height: 1.35; }
-    .service-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; color: var(--sage); font-size: 12px; }
-    .service-readings { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--paper); font-size: 12px; font-variant-numeric: tabular-nums; }
-    .service-readings span { white-space: nowrap; }
-    .service-state { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
+    .service-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-width: 0; color: var(--sage); font-size: 12px; overflow-wrap: anywhere; }
+    .service-readings { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; color: var(--paper); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .service-readings span { min-width: 0; overflow-wrap: anywhere; }
+    .service-state { display: flex; align-items: center; justify-content: space-between; gap: 9px; min-width: 0; }
     .status-pill { display: inline-flex; align-items: center; gap: 6px; color: var(--sage); font-size: 12px; font-weight: 620; white-space: nowrap; }
     .status-pill .status-dot { width: 7px; height: 7px; background: var(--inactive-dot); }
     .status-pill.running { color: var(--green); }
@@ -223,10 +223,11 @@
     pre { max-height: 50vh; overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--rule); color: var(--paper); background: var(--code-bg); font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
     .connection-notice { display: none; margin: 15px 0 0; padding: 12px 14px; border-left: 2px solid var(--red); color: var(--red); background: var(--danger-soft); font-size: 12px; }
     .connection-notice.visible { display: block; }
-    @media (max-width: 1080px) {
+    @media (max-width: 1240px) {
       .global-inner { gap: 17px; padding-right: 23px; padding-left: 23px; }
       .nav-button { padding-right: 9px; padding-left: 9px; }
-      .service-card { grid-template-columns: minmax(170px, 1.3fr) minmax(100px, .7fr) minmax(130px, .9fr) minmax(100px, .6fr) auto; gap: 9px; }
+      .service-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "top state" "meta actions" "readings actions"; gap: 8px 12px; }
+      .service-top { grid-area: top; } .service-meta { grid-area: meta; } .service-readings { grid-area: readings; } .service-state { grid-area: state; justify-content: flex-end; } .service-actions { grid-area: actions; align-items: center; }
       .content-grid { grid-template-columns: minmax(0, 1fr); }
       .activity-panel { padding: 20px 0 0; border-top: 1px solid var(--rule); border-left: 0; }
     }
@@ -293,7 +294,7 @@
     <main class="main">
       <header class="topbar">
         <div class="breadcrumb">NYAMS <span aria-hidden="true">/</span> <strong id="crumb-title">Overview</strong></div>
-        <div class="topbar-actions"><span class="updated-at" id="updated-at">Waiting for first refresh</span><button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" aria-label="Switch to dark mode"><span class="theme-toggle-icon" aria-hidden="true">◐</span><span class="theme-toggle-label" id="theme-toggle-label">Dark mode</span></button><button class="button icon-button" id="refresh" title="Refresh dashboard" aria-label="Refresh dashboard">↻</button><button class="button" data-action="configure">Configure</button></div>
+        <div class="topbar-actions"><span class="updated-at" id="updated-at">Waiting for first refresh</span><button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" aria-label="Switch to dark mode"><span class="theme-toggle-icon" aria-hidden="true">◐</span><span class="theme-toggle-label" id="theme-toggle-label">Dark mode</span></button><button class="button icon-button" id="refresh" title="Refresh dashboard" aria-label="Refresh dashboard">↻</button><button class="button" data-action="configure">Configure</button><button class="button" id="sign-out" type="button">Sign out</button></div>
       </header>
       <div class="connection-notice" id="connection-notice" role="status"></div>
 
@@ -340,7 +341,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script nonce="{{NONCE}}">
-    const BASE = location.pathname.replace(/\/$/, '');
+    const BASE = '';
     const CSRF = '{{CSRF}}';
     const themeToggle = document.getElementById('theme-toggle');
     const themeToggleLabel = document.getElementById('theme-toggle-label');
@@ -360,6 +361,10 @@
       document.documentElement.dataset.theme = nextTheme;
       try { localStorage.setItem('nyams-theme', nextTheme); } catch (_) { /* Theme remains available for this page. */ }
       syncThemeToggle();
+    document.getElementById('sign-out').addEventListener('click', async () => {
+      try { await fetch('/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ csrf: CSRF }) }); } catch (_) {}
+      window.location.assign('/login');
+    });
     });
     syncThemeToggle();
 
@@ -610,7 +615,7 @@
       window.scrollTo({top: 0, behavior: 'smooth'});
     }
 
-    function openConfigure() { window.location.assign(`${BASE}/configure/${CSRF}`); }
+    function openConfigure() { window.location.assign('/configure'); }
     function showDialog(title, description, body) {
       document.getElementById('dialog-title').textContent = title;
       document.getElementById('dialog-description').textContent = description || '';

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
+import ipaddress
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -12,10 +13,10 @@ import subprocess
 import threading
 import time
 import webbrowser
+from queue import Empty, Queue
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-from queue import Empty, Queue
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -25,15 +26,8 @@ from .config import INSTALL_PATH, load_config, settings
 from .containers import compose_command, get_compose_env, get_install_path
 from .install import WATCHTOWER_WARNING, Installer
 from .integrations import configure_external_qbittorrent, register_external_prowlarr
-from .parse import (  # noqa: F401  (re-exported for existing callers/tests)
-    _host_memory_bytes,
-    _json_lines,
-    _parse_percent,
-    _parse_used_bytes,
-    _published_host_port,
-    _token_expired,
-)
 from .wizard import CONTAINER_NAME_RE, SECRET_FIELDS, _render_page, _secret_status, _validate_submission
+
 
 SERVICE_INFO = {
     "jellyfin": ("Jellyfin", "Media server", 8096),
@@ -161,6 +155,54 @@ def _run_job(argv: list[str], job_id: str, timeout: int = 25) -> subprocess.Comp
     return subprocess.CompletedProcess(argv, process.returncode or 0, output, "")
 
 
+def _json_lines(raw: str) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(raw or "[]")
+        return value if isinstance(value, list) else [value]
+    except json.JSONDecodeError:
+        values = []
+        for line in raw.splitlines():
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    values.append(item)
+            except json.JSONDecodeError:
+                continue
+        return values
+
+
+def _parse_percent(value: Any) -> float | None:
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*", str(value or ""))
+    return float(match.group(1)) if match else None
+
+
+def _parse_used_bytes(value: Any) -> int | None:
+    """Parse the used side of Podman's `MemUsage` reading into bytes."""
+    used = str(value or "").split("/", 1)[0].strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?i?B)", used, re.IGNORECASE)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2).upper()
+    if unit == "B":
+        return int(amount)
+    exponent = "KMGTPE".index(unit[0]) + 1
+    base = 1024 if "I" in unit else 1000
+    return int(amount * (base ** exponent))
+
+
+def _host_memory_bytes() -> int | None:
+    """Read total physical memory on Linux; return None where unavailable."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as memory_info:
+            for line in memory_info:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def _lan_ipv4() -> str:
     """Pick a private LAN address, skipping VPN and container interfaces."""
     excluded = ("lo", "docker", "podman", "virbr", "tun", "tap", "wg", "tailscale", "mihomo")
@@ -209,6 +251,22 @@ def _lan_ipv4() -> str:
     return ""
 
 
+def _published_host_port(service: dict[str, Any]) -> int | None:
+    for entry in service.get("ports", []) or []:
+        published: Any = entry.get("published") if isinstance(entry, dict) else None
+        if published is None and isinstance(entry, (str, int)):
+            parts = str(entry).split(":")
+            if len(parts) >= 2:
+                published = parts[-2].split("/")[0].split("-")[0]
+        try:
+            port = int(published)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
 def _snapshot() -> dict[str, Any]:
     compose = _load_compose()
     expected = compose.get("services", {})
@@ -253,7 +311,7 @@ def _snapshot() -> dict[str, Any]:
         if item.strip()
     }
     service_catalog = dict(SERVICE_INFO)
-    for extra_name in sorted(dict.fromkeys([*expected, *custom_names])):
+    for extra_name in dict.fromkeys([*expected, *custom_names]):
         if extra_name not in service_catalog:
             service_catalog[extra_name] = (extra_name.replace("_", " ").title(), "Additional service", None)
     for name, (title, description, port) in service_catalog.items():
@@ -661,9 +719,63 @@ def _setup_page(csrf: str, nonce: str, return_url: str) -> str:
     return _render_page(template, initial, saved, csrf, nonce, return_url)
 
 
-def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "127.0.0.1") -> None:
-    """Serve the NYAMS management UI. Loopback by default; LAN is opt-in
-    via `host=` or the NYAMS_DASHBOARD_HOST setting (plaintext HTTP)."""
+# --- dashboard authentication -------------------------------------------------
+# Fixed port + password login. The old random-token URL (/<hash>) is gone:
+# old bookmarks redirect to /login. Sessions are server-side, cookie is
+# HttpOnly + SameSite=Strict; login is rate-limited per client address.
+
+SESSION_COOKIE = "nyams_session"
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 300
+
+
+def _dashboard_credentials() -> tuple[str, str, bool]:
+    """(username, password, generated_now) from .env, generating+persisting
+    the per-install admin password on first dashboard launch if needed."""
+    from .install import _atomic_write, _env_content, ensure_admin_password
+
+    env_file = get_install_path() / ".env"
+    if env_file.exists() and not env_file.is_symlink():
+        settings.update(load_config(env_file=env_file))
+    before = str(settings.get("NYAMS_ADMIN_PASSWORD") or "")
+    password = ensure_admin_password(settings)
+    generated = password != before
+    if generated:
+        existing = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+        _atomic_write(env_file, _env_content(settings, existing), 0o600)
+    return str(settings.get("NYAMS_ADMIN_USERNAME") or "admin"), password, generated
+
+
+def _login_page(nonce: str, error: str = "") -> bytes:
+    error_html = f'<p class="error" role="alert">{error}</p>' if error else ""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · NYAMS</title>
+<style nonce="{nonce}">
+ body{{font-family:system-ui,sans-serif;background:#0f1622;color:#e8edf5;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
+ main{{width:min(360px,100%);background:#16202f;border:1px solid #26344a;border-radius:10px;padding:28px;box-sizing:border-box}}
+ h1{{font-size:20px;margin:0 0 6px}} p{{color:#9fb0c3;font-size:13px;line-height:1.5}}
+ label{{display:block;font-size:13px;margin:16px 0 6px}}
+ input{{width:100%;box-sizing:border-box;padding:11px;border-radius:6px;border:1px solid #33465f;background:#0f1622;color:inherit;font-size:15px}}
+ button{{width:100%;margin-top:20px;padding:12px;border:0;border-radius:6px;background:#2f9e6e;color:#fff;font-size:15px;font-weight:650;cursor:pointer;min-height:44px}}
+ .error{{color:#ff9c9c}} input:focus,button:focus{{outline:2px solid #7cc7ff;outline-offset:2px}}
+</style></head><body><main>
+<h1>NYAMS</h1><p>Sign in with your NYAMS admin username and password
+(<code>NYAMS_ADMIN_USERNAME</code> / <code>NYAMS_ADMIN_PASSWORD</code> in
+<code>~/.config/nyams/.env</code>).</p>
+{error_html}
+<form method="post" action="/login">
+<label for="username">Username</label>
+<input id="username" name="username" autocomplete="username" required autofocus>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="submit">Sign in</button>
+</form></main></body></html>""".encode()
+
+
+def create_dashboard_server(port: int | None = None, host: str = "127.0.0.1"):
+    """Build (but do not start) the dashboard server. Split out for tests."""
     install_dir = get_install_path()
     install_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -672,18 +784,24 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
         pass
     if host == "127.0.0.1":
         host = str(settings.get("NYAMS_DASHBOARD_HOST") or "127.0.0.1")
-    token = secrets.token_urlsafe(24)
+    if port is None:
+        try:
+            port = int(settings.get("NYAMS_DASHBOARD_PORT") or 8765)
+        except (TypeError, ValueError):
+            port = 8765
+    username, password, generated = _dashboard_credentials()
     try:
-        ttl_hours = float(settings.get("NYAMS_DASHBOARD_TOKEN_TTL_HOURS", 24))
+        ttl_hours = float(settings.get("NYAMS_DASHBOARD_SESSION_TTL_HOURS")
+                          or settings.get("NYAMS_DASHBOARD_TOKEN_TTL_HOURS", 24))
     except (TypeError, ValueError):
         ttl_hours = 24.0
-    token_expires_at = time.time() + ttl_hours * 3600 if ttl_hours > 0 else None
-    csrf = secrets.token_urlsafe(24)
+    session_ttl = ttl_hours * 3600 if ttl_hours > 0 else 24 * 3600
     nonce = secrets.token_urlsafe(18)
     html_page = files("nyams.templates").joinpath("dashboard.html").read_text(encoding="utf-8")
-    dashboard = html_page.replace("{{TOKEN}}", token).replace("{{CSRF}}", csrf).replace("{{NONCE}}", nonce)
-    route = f"/{token}"
-    setup_route = f"{route}/configure/{csrf}"
+    sessions: dict[str, dict[str, Any]] = {}
+    failures: dict[str, list[float]] = {}
+    auth_lock = threading.Lock()
+
     class LocalServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
@@ -694,7 +812,8 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
         def log_message(self, _format: str, *args: Any) -> None:
             return
 
-        def send_body(self, code: int, body: bytes, content_type: str = "application/json; charset=utf-8") -> None:
+        def send_body(self, code: int, body: bytes, content_type: str = "application/json; charset=utf-8",
+                      extra: list[tuple[str, str]] | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -702,23 +821,42 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", f"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header("Content-Security-Policy", f"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+            for key, value in extra or []:
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
         def send_json(self, code: int, data: Any) -> None:
             self.send_body(code, json.dumps(data, separators=(",", ":")).encode())
 
-        def path_ok(self, path: str) -> bool:
-            if _token_expired(token_expires_at):
-                return False
-            host = self.headers.get("Host", "")
-            return host in self.server.allowed_hosts and (path == route or path.startswith(route + "/"))
+        def redirect(self, location: str, extra: list[tuple[str, str]] | None = None) -> None:
+            self.send_body(303, b"", "text/html; charset=utf-8",
+                           [("Location", location), *(extra or [])])
+
+        def host_ok(self) -> bool:
+            return self.headers.get("Host", "") in self.server.allowed_hosts
+
+        def session(self) -> dict[str, Any] | None:
+            cookie = self.headers.get("Cookie", "")
+            sid = ""
+            for part in cookie.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == SESSION_COOKIE:
+                    sid = value
+            if not sid:
+                return None
+            with auth_lock:
+                entry = sessions.get(sid)
+                if entry and entry["expires"] > time.time():
+                    return entry
+                sessions.pop(sid, None)
+            return None
 
         def valid_post(self) -> bool:
             fetch_site = self.headers.get("Sec-Fetch-Site")
             return (
-                self.path_ok(urlsplit(self.path).path)
+                self.host_ok()
                 and self.headers.get("Origin") == f"http://{self.headers.get('Host', '')}"
                 and fetch_site in (None, "same-origin")
                 and self.headers.get_content_type() == "application/json"
@@ -726,21 +864,35 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path
-            if not self.path_ok(path):
-                self.send_json(403, {"error": "This local NYAMS dashboard link is not valid here."})
+            if not self.host_ok():
+                self.send_json(403, {"error": "This NYAMS dashboard is not valid here."})
                 return
-            if path == route:
-                self.send_body(200, dashboard.encode(), "text/html; charset=utf-8")
-            elif path == setup_route:
-                # Render per request so Configuration never shows stale
-                # values or secret status from dashboard startup.
-                self.send_body(200, _setup_page(csrf, nonce, route).encode(), "text/html; charset=utf-8")
-            elif path == route + "/api/state":
+            entry = self.session()
+            if path == "/login":
+                if entry:
+                    self.redirect("/")
+                else:
+                    self.send_body(200, _login_page(nonce), "text/html; charset=utf-8")
+                return
+            if not entry:
+                if path.startswith("/api/"):
+                    self.send_json(401, {"error": "Sign in required."})
+                else:
+                    # Includes old /<random-token> bookmarks: land on login.
+                    self.redirect("/login")
+                return
+            csrf = entry["csrf"]
+            if path in ("/", ""):
+                page = html_page.replace("{{CSRF}}", csrf).replace("{{NONCE}}", nonce)
+                self.send_body(200, page.encode(), "text/html; charset=utf-8")
+            elif path == "/configure":
+                self.send_body(200, _setup_page(csrf, nonce, "/").encode(), "text/html; charset=utf-8")
+            elif path == "/api/state":
                 self.send_json(200, _snapshot())
-            elif path.startswith(route + "/api/jobs/"):
+            elif path.startswith("/api/jobs/"):
                 job = _job_output(path.rsplit("/", 1)[-1])
                 self.send_json(200 if job else 404, job or {"error": "Unknown job."})
-            elif path.startswith(route + "/api/logs/"):
+            elif path.startswith("/api/logs/"):
                 service = unquote(path.rsplit("/", 1)[-1])
                 if service not in _load_compose().get("services", {}):
                     self.send_json(404, {"error": "Unknown service."})
@@ -756,6 +908,14 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
                 self.send_json(404, {"error": "Not found."})
 
         def do_POST(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            if path == "/login":
+                self._login()
+                return
+            entry = self.session()
+            if not entry:
+                self.send_json(401, {"error": "Sign in required."})
+                return
             if not self.valid_post():
                 self.send_json(403, {"error": "This dashboard request was rejected."})
                 return
@@ -768,11 +928,15 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self.send_json(400, {"error": "Invalid JSON."})
                 return
-            if not isinstance(payload, dict) or not secrets.compare_digest(str(payload.get("csrf", "")), csrf):
+            if not isinstance(payload, dict) or not secrets.compare_digest(str(payload.get("csrf", "")), entry["csrf"]):
                 self.send_json(403, {"error": "Invalid request token."})
                 return
-            path = urlsplit(self.path).path
-            if path == setup_route:
+            if path == "/logout":
+                with auth_lock:
+                    sessions.pop(entry["id"], None)
+                self.send_body(200, b'{"ok":true}', extra=[
+                    ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
+            elif path == "/configure":
                 if payload.get("action") == "cancel":
                     self.send_json(200, {"ok": True, "cancelled": True})
                     return
@@ -795,8 +959,8 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
                     return
                 job_id = _create_job("Apply saved configuration", _apply_saved_compose)
                 self.send_json(202, {"ok": True, "jobId": job_id, "message": "Configuration saved. Applying changes…"})
-            elif path.startswith(route + "/api/services/"):
-                parts = path[len(route + "/api/services/"):].split("/")
+            elif path.startswith("/api/services/"):
+                parts = path[len("/api/services/"):].split("/")
                 if len(parts) != 2:
                     self.send_json(404, {"error": "Invalid service action."})
                     return
@@ -836,39 +1000,98 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "12
             else:
                 self.send_json(404, {"error": "Not found."})
 
-    try:
-        server = LocalServer((host, port), Handler)
-    except OSError as exc:
-        if port != 0:
-            server = LocalServer((host, 0), Handler)
-        else:
-            raise exc
-    server.token = token  # type: ignore[attr-defined]
-    server.csrf = csrf  # type: ignore[attr-defined]
+        def _login(self) -> None:
+            if not self.host_ok():
+                self.send_json(403, {"error": "This NYAMS dashboard is not valid here."})
+                return
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            origin = self.headers.get("Origin")
+            if fetch_site not in (None, "same-origin") or (
+                    origin is not None and origin != f"http://{self.headers.get('Host', '')}"):
+                self.send_json(403, {"error": "This sign-in request was rejected."})
+                return
+            client = self.client_address[0]
+            now = time.time()
+            with auth_lock:
+                recent = [t for t in failures.get(client, []) if now - t < LOGIN_WINDOW_SECONDS]
+                failures[client] = recent
+            if len(recent) >= LOGIN_MAX_FAILURES:
+                self.send_body(429, _login_page(nonce, "Too many failed sign-ins. Wait a few minutes and try again."),
+                               "text/html; charset=utf-8", [("Retry-After", str(LOGIN_WINDOW_SECONDS))])
+                return
+            length = self.headers.get("Content-Length", "")
+            if not length.isdigit() or int(length) > 4096:
+                self.send_json(413, {"error": "Request is too large."})
+                return
+            form = parse_qs(self.rfile.read(int(length)).decode("utf-8", "replace"))
+            given_user = (form.get("username") or [""])[0]
+            given_pass = (form.get("password") or [""])[0]
+            # Read fresh so a password changed in .env applies without restart
+            # of anything except this dashboard process's next sign-in.
+            current_user, current_pass, _ = _dashboard_credentials()
+            ok = (secrets.compare_digest(given_user, current_user)
+                  and secrets.compare_digest(given_pass, current_pass))
+            if not ok:
+                with auth_lock:
+                    failures.setdefault(client, []).append(now)
+                self.send_body(401, _login_page(nonce, "Wrong username or password."),
+                               "text/html; charset=utf-8")
+                return
+            with auth_lock:
+                failures.pop(client, None)
+                sid = secrets.token_urlsafe(32)
+                sessions[sid] = {"id": sid, "csrf": secrets.token_urlsafe(24),
+                                 "expires": now + session_ttl}
+            cookie = (f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Strict; "
+                      f"Max-Age={int(session_ttl)}")
+            self.redirect("/", [("Set-Cookie", cookie)])
+
+    # Dedicated port: never silently fall back to a random one. If it is
+    # taken, say so and name the override instead of moving the dashboard.
+    server = LocalServer((host, port), Handler)
     server.nonce = nonce  # type: ignore[attr-defined]
-    server.route = route  # type: ignore[attr-defined]
-    server.setup_route = setup_route  # type: ignore[attr-defined]
-    server.dashboard = dashboard  # type: ignore[attr-defined]
-    server.token_expires_at = token_expires_at  # type: ignore[attr-defined]
     server.host = host  # type: ignore[attr-defined]
+    server.generated_password = password if generated else None  # type: ignore[attr-defined]
+    server.username = username  # type: ignore[attr-defined]
     server.origin = f"http://127.0.0.1:{server.server_address[1]}"  # type: ignore[attr-defined]
     server.allowed_hosts = {  # type: ignore[attr-defined]
         f"127.0.0.1:{server.server_address[1]}",
         f"localhost:{server.server_address[1]}",
     }
     lan_address = _lan_ipv4() if host == "0.0.0.0" else ""
+    server.lan_address = lan_address  # type: ignore[attr-defined]
     if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
         server.allowed_hosts.add(f"{host}:{server.server_address[1]}")  # type: ignore[attr-defined]
     if lan_address:
         server.allowed_hosts.add(f"{lan_address}:{server.server_address[1]}")  # type: ignore[attr-defined]
+    return server
 
+
+def serve_dashboard(port: int | None = None, open_browser: bool = True, host: str = "127.0.0.1") -> None:
+    """Serve the NYAMS management UI on a dedicated port (default 8765,
+    NYAMS_DASHBOARD_PORT / --port override), loopback by default, behind
+    username/password sign-in. No random port, no token in the URL."""
+    try:
+        server = create_dashboard_server(port=port, host=host)
+    except OSError as exc:
+        wanted = port if port is not None else settings.get("NYAMS_DASHBOARD_PORT", 8765)
+        raise SystemExit(
+            f"NYAMS dashboard port {wanted} is already in use ({exc.strerror or exc}). "
+            "Stop the other process, or set NYAMS_DASHBOARD_PORT in "
+            "~/.config/nyams/.env (or pass `nyams dashboard --port <port>`)."
+        ) from exc
     try:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        url = f"{server.origin}{route}"
-        print(f"NYAMS dashboard: {url}")
-        if lan_address:
-            print(f"NYAMS dashboard on your LAN (plaintext HTTP, token link is full admin): http://{lan_address}:{server.server_address[1]}{route}")
+        url = f"{server.origin}/"
+        print(f"NYAMS dashboard: {url}  (sign in as {server.username!r}; "
+              "password is NYAMS_ADMIN_PASSWORD in ~/.config/nyams/.env)")
+        if server.generated_password:
+            print(f"Generated your NYAMS admin password: {server.generated_password} "
+                  "(saved to ~/.config/nyams/.env)")
+        if server.lan_address:
+            print(f"NYAMS dashboard on your LAN (plaintext HTTP, password sign-in): "
+                  f"http://{server.lan_address}:{server.server_address[1]}/")
         if open_browser:
             webbrowser.open(url, new=1, autoraise=True)
         try:

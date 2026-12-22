@@ -1,6 +1,6 @@
 # Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
 pkgname=nyams
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Cross-platform media stack manager with first-class Podman support'
 arch=('any')
@@ -20,10 +20,6 @@ sha256sums=('SKIP')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"
-  # Reproducible wheel: hatchling pins zip timestamps to
-  # SOURCE_DATE_EPOCH when set (the release workflow sets it from the
-  # packaged commit). Fall back to the source tarball's mtime.
-  export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(stat -c %Y "$srcdir/$pkgname-$pkgver.tar.gz" 2>/dev/null || echo 0)}"
   python -m build --wheel --no-isolation
 }
 

@@ -1,26 +1,24 @@
-from typing import Any
-
 import typer
 import yaml
-
+from typing import Any
 from . import __version__
 from .config import INSTALL_PATH, settings
 from .containers import (
-    destroy_containers,
-    recycle_containers,
-    remove_containers,
-    restart_containers,
-    show_logs,
-    show_status,
     start_containers,
     stop_containers,
+    restart_containers,
+    remove_containers,
+    destroy_containers,
+    recycle_containers,
+    show_status,
+    show_logs,
     update_containers,
 )
+from .vpn import check_vpn as vpn_check
+from .utils import backup_data, restore_data, list_backups, verify_backup
 from .doctor import run_doctor
 from .integrations import register_external_prowlarr
 from .management import serve_dashboard
-from .utils import backup_data, list_backups, restore_data, verify_backup
-from .vpn import check_vpn as vpn_check
 
 app: typer.Typer = typer.Typer(
     help="NYAMS - Python Yet Another Media Server CLI",
@@ -46,10 +44,10 @@ def get_service_names(ctx: typer.Context, incomplete: str) -> list[str]:
     if not compose_file.exists():
         return []
     try:
-        with open(compose_file) as f:
+        with open(compose_file, "r") as f:
             data: dict[str, Any] = yaml.safe_load(f) or {}
         services: list[str] = list((data.get("services") or {}).keys())
-        return sorted(s for s in services if s.startswith(incomplete))
+        return [s for s in services if s.startswith(incomplete)]
     except Exception:
         return []
 
@@ -94,7 +92,7 @@ def install() -> None:
 
 @app.command(help="Open the NYAMS browser dashboard.")
 def dashboard(
-    port: int = typer.Option(8765, "--port", min=0, max=65535, help="Dashboard port; 0 chooses a free port."),
+    port: int | None = typer.Option(None, "--port", min=1, max=65535, help="Dashboard port (default: NYAMS_DASHBOARD_PORT or 8765)."),
     open_browser: bool = typer.Option(True, "--open-browser/--no-browser", help="Open the dashboard in your browser."),
 ) -> None:
     serve_dashboard(port=port, open_browser=open_browser)

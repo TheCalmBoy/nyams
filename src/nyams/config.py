@@ -2,7 +2,6 @@ import os
 import platform
 from pathlib import Path
 from typing import Any
-
 from dotenv import dotenv_values
 
 # --- 1. SYSTEM DETECTION ---
@@ -92,8 +91,6 @@ DEFAULTS: dict[str, Any] = {
     "RECYCLARR_ENABLED": False,
     "RECYCLARR_API_KEY": "",
     "CUSTOM_SERVICES_DISABLED": "",
-    # service=image,... pins applied to generated Compose (see images.py).
-    "NYAMS_IMAGE_OVERRIDES": "",
     "INSTALL_DIRECTORY": INSTALL_PATH,
     "VPN_SERVICE": "",
     "VPN_TYPE": "openvpn",
@@ -117,6 +114,9 @@ DEFAULTS: dict[str, Any] = {
     "NYAMS_ADMIN_PASSWORD": "",
     # Dashboard binds loopback unless explicitly opted into LAN.
     "NYAMS_DASHBOARD_HOST": "127.0.0.1",
+    "NYAMS_DASHBOARD_PORT": 8765,
+    "NYAMS_DASHBOARD_SESSION_TTL_HOURS": 24,
+    # Legacy name, still honoured as the session TTL on upgrade.
     "NYAMS_DASHBOARD_TOKEN_TTL_HOURS": 24,
 }
 
@@ -140,7 +140,7 @@ def load_config(env_file: Path | None = None) -> dict[str, Any]:
             value = value.replace("$$", "$")
             if key in config:
                 # Type Casting
-                if key in ["PUID", "PGID", "NYAMS_DASHBOARD_TOKEN_TTL_HOURS"]:
+                if key in ["PUID", "PGID", "NYAMS_DASHBOARD_PORT", "NYAMS_DASHBOARD_SESSION_TTL_HOURS", "NYAMS_DASHBOARD_TOKEN_TTL_HOURS"]:
                     try:
                         config[key] = int(value)
                     except ValueError:
@@ -173,11 +173,6 @@ def load_config(env_file: Path | None = None) -> dict[str, Any]:
         # If loading fails, we fallback to defaults silently
         pass
 
-    # Process environment wins for image pins, so a deterministic deploy
-    # can pin without editing the protected .env file.
-    env_overrides = os.environ.get("NYAMS_IMAGE_OVERRIDES")
-    if env_overrides is not None:
-        config["NYAMS_IMAGE_OVERRIDES"] = env_overrides
     return config
 
 
