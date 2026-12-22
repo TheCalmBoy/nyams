@@ -11,10 +11,9 @@ from typing import Any
 
 import yaml
 from rich.console import Console
-from rich.prompt import Confirm
 
 from .config import INSTALL_PATH, IS_LINUX, IS_WINDOWS, OS, settings
-from .wizard import CONTAINER_NAME_RE, run_setup_wizard, validate_custom_services
+from .wizard import CONTAINER_NAME_RE, validate_custom_services
 
 console: Console = Console()
 
@@ -116,7 +115,6 @@ def ensure_admin_password(config: dict[str, Any]) -> str:
     return current
 
 
-
 class Installer:
     def __init__(self) -> None:
         self.os: str = OS
@@ -129,8 +127,9 @@ class Installer:
                 f"[yellow]Warning: Unsupported OS '{self.os}' detected. Defaulting to Windows settings.[/yellow]"
             )
 
-        # Use the global settings but keep a local reference we can modify during run()
-        # before saving back to .env
+        # Local copy of the global settings, mutated by apply_wizard_config
+        # and persisted to .env by save_files(). Setup itself lives in the
+        # dashboard (management.serve_dashboard); there is no CLI installer.
         self.config: dict[str, Any] = settings.copy()
         self.custom_services_yaml = ""
         self.custom_services: dict[str, Any] = {}
@@ -360,252 +359,6 @@ class Installer:
             self.config[f"UN_{app}_0_API_KEY"] = unpack_key
             self.config[f"UN_{app}_0_PATHS_0"] = "/data/downloads"
 
-    def install_podman(self) -> bool:
-        """Install Podman and podman-compose with the available package manager."""
-        if self.is_linux:
-            try:
-                with console.status(
-                    "[yellow]Attempting to install Podman and Podman Compose...[/yellow]"
-                ):
-                    if shutil.which("pacman"):
-                        subprocess.run(
-                            ["sudo", "pacman", "-S", "--needed", "podman", "podman-compose"],
-                            check=True,
-                        )
-                    elif shutil.which("apt-get"):
-                        subprocess.run(["sudo", "apt-get", "update"], check=True)
-                        subprocess.run(
-                            ["sudo", "apt-get", "install", "-y", "podman", "podman-compose"],
-                            check=True,
-                        )
-                    elif shutil.which("dnf"):
-                        subprocess.run(
-                            ["sudo", "dnf", "install", "-y", "podman", "podman-compose"],
-                            check=True,
-                        )
-                    elif shutil.which("zypper"):
-                        subprocess.run(
-                            ["sudo", "zypper", "--non-interactive", "install", "podman", "podman-compose"],
-                            check=True,
-                        )
-                    else:
-                        console.print(
-                            "[yellow]No supported package manager found. Install podman and podman-compose manually.[/yellow]"
-                        )
-                        return False
-                console.print("[green]Podman and podman-compose installed successfully![/green]")
-                return True
-            except Exception:
-                console.print(
-                    "[red]Failed to install Podman automatically. Please install podman and podman-compose manually.[/red]"
-                )
-                return False
-        elif self.is_windows:
-            try:
-                with console.status(
-                    "[yellow]Attempting to install Podman via winget...[/yellow]"
-                ):
-                    subprocess.run(
-                        [
-                            "winget",
-                            "install",
-                            "-e",
-                            "--id",
-                            "RedHat.Podman",
-                            "--accept-source-agreements",
-                            "--accept-package-agreements",
-                            "--silent",
-                        ],
-                        check=True,
-                        capture_output=True,
-                    )
-                console.print(
-                    "[green]Podman installation started! Please follow the installer prompts.[/green]"
-                )
-                return True
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                console.print(
-                    "[red]winget not found or installation failed. Please install Podman manually: https://podman-desktop.io/[/red]"
-                )
-                return False
-        else:
-            console.print(f"[red]Auto-installation not supported for {self.os}.[/red]")
-        return False
-
-    def check_windows_virtualization(self) -> bool:
-        """Check if WSL or Hyper-V is enabled on Windows."""
-        if not self.is_windows:
-            return True
-
-        with console.status("[bold blue]Checking Windows Virtualization features..."):
-            # Check for WSL
-            wsl_installed = shutil.which("wsl.exe") is not None
-
-            # Check for Hyper-V (Virtual Machine Management Service)
-            hyperv_enabled = False
-            try:
-                # Attempt to check for the Hyper-V service
-                result = subprocess.run(
-                    [
-                        "powershell",
-                        "-Command",
-                        "Get-Service -Name vmms -ErrorAction SilentlyContinue",
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode == 0 and "Running" in result.stdout:
-                    hyperv_enabled = True
-            except Exception:
-                pass
-
-        if not wsl_installed and not hyperv_enabled:
-            console.print(
-                "[yellow]Warning: Neither WSL nor Hyper-V appears to be fully enabled.[/yellow]"
-            )
-            console.print(
-                "[yellow]Podman requires one of these to function on Windows.[/yellow]"
-            )
-            if Confirm.ask(
-                "WSL is a required dependency. Would you like to attempt to install it?",
-                default=True,
-            ):
-                try:
-                    with console.status(
-                        "[yellow]Attempting to install WSL...[/yellow]"
-                    ):
-                        subprocess.run(["wsl", "--install"], check=True)
-                    console.print(
-                        "[green]WSL installation initiated! You will likely need to restart your computer to complete the setup.[/green]"
-                    )
-                    return True
-                except (subprocess.CalledProcessError, FileNotFoundError):
-                    console.print(
-                        "[red]Failed to install WSL automatically. Please run 'wsl --install' in an Administrator PowerShell window.[/red]"
-                    )
-                    return False
-
-            return False
-
-        if wsl_installed:
-            console.print("[green]WSL detected![/green]")
-        elif hyperv_enabled:
-            console.print("[green]Hyper-V detected![/green]")
-
-        return True
-
-    def ensure_podman_machine(self) -> bool:
-        """Initialize and start Podman machine on Windows."""
-        if not self.is_windows:
-            return True
-
-        try:
-            # Check if any machine exists
-            result = subprocess.run(
-                ["podman", "machine", "list", "--format", "{{.Name}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-            if result.returncode != 0 or not result.stdout.strip():
-                with console.status("[bold blue]Initializing Podman machine..."):
-                    console.print(
-                        "[yellow]No Podman machine found. Initializing...[/yellow]"
-                    )
-                    subprocess.run(["podman", "machine", "init"], check=True)
-
-            # Check if machine is running
-            result = subprocess.run(
-                ["podman", "machine", "list", "--format", "{{.Running}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-            # If "true" is not in the output, start it
-            if "true" not in result.stdout.lower():
-                with console.status("[bold blue]Starting Podman machine..."):
-                    console.print(
-                        "[yellow]Podman machine is not running. Starting...[/yellow]"
-                    )
-                    subprocess.run(["podman", "machine", "start"], check=True)
-
-            return True
-        except subprocess.CalledProcessError as e:
-            console.print(f"[red]Error managing Podman machine: {e}[/red]")
-            return False
-        except FileNotFoundError:
-            return False
-
-    def check_dependencies(self) -> bool:
-        """Check if Podman and Podman-Compose are installed."""
-        with console.status("[bold blue]Checking dependencies..."):
-            podman_installed: bool = shutil.which("podman") is not None
-            podman_compose_installed: bool = shutil.which("podman-compose") is not None
-
-        if not podman_installed:
-            console.print("[yellow]Podman is not installed.[/yellow]")
-            if Confirm.ask(
-                "Would you like to attempt to install Podman automatically?",
-                default=True,
-            ):
-                if self.install_podman():
-                    podman_installed = shutil.which("podman") is not None
-                    podman_compose_installed = (
-                        shutil.which("podman-compose") is not None
-                    )
-                    if not podman_installed:
-                        console.print(
-                            "[yellow]Podman was installed but is not yet in your PATH. You may need to restart your terminal to continue.[/yellow]"
-                        )
-                        return False
-                else:
-                    return False
-            else:
-                return False
-        else:
-            console.print("[green]Podman detected![/green]")
-
-        if podman_compose_installed:
-            console.print("[green]Podman-Compose detected![/green]")
-
-        if self.is_windows:
-            if not self.ensure_podman_machine():
-                return False
-
-        if not podman_compose_installed:
-            console.print("[yellow]Podman-Compose is not installed.[/yellow]")
-            if self.is_linux and shutil.which("pacman") and Confirm.ask(
-                "Install podman-compose from the Arch repositories with pacman?",
-                default=True,
-            ):
-                try:
-                    subprocess.run(
-                        ["sudo", "pacman", "-S", "--needed", "podman-compose"],
-                        check=True,
-                    )
-                    podman_compose_installed = shutil.which("podman-compose") is not None
-                except Exception:
-                    console.print("[red]Failed to install podman-compose with pacman.[/red]")
-
-            if not podman_compose_installed and Confirm.ask(
-                "Would you like to install podman-compose with uv?", default=True
-            ):
-                try:
-                    subprocess.run(["uv", "tool", "install", "podman-compose"], check=True)
-                    podman_compose_installed = shutil.which("podman-compose") is not None
-                except Exception:
-                    console.print("[red]Failed to install podman-compose via uv.[/red]")
-
-            if not podman_compose_installed:
-                console.print(
-                    "[red]Podman-Compose is required. Please install it manually.[/red]"
-                )
-                return False
-
-        console.print("[green]Podman and Podman-Compose are available![/green]")
-        return True
 
     def enable_podman_socket(self) -> None:
         """Enable the rootless API socket used by Watchtower on systemd Linux."""
@@ -631,102 +384,6 @@ class Installer:
                 "[yellow]Could not enable the rootless Podman API socket. Watchtower may not update containers until you run: systemctl --user enable --now podman.socket[/yellow]"
             )
 
-    def get_user_info(self) -> tuple[int, int]:
-        """Get PUID and PGID (for Linux)."""
-        if self.is_linux:
-            return os.getuid(), os.getgid()
-        return 1000, 1000
-
-    def run(self) -> bool:
-        console.print("[bold green]Welcome to the NYAMS Installer![/bold green]")
-
-        if self.is_windows:
-            if not self.check_windows_virtualization():
-                return False
-
-        if not self.check_dependencies():
-            return False
-
-        # The browser wizard gathers configuration in one page. Nothing is saved
-        # until the user submits a valid form.
-        if not self.install_path.exists():
-            self.install_path.mkdir(parents=True, exist_ok=True)
-            if self.is_linux:
-                try:
-                    self.install_path.chmod(0o700)
-                except OSError:
-                    pass
-            console.print(
-                f"[blue]Created configuration directory at {self.install_path}[/blue]"
-            )
-
-        self.config["INSTALL_DIRECTORY"] = self.install_path
-        browser_config = self.config.copy()
-        browser_config["MEDIA_DIRECTORY"] = str(browser_config["MEDIA_DIRECTORY"])
-        browser_config["INSTALL_DIRECTORY"] = str(self.install_path)
-        browser_config["EXTERNAL_PROWLARR_API_KEY"] = ""
-        browser_config["VPN_PASSWORD"] = ""
-        browser_config["WIREGUARD_PRIVATE_KEY"] = ""
-        browser_config["SILO_SECRET_KEY"] = ""
-        browser_config["NYAMS_ADMIN_PASSWORD"] = ""
-        browser_config["RECYCLARR_API_KEY"] = ""
-        for secret_name in (
-            "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
-            "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
-            "RECYCLARR_API_KEY",
-        ):
-            browser_config[secret_name] = ""
-        browser_config["CUSTOM_SERVICES_YAML"] = ""
-        custom_services_path = self.install_path / "custom-services.yml"
-        if custom_services_path.exists():
-            self.custom_services_yaml = custom_services_path.read_text(encoding="utf-8")
-            browser_config["CUSTOM_SERVICES_YAML"] = self.custom_services_yaml
-        saved_secret_names = [
-            "NYAMS_ADMIN_PASSWORD",
-            "EXTERNAL_PROWLARR_API_KEY", "VPN_PASSWORD", "WIREGUARD_PRIVATE_KEY",
-            "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
-            "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
-            "RECYCLARR_API_KEY",
-        ]
-        browser_config["_saved_secrets"] = {
-            name: bool(self.config.get(name)) for name in saved_secret_names
-        }
-        submitted = run_setup_wizard(browser_config)
-        if submitted is None:
-            console.print("[yellow]Setup cancelled; no configuration was saved.[/yellow]")
-            return False
-
-        try:
-            self.apply_wizard_config(submitted)
-        except ValueError as e:
-            console.print(f"[red]Setup was not saved: {e}[/red]")
-            return False
-
-        if self.config.get("WATCHTOWER_ENABLED", False):
-            console.print(f"[yellow]{WATCHTOWER_WARNING}[/yellow]")
-            self.enable_podman_socket()
-
-        # 7. Save Files & Create Directories
-        try:
-            self.save_files()
-            self.create_directories()
-        except (ValueError, OSError) as exc:
-            console.print(f"[red]Setup was not saved: {exc}[/red]")
-            return False
-        settings.update(self.config)
-
-        console.print(
-            f"\n[bold green]NYAMS configured at {self.install_path}![/bold green]"
-        )
-        console.print(
-            f"[bold green]Media directory set to {self.config['MEDIA_DIRECTORY']}[/bold green]"
-        )
-        if self.config["MEDIA_SERVICE"] == "silo":
-            console.print(
-                "[yellow]Silo is pre-release. Keep its generated secret key safe and back up Silo's data before updating.[/yellow]"
-            )
-            console.print("[bold green]Silo: http://localhost:8090[/bold green]")
-        return True
 
     def save_files(self) -> None:
         """Validate everything, then atomically save .env/compose/scripts.

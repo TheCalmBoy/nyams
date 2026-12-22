@@ -62,7 +62,7 @@ If you want the user socket to start at boot when you are not logged in, enable 
 sudo loginctl enable-linger "$USER"
 ```
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the private repository (GitHub access is required) and install NYAMS:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the repository and install NYAMS:
 
 ```bash
 git clone https://github.com/TheCalmBoy/nyams.git
@@ -70,11 +70,11 @@ cd nyams
 uv tool install .
 ```
 
-The installer can also offer to install Podman and podman-compose when they are missing. On Arch Linux it uses `pacman`; it also recognizes apt, dnf, and zypper on other Linux distributions.
+NYAMS does not install Podman for you: install Podman and a Compose provider (`podman-compose`) with your distribution's package manager first, then run `nyams doctor` to check the setup.
 
 ### Windows
 
-Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/getting-started/installation/). Clone the repository and install from the checkout as shown above. NYAMS starts the Podman machine when needed and uses its Windows Compose template.
+Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/getting-started/installation/). Clone the repository and install from the checkout as shown above. Start the Podman machine yourself (Podman Desktop or `podman machine start`) before running NYAMS; NYAMS does not start it for you. NYAMS uses its Windows Compose template on Windows.
 
 ## Getting started
 
@@ -89,7 +89,7 @@ The setup page asks for your user and group IDs, timezone, media server, media d
 
 The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `~/.config/nyams/config` and `~/.config/nyams/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
 
-The control center listens on port `8765` and prints a private, random-link URL for this computer and your LAN address. Keep the generated dashboard link private and use it only on a trusted home network. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
+The control center listens on port `8765` on this computer only (`127.0.0.1`) by default and prints a private, random-link URL. To reach it from your LAN instead, set `NYAMS_DASHBOARD_HOST=0.0.0.0` in the protected `.env` file and restart NYAMS; it then also prints a LAN URL. That link is full admin over plaintext HTTP, so keep it private and use it only on a trusted home network. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again.
 
 The dashboard layout takes visual inspiration from the [Tabler](https://github.com/tabler/tabler) open-source admin UI kit (MIT). NYAMS serves its own local HTML and CSS and does not fetch UI assets from a CDN.
 
