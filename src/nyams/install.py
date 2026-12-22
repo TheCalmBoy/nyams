@@ -10,8 +10,9 @@ import yaml
 from rich.console import Console
 
 from .config import INSTALL_PATH, IS_LINUX, IS_WINDOWS, OS, settings
+from .custom_services import CONTAINER_NAME_RE, MANAGED_SERVICES, validate_custom_services
 from .envfile import _atomic_write, _env_content, ensure_admin_password  # noqa: F401  (re-exported)
-from .wizard import CONTAINER_NAME_RE, validate_custom_services
+from .images import apply_image_overrides
 
 console: Console = Console()
 
@@ -531,11 +532,7 @@ class Installer:
                     if not CONTAINER_NAME_RE.fullmatch(str(svc["container_name"])):
                         raise ValueError(f"Invalid container_name for {name}: {svc['container_name']!r}")
 
-            managed_services = {
-                "jellyfin", "emby", "plex", "silo", "sonarr", "radarr", "lidarr",
-                "bazarr", "qbittorrent", "sabnzbd", "prowlarr", "flaresolverr",
-                "homepage", "watchtower", "gluetun", "seerr", "unpackerr", "recyclarr",
-            }
+            managed_services = MANAGED_SERVICES
             containers_to_remove = [
                 str(previous_services[name].get("container_name", name))
                 for name in previous_services
@@ -553,8 +550,24 @@ class Installer:
             existing_env = ""
             if env_path.exists() and not env_path.is_symlink():
                 existing_env = env_path.read_text(encoding="utf-8", errors="replace")
+            # Image pins: validated/applied before anything is written.
+            for warning in apply_image_overrides(
+                compose_data,
+                self.config.get("NYAMS_IMAGE_OVERRIDES", ""),
+                MANAGED_SERVICES | set(custom_services),
+            ):
+                console.print(f"[yellow]{warning}[/yellow]")
             env_content = _env_content(self.config, existing_env)  # may raise
-            compose_content = yaml.dump(compose_data, sort_keys=False)
+            # Sorted keys + fixed width: same configuration renders the
+            # same Compose bytes regardless of template/custom-service
+            # key order, so generated files diff cleanly.
+            compose_content = yaml.safe_dump(
+                compose_data,
+                sort_keys=True,
+                default_flow_style=False,
+                allow_unicode=False,
+                width=120,
+            )
 
             scripts_dir: Any = files("nyams.templates").joinpath("scripts")
             script_contents: dict[str, str] = {}

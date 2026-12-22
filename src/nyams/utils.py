@@ -1,3 +1,5 @@
+import functools
+import gzip
 import hashlib
 import os
 import shutil
@@ -31,6 +33,39 @@ _IGNORE_EXACT = {
 
 _SECRET_NAMES = {".env"}
 _MAX_MEMBERS = 1_000_000
+
+
+def _source_date_epoch() -> int | None:
+    """SOURCE_DATE_EPOCH for reproducible backups, or None when unset.
+
+    Raises ValueError when set but invalid: silently ignoring it would
+    produce a non-reproducible archive the caller asked to be stable.
+    """
+    raw = os.environ.get("SOURCE_DATE_EPOCH")
+    if raw is None or not raw.strip():
+        return None
+    epoch = int(raw.strip())  # ValueError propagates
+    if epoch < 0:
+        raise ValueError("SOURCE_DATE_EPOCH must not be negative")
+    return epoch
+
+
+def _normalize_tarinfo(info: tarfile.TarInfo, epoch: int | None) -> tarfile.TarInfo:
+    """Strip owner identity from a backup member; pin mtime under SDE.
+
+    uid/gid/uname/gname of the machine that made a backup are neither
+    needed on restore (files are recreated as the restoring user) nor
+    stable across machines. File mtimes are preserved unless
+    SOURCE_DATE_EPOCH is set, in which case every member and the gzip
+    header use it and identical content yields identical bytes.
+    """
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.pax_headers = {}
+    info.mtime = epoch if epoch is not None else int(info.mtime)
+    return info
 
 
 def _sha256(path: Path) -> str:
@@ -82,6 +117,14 @@ def backup_data(destination: str | None = None, include_media: bool = False) -> 
     plaintext secrets. Returns True only if the backup was created and
     containers were restarted (when they were stopped).
     """
+    try:
+        epoch = _source_date_epoch()
+    except ValueError:
+        console.print(
+            "[red]SOURCE_DATE_EPOCH is set but is not a valid "
+            "non-negative integer; aborting backup.[/red]"
+        )
+        return False
     install_path: Path = get_install_path()
     if not install_path.exists():
         console.print(
@@ -171,12 +214,18 @@ def backup_data(destination: str | None = None, include_media: bool = False) -> 
         )
         skipped: list[str] = []
         try:
-            with os.fdopen(fd, "wb") as raw, tarfile.open(
-                fileobj=raw, mode="w:gz"
+            # gzip header mtime pinned (epoch, else 0) and no stored
+            # filename: the header must not make identical backups differ.
+            with os.fdopen(fd, "wb") as raw, gzip.GzipFile(
+                filename="", mode="wb", compresslevel=9,
+                fileobj=raw, mtime=epoch or 0,
+            ) as gz, tarfile.open(
+                fileobj=gz, mode="w", format=tarfile.PAX_FORMAT
             ) as tar:
                 entries, skipped = _walk_files(install_path, "", ignore_exact)
                 for source, arcname in entries:
-                    tar.add(source, arcname=arcname, recursive=False)
+                    tar.add(source, arcname=arcname, recursive=False,
+                            filter=functools.partial(_normalize_tarinfo, epoch=epoch))
                 if include_media and media_path is not None and not media_inside:
                     media_ignore: set[str] = set()
                     try:
@@ -194,7 +243,8 @@ def backup_data(destination: str | None = None, include_media: bool = False) -> 
                         media_path, "media", media_ignore
                     )
                     for source, arcname in entries:
-                        tar.add(source, arcname=arcname, recursive=False)
+                        tar.add(source, arcname=arcname, recursive=False,
+                            filter=functools.partial(_normalize_tarinfo, epoch=epoch))
                     skipped.extend(f"media/{s}" for s in media_skipped)
         except BaseException:
             backup_file_path.unlink(missing_ok=True)

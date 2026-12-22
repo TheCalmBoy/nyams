@@ -106,6 +106,20 @@ NYAMS is local-first by default:
 - **Watchtower is label-scoped.** It runs with `WATCHTOWER_LABEL_ENABLE=true` and only updates containers labelled `com.centurylinklabs.watchtower.enable=true`, which NYAMS puts on its own services except Gluetun (updating Gluetun would strand services sharing its network namespace) and Watchtower itself. Other containers on the host are never touched. Watchtower still needs the Podman socket, which is equivalent to control of your rootless containers, so leave it off if you do not want automatic updates.
 - **Healthchecks.** Core services (Jellyfin, Sonarr, Radarr, Lidarr, Prowlarr, Bazarr, qBittorrent, SABnzbd) carry Compose healthchecks against their local web endpoints, so `podman ps` shows real health instead of just "running".
 
+### Image versions and reproducibility
+
+Service images in the templates float (`:latest`, or untagged, which means the same): a fresh install gets current upstream images, and Watchtower (if you enable it) auto-updates labelled services. That is convenient, not reproducible — two installs a week apart can run different code, and an upstream change can break a working stack.
+
+To pin services you care about, set `NYAMS_IMAGE_OVERRIDES` in the protected `.env` file to a comma-separated `service=image` list, then re-save setup in the dashboard so the generated Compose file picks it up:
+
+```bash
+NYAMS_IMAGE_OVERRIDES="sonarr=lscr.io/linuxserver/sonarr@sha256:<64-hex-digest>,jellyfin=lscr.io/linuxserver/jellyfin:10.10.7"
+```
+
+Use a digest (`@sha256:...`, from the registry or `podman image inspect`) for an exact pin; a version tag pins the release line but can still move. NYAMS validates overrides on every save: a malformed reference or unknown service name fails the save before anything is written, and an override for a disabled/external service is reported and ignored. The process environment variable of the same name takes precedence over `.env`. Note Watchtower will still try to update a pinned service to its pinned reference; leave Watchtower off for a fully frozen stack.
+
+Generated files are deterministic: the same configuration renders byte-identical `.env` (sorted keys, unknown keys/comments preserved) and `podman-compose.yml` (sorted keys) on every save. Backups strip owner identity and pin the gzip header; set `SOURCE_DATE_EPOCH=<unix-seconds>` when running `nyams backup` to also pin member timestamps, making identical content produce an identical archive (file mtimes inside are then the epoch, not the originals).
+
 For an existing qBittorrent on this computer, enter its URL as you reach it yourself (for example `http://127.0.0.1:8080`). NYAMS translates a this-computer address for Sonarr/Radarr based on how each Arr container is networked: `127.0.0.1` under host networking, `host.containers.internal` on the container network. Do not enter `host.containers.internal` yourself; it is wrong under host networking. NYAMS also never modifies a qBittorrent download client or Prowlarr application you created yourself; it only updates the ones it created (named `… (NYAMS)`).
 
 ### Existing services and extra containers

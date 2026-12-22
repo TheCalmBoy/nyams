@@ -254,7 +254,7 @@ def _snapshot() -> dict[str, Any]:
         if item.strip()
     }
     service_catalog = dict(SERVICE_INFO)
-    for extra_name in dict.fromkeys([*expected, *custom_names]):
+    for extra_name in sorted(dict.fromkeys([*expected, *custom_names])):
         if extra_name not in service_catalog:
             service_catalog[extra_name] = (extra_name.replace("_", " ").title(), "Additional service", None)
     for name, (title, description, port) in service_catalog.items():

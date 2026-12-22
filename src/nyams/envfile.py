@@ -60,9 +60,17 @@ def _quote_env_value(value: str) -> str:
     return f'"{escaped}"'
 
 def _env_content(config: dict[str, Any], existing_text: str) -> str:
-    """Render .env, preserving unknown keys/comments already in the file."""
+    """Render .env deterministically, preserving unknown keys/comments.
+
+    Known keys are sorted, so the same configuration always renders the
+    same bytes regardless of dict insertion order (defaults vs loaded
+    .env vs wizard submission). Unknown keys/comments already in the
+    file follow in their original order, comments staying attached to
+    the lines around them.
+    """
     lines: list[str] = []
-    for key, value in config.items():
+    for key in sorted(config, key=str):
+        value = config[key]
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)):
             continue
         if key in ("VPN_PORT_FORWARDING", "PORT_FORWARDING"):

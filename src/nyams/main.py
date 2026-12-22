@@ -47,7 +47,7 @@ def get_service_names(ctx: typer.Context, incomplete: str) -> list[str]:
         with open(compose_file, "r") as f:
             data: dict[str, Any] = yaml.safe_load(f) or {}
         services: list[str] = list((data.get("services") or {}).keys())
-        return [s for s in services if s.startswith(incomplete)]
+        return sorted(s for s in services if s.startswith(incomplete))
     except Exception:
         return []
 

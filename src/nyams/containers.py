@@ -125,9 +125,9 @@ def print_container_summary(services: list[str] | None = None) -> bool:
     except Exception:
         all_services = []
 
-    expected_services: list[str] = [
+    expected_services: list[str] = sorted(
         s for s in all_services if not services or s in services
-    ]
+    )
 
     result = _run(
         [
@@ -220,7 +220,10 @@ def show_status(services: list[str] | None = None) -> bool:
     table.add_column("Ports")
 
     matched = 0
-    for container in containers:
+    for container in sorted(
+        containers,
+        key=lambda c: str((c.get("Labels") or {}).get("com.docker.compose.service", "")),
+    ):
         labels: dict[str, Any] = container.get("Labels") or {}
         service_name: str = labels.get("com.docker.compose.service", "unknown")
         if services and service_name not in services:
