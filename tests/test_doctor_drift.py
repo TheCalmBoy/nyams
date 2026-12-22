@@ -50,3 +50,26 @@ def test_stale_mapping_guidance():
     }))
     assert found == {"External Prowlarr", "Remote Path Mapping"}
     assert stale_mapping_warnings({}) == []
+
+
+def test_alias_client_and_stale_mapping_auto_reconciled():
+    """User case: Sonarr host-net, client+mapping stuck on
+    host.containers.internal with old remote path -> fixed automatically."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_integrations_templates import QbitRouter, field, qbit_config, run_qbit
+    router = QbitRouter(
+        clients=[{"id": 5, "name": "qBittorrent", "implementation": "QBittorrent",
+                  "fields": [{"name": "host", "value": "host.containers.internal"},
+                             {"name": "port", "value": 8080}]}],
+        mappings=[{"id": 9, "host": "host.containers.internal",
+                   "remotePath": "/old/downloads", "localPath": "/external-downloads"}],
+    )
+    run_qbit(router, qbit_config("host"))
+    put = router.writes("/downloadclient")[0]
+    assert put[0] == "PUT" and field(put[2]["json"], "host") == "127.0.0.1"
+    assert put[2]["json"]["name"] == "qBittorrent"  # name preserved
+    mapping = router.writes("/remotepathmapping")[0][2]["json"]
+    assert mapping["host"] == "127.0.0.1"
+    assert mapping["remotePath"] == "/downloads"  # corrected from .env

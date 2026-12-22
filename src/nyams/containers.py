@@ -311,10 +311,22 @@ def _compose_action(
     return True
 
 
+def _reconcile_after_start(ok: bool) -> bool:
+    if ok:
+        try:
+            from .integrations import reconcile_qbittorrent
+
+            reconcile_qbittorrent(settings)
+        except Exception:
+            pass  # reconcile is best-effort; start already succeeded
+    return ok
+
+
 def start_containers(services: list[str] | None = None) -> bool:
-    """Start containers defined in the compose file."""
+    """Start containers, then auto-reconcile Arr qBittorrent host/mappings."""
     extra = ["-d"] + ([] if services else ["--remove-orphans"])
-    return _compose_action("up", "Start", services, TIMEOUT_COMPOSE, extra)
+    return _reconcile_after_start(
+        _compose_action("up", "Start", services, TIMEOUT_COMPOSE, extra))
 
 
 def stop_containers(services: list[str] | None = None) -> bool:
@@ -323,8 +335,9 @@ def stop_containers(services: list[str] | None = None) -> bool:
 
 
 def restart_containers(services: list[str] | None = None) -> bool:
-    """Restart containers defined in the compose file."""
-    return _compose_action("restart", "Restart", services, TIMEOUT_COMPOSE)
+    """Restart containers, then auto-reconcile Arr qBittorrent host/mappings."""
+    return _reconcile_after_start(
+        _compose_action("restart", "Restart", services, TIMEOUT_COMPOSE))
 
 
 def remove_containers() -> bool:
