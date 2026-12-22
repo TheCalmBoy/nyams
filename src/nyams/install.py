@@ -1,5 +1,8 @@
 import os
+import re
 import secrets
+import stat
+import tempfile
 import shutil
 import subprocess
 from urllib.parse import urlsplit
@@ -11,9 +14,107 @@ from rich.console import Console
 from rich.prompt import Confirm
 
 from .config import INSTALL_PATH, IS_LINUX, IS_WINDOWS, OS, settings
-from .wizard import run_setup_wizard
+from .wizard import CONTAINER_NAME_RE, run_setup_wizard, validate_custom_services
 
 console: Console = Console()
+
+WATCHTOWER_WARNING = (
+    "Watchtower is enabled: it holds the Podman socket (equivalent to "
+    "control of your rootless containers) and will auto-update "
+    "NYAMS-labelled services. It is scoped to NYAMS services only "
+    "(Gluetun excluded), but unattended updates can still break a "
+    "working stack."
+)
+
+
+def _atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
+    """Write atomically with `mode`, refusing to follow a symlinked target."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and stat.S_ISLNK(existing.st_mode):
+        raise ValueError(f"Refusing to write through symlinked file: {path}")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tmp:
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _quote_env_value(value: str) -> str:
+    """Quote a .env value so dotenv and podman-compose read it back exactly.
+
+    "$" is doubled: podman-compose interpolation collapses "$$" to a
+    literal "$" in containers, and config.load_config undoes the doubling.
+    "${...}" cannot be represented safely in either parser, so reject it.
+    """
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("Configuration values may not contain control characters or newlines.")
+    if "${" in value:
+        raise ValueError("Configuration values may not contain '${...}'.")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+    return f'"{escaped}"'
+
+
+def _env_content(config: dict[str, Any], existing_text: str) -> str:
+    """Render .env, preserving unknown keys/comments already in the file."""
+    lines: list[str] = []
+    for key, value in config.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)):
+            continue
+        if key in ("VPN_PORT_FORWARDING", "PORT_FORWARDING"):
+            rendered = "on" if value else "off"
+        elif isinstance(value, bool):
+            rendered = "true" if value else "false"
+        elif isinstance(value, Path):
+            rendered = value.as_posix()
+        else:
+            rendered = str(value)
+        lines.append(f"{key}={_quote_env_value(rendered)}")
+    known = set(config)
+    for line in existing_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            lines.append(line)
+            continue
+        match = re.match(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=", stripped)
+        if match and match.group(1) not in known:
+            lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def ensure_admin_password(config: dict[str, Any]) -> str:
+    """Generate the per-install admin password once; keep a user-set one."""
+    current = str(config.get("NYAMS_ADMIN_PASSWORD") or "")
+    if not current or current == "changeme":
+        current = secrets.token_urlsafe(24)
+        config["NYAMS_ADMIN_PASSWORD"] = current
+    config.setdefault("NYAMS_ADMIN_USERNAME", "admin")
+    if not config.get("NYAMS_ADMIN_USERNAME"):
+        config["NYAMS_ADMIN_USERNAME"] = "admin"
+    return current
+
 
 
 class Installer:
@@ -171,8 +272,10 @@ class Installer:
                 )
 
         self.config["WATCHTOWER_ENABLED"] = self.form_bool(
-            submitted.get("WATCHTOWER_ENABLED", True)
+            submitted.get("WATCHTOWER_ENABLED", False)
         )
+        if self.config["WATCHTOWER_ENABLED"]:
+            console.print(f"[yellow]{WATCHTOWER_WARNING}[/yellow]")
         for key in ("SEERR_ENABLED", "UNPACKERR_ENABLED", "RECYCLARR_ENABLED"):
             self.config[key] = self.form_bool(submitted.get(key, False))
 
@@ -221,14 +324,18 @@ class Installer:
 
         self.config["INSTALL_DIRECTORY"] = self.install_path
         if self.is_linux:
-            if puid == 0:
-                default_sock = "/run/podman/podman.sock"
-            else:
-                default_sock = f"/run/user/{puid}/podman/podman.sock"
-            self.config["PODMAN_SOCK"] = self.config.get("PODMAN_SOCK") or default_sock
+            # The socket belongs to the real invoking user, not the
+            # (possibly edited) PUID field; never preserve a stale path.
+            real_uid = os.getuid()
+            self.config["PODMAN_SOCK"] = (
+                "/run/podman/podman.sock"
+                if real_uid == 0
+                else f"/run/user/{real_uid}/podman/podman.sock"
+            )
         else:
             self.config["PODMAN_SOCK"] = r"//./pipe/podman-machine-default"
 
+        ensure_admin_password(self.config)
         for key in ["SONARR_API_KEY", "RADARR_API_KEY", "BAZARR_API_KEY", "LIDARR_API_KEY"]:
             if not self.config[key]:
                 self.config[key] = secrets.token_hex(16)
@@ -544,6 +651,11 @@ class Installer:
         # until the user submits a valid form.
         if not self.install_path.exists():
             self.install_path.mkdir(parents=True, exist_ok=True)
+            if self.is_linux:
+                try:
+                    self.install_path.chmod(0o700)
+                except OSError:
+                    pass
             console.print(
                 f"[blue]Created configuration directory at {self.install_path}[/blue]"
             )
@@ -556,6 +668,7 @@ class Installer:
         browser_config["VPN_PASSWORD"] = ""
         browser_config["WIREGUARD_PRIVATE_KEY"] = ""
         browser_config["SILO_SECRET_KEY"] = ""
+        browser_config["NYAMS_ADMIN_PASSWORD"] = ""
         browser_config["RECYCLARR_API_KEY"] = ""
         for secret_name in (
             "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
@@ -569,6 +682,7 @@ class Installer:
             self.custom_services_yaml = custom_services_path.read_text(encoding="utf-8")
             browser_config["CUSTOM_SERVICES_YAML"] = self.custom_services_yaml
         saved_secret_names = [
+            "NYAMS_ADMIN_PASSWORD",
             "EXTERNAL_PROWLARR_API_KEY", "VPN_PASSWORD", "WIREGUARD_PRIVATE_KEY",
             "SONARR_EXTERNAL_API_KEY", "RADARR_EXTERNAL_API_KEY", "LIDARR_EXTERNAL_API_KEY",
             "BAZARR_EXTERNAL_API_KEY", "QBITTORRENT_EXTERNAL_PASSWORD", "SABNZBD_API_KEY",
@@ -588,12 +702,17 @@ class Installer:
             console.print(f"[red]Setup was not saved: {e}[/red]")
             return False
 
-        if self.config.get("WATCHTOWER_ENABLED", True):
+        if self.config.get("WATCHTOWER_ENABLED", False):
+            console.print(f"[yellow]{WATCHTOWER_WARNING}[/yellow]")
             self.enable_podman_socket()
 
         # 7. Save Files & Create Directories
-        self.save_files()
-        self.create_directories()
+        try:
+            self.save_files()
+            self.create_directories()
+        except (ValueError, OSError) as exc:
+            console.print(f"[red]Setup was not saved: {exc}[/red]")
+            return False
         settings.update(self.config)
 
         console.print(
@@ -610,7 +729,11 @@ class Installer:
         return True
 
     def save_files(self) -> None:
-        """Load the template compose file and save it along with the .env file."""
+        """Validate everything, then atomically save .env/compose/scripts.
+
+        Raises on any failure (callers must not report success). Nothing is
+        written and no container is removed until all validation passes.
+        """
         from importlib.resources import files
 
         with console.status("[blue]Saving configuration files..."):
@@ -619,130 +742,109 @@ class Installer:
                 if self.is_linux
                 else "windows-podman-compose.yml"
             )
+            compose_path = self.install_path / "podman-compose.yml"
+            previous_services: dict[str, Any] = {}
+            if compose_path.exists() and not compose_path.is_symlink():
+                previous_compose = yaml.safe_load(
+                    compose_path.read_text(encoding="utf-8")
+                ) or {}
+                if isinstance(previous_compose, dict):
+                    previous_services = previous_compose.get("services", {}) or {}
 
-            try:
-                compose_path = self.install_path / "podman-compose.yml"
-                previous_services: dict[str, Any] = {}
-                if compose_path.exists():
-                    with compose_path.open("r") as existing_file:
-                        previous_compose = yaml.safe_load(existing_file) or {}
-                    previous_services = previous_compose.get("services", {})
+            ensure_admin_password(self.config)
+            self.config.setdefault(
+                "QBITTORRENT_LOCAL_ENABLED",
+                bool(self.config.get("QBITTORRENT_ENABLED"))
+                and self.config.get("QBITTORRENT_MODE") == "local",
+            )
 
-                # 1. Save .env file
-                env_content: str = ""
-                for k, v in self.config.items():
-                    val: str
-                    if k in ["VPN_PORT_FORWARDING", "PORT_FORWARDING"]:
-                        val = "on" if v else "off"
-                    elif k in ["MEDIA_DIRECTORY", "INSTALL_DIRECTORY"]:
-                        val = v.as_posix() if isinstance(v, Path) else v
-                    else:
-                        val = (
-                            ("true" if v else "false")
-                            if isinstance(v, bool)
-                            else str(v)
-                        )
-                    env_content += f"{k}={val}\n"
+            # --- Validate custom services on EVERY save path (wizard,
+            # dashboard toggle re-reading custom-services.yml, restore...).
+            custom_services = validate_custom_services(
+                self.custom_services,
+                install_directory=self.install_path,
+                media_directory=self.config.get("MEDIA_DIRECTORY"),
+            )
 
-                with open(self.install_path / ".env", "w") as f:
-                    f.write(env_content)
-                if self.is_linux:
-                    (self.install_path / ".env").chmod(0o600)
+            # --- Build compose fully in memory first.
+            template_path: Any = files("nyams.templates").joinpath(template_name)
+            with template_path.open("r") as f:
+                compose_data: dict[str, Any] = yaml.safe_load(f)
 
-                # 2. Modify and Save podman-compose.yml
-                template_path: Any = files("nyams.templates").joinpath(template_name)
-                compose_data: dict[str, Any]
-                with template_path.open("r") as f:
-                    compose_data = yaml.safe_load(f)
+            selected_media = (
+                self.config["MEDIA_SERVICE"]
+                if self.config.get("MEDIA_SERVER_ENABLED", True)
+                and self.config.get("MEDIA_SERVER_MODE", "local") == "local"
+                else None
+            )
+            for service in ["jellyfin", "emby", "plex", "silo"]:
+                if service != selected_media:
+                    compose_data["services"].pop(service, None)
 
-                selected_media = (
-                    self.config["MEDIA_SERVICE"]
-                    if self.config.get("MEDIA_SERVER_ENABLED", True)
-                    and self.config.get("MEDIA_SERVER_MODE", "local") == "local"
-                    else None
-                )
-                for service in ["jellyfin", "emby", "plex", "silo"]:
-                    if service != selected_media:
-                        compose_data["services"].pop(service, None)
+            mode_services = {
+                "sonarr": ("SONARR_ENABLED", "SONARR_MODE"),
+                "radarr": ("RADARR_ENABLED", "RADARR_MODE"),
+                "lidarr": ("LIDARR_ENABLED", "LIDARR_MODE"),
+                "bazarr": ("BAZARR_ENABLED", "BAZARR_MODE"),
+                "qbittorrent": ("QBITTORRENT_ENABLED", "QBITTORRENT_MODE"),
+                "sabnzbd": ("SABNZBD_ENABLED", "SABNZBD_MODE"),
+                "flaresolverr": ("FLARESOLVERR_ENABLED", "FLARESOLVERR_MODE"),
+            }
+            for service, (enabled_key, mode_key) in mode_services.items():
+                if not self.config.get(enabled_key, True) or self.config.get(mode_key, "local") == "external":
+                    compose_data["services"].pop(service, None)
 
-                mode_services = {
-                    "sonarr": ("SONARR_ENABLED", "SONARR_MODE"),
-                    "radarr": ("RADARR_ENABLED", "RADARR_MODE"),
-                    "lidarr": ("LIDARR_ENABLED", "LIDARR_MODE"),
-                    "bazarr": ("BAZARR_ENABLED", "BAZARR_MODE"),
-                    "qbittorrent": ("QBITTORRENT_ENABLED", "QBITTORRENT_MODE"),
-                    "sabnzbd": ("SABNZBD_ENABLED", "SABNZBD_MODE"),
-                    "flaresolverr": ("FLARESOLVERR_ENABLED", "FLARESOLVERR_MODE"),
-                }
-                for service, (enabled_key, mode_key) in mode_services.items():
-                    if not self.config.get(enabled_key, True) or self.config.get(mode_key, "local") == "external":
-                        compose_data["services"].pop(service, None)
+            if not self.config.get("WATCHTOWER_ENABLED", False):
+                compose_data["services"].pop("watchtower", None)
 
-                if not self.config.get("WATCHTOWER_ENABLED", True):
-                    compose_data["services"].pop("watchtower", None)
+            if not self.config.get("PROWLARR_ENABLED", True) or self.config.get("PROWLARR_MODE") == "external":
+                compose_data["services"].pop("prowlarr", None)
+            if self.config.get("PROWLARR_MODE") == "external":
+                compose_data["services"].pop("flaresolverr", None)
 
-                if not self.config.get("PROWLARR_ENABLED", True) or self.config["PROWLARR_MODE"] == "external":
-                    compose_data["services"].pop("prowlarr", None)
-                if self.config["PROWLARR_MODE"] == "external":
-                    compose_data["services"].pop("flaresolverr", None)
+            for service, enabled_key in (
+                ("seerr", "SEERR_ENABLED"),
+                ("unpackerr", "UNPACKERR_ENABLED"),
+                ("recyclarr", "RECYCLARR_ENABLED"),
+            ):
+                if not self.config.get(enabled_key, False):
+                    compose_data["services"].pop(service, None)
 
-                for service, enabled_key in (
-                    ("seerr", "SEERR_ENABLED"),
-                    ("unpackerr", "UNPACKERR_ENABLED"),
-                    ("recyclarr", "RECYCLARR_ENABLED"),
-                ):
-                    if not self.config.get(enabled_key, False):
-                        compose_data["services"].pop(service, None)
+            # Rootless PUID/PGID rewrite is all-or-none: every service that
+            # takes PUID/PGID (env list, env mapping, or `user:`) gets 0,
+            # which maps back to the unprivileged host user. Half-rewriting
+            # left Jellyfin/Prowlarr/Seerr writing root-owned bind mounts.
+            if self.is_linux and self._is_rootless_podman():
+                for service_config in compose_data["services"].values():
+                    if not isinstance(service_config, dict):
+                        continue
+                    environment = service_config.get("environment")
+                    if isinstance(environment, list):
+                        service_config["environment"] = [
+                            "PUID=0" if isinstance(i, str) and i.startswith("PUID=") else
+                            "PGID=0" if isinstance(i, str) and i.startswith("PGID=") else i
+                            for i in environment
+                        ]
+                    elif isinstance(environment, dict):
+                        for key in ("PUID", "PGID"):
+                            if key in environment:
+                                environment[key] = "0"
+                    user = service_config.get("user")
+                    if isinstance(user, str) and "${PUID}" in user:
+                        service_config["user"] = "0:0"
 
-                # In rootless Podman, the invoking host user is mapped to UID 0
-                # inside containers by default. LinuxServer images run their
-                # apps as `abc` using PUID/PGID, so mapping those to the host
-                # user's IDs makes shared bind mounts appear owned by root and
-                # unwritable by `abc`. PUID/PGID 0 maps back to the unprivileged
-                # host user in rootless Podman and keeps these media paths writable.
-                if self.is_linux:
-                    try:
-                        rootless_result = subprocess.run(
-                            ["podman", "info", "--format", "{{.Host.Security.Rootless}}"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        is_rootless_podman = (
-                            rootless_result.returncode == 0
-                            and rootless_result.stdout.strip().lower() == "true"
-                        )
-                    except FileNotFoundError:
-                        is_rootless_podman = False
-                    if is_rootless_podman:
-                        for service in (
-                            "sonarr", "radarr", "lidarr", "bazarr",
-                            "qbittorrent", "sabnzbd",
-                        ):
-                            service_config = compose_data["services"].get(service)
-                            environment = (
-                                service_config.get("environment", [])
-                                if service_config else []
-                            )
-                            if service_config and isinstance(environment, list):
-                                service_config["environment"] = [
-                                    "PUID=0" if item.startswith("PUID=") else
-                                    "PGID=0" if item.startswith("PGID=") else item
-                                    for item in environment
-                                ]
-
-                prowlarr_service = compose_data["services"].get("prowlarr")
-                if prowlarr_service:
-                    prowlarr_environment = prowlarr_service.get("environment", [])
+            prowlarr_service = compose_data["services"].get("prowlarr")
+            if prowlarr_service:
+                prowlarr_environment = prowlarr_service.get("environment", [])
+                if isinstance(prowlarr_environment, list):
                     for app in ("SONARR", "RADARR", "LIDARR"):
                         app_is_local = (
                             self.config.get(f"{app}_ENABLED", True)
                             and self.config.get(f"{app}_MODE", "local") == "local"
                         )
                         if not app_is_local:
-                            key_entry = f"{app}_API_KEY="
                             prowlarr_environment = [
-                                key_entry if item.startswith(f"{app}_API_KEY=") else item
+                                f"{app}_API_KEY=" if item.startswith(f"{app}_API_KEY=") else item
                                 for item in prowlarr_environment
                             ]
                     prowlarr_environment = [
@@ -751,146 +853,185 @@ class Installer:
                         for item in prowlarr_environment
                     ]
                     prowlarr_environment = [
-                        f"FLARESOLVERR_ENABLED={str(self.config.get('FLARESOLVERR_ENABLED', True)).lower()}"
+                        f"FLARESOLVERR_ENABLED={str(self.config.get('FLARESOLVERR_ENABLED', False)).lower()}"
                         if item.startswith("FLARESOLVERR_ENABLED=") else item
                         for item in prowlarr_environment
                     ]
                     prowlarr_service["environment"] = prowlarr_environment
 
-                for app in ("sonarr", "radarr", "lidarr"):
-                    app_service = compose_data["services"].get(app)
-                    if app_service:
-                        app_service.setdefault("environment", []).append(
+            for app in ("sonarr", "radarr", "lidarr"):
+                app_service = compose_data["services"].get(app)
+                if app_service:
+                    env_list = app_service.setdefault("environment", [])
+                    if isinstance(env_list, list):
+                        env_list.append(
                             f"QBITTORRENT_LOCAL_ENABLED={str(self.config['QBITTORRENT_LOCAL_ENABLED']).lower()}"
                         )
-                        if (
-                            self.config.get("QBITTORRENT_ENABLED")
-                            and self.config.get("QBITTORRENT_MODE") == "external"
-                        ):
-                            app_service.setdefault("volumes", []).append(
-                                f"{self.config['QBITTORRENT_EXTERNAL_LOCAL_PATH']}:/external-downloads"
-                            )
-
-                managed_services = {
-                    "jellyfin", "emby", "plex", "silo", "sonarr", "radarr", "lidarr",
-                    "bazarr", "qbittorrent", "sabnzbd", "prowlarr", "flaresolverr",
-                    "homepage", "watchtower", "gluetun", "seerr", "unpackerr", "recyclarr",
-                }
-                containers_to_remove = [
-                    previous_services[name].get("container_name", name)
-                    for name in previous_services
-                    if name in managed_services and name not in compose_data["services"]
-                ]
-
-                if not self.config["USE_VPN"] and "gluetun" in previous_services:
-                    containers_to_remove.append(
-                        previous_services["gluetun"].get("container_name", "gluetun")
-                    )
-
-                self.remove_managed_containers(containers_to_remove)
-
-                if self.config["USE_VPN"]:
-                    gluetun: dict[str, Any] | None = compose_data["services"].get(
-                        "gluetun"
-                    )
-                    if gluetun:
-                        if "ports" not in gluetun:
-                            gluetun["ports"] = []
-
-                        # Route qBittorrent
-                        qbit: dict[str, Any] | None = compose_data["services"].get(
-                            "qbittorrent"
+                    if (
+                        self.config.get("QBITTORRENT_ENABLED")
+                        and self.config.get("QBITTORRENT_MODE") == "external"
+                    ):
+                        app_service.setdefault("volumes", []).append(
+                            f"{self.config['QBITTORRENT_EXTERNAL_LOCAL_PATH']}:/external-downloads"
                         )
-                        if qbit:
-                            p: str
-                            for p in qbit.pop("ports", []):
+
+            if self.config.get("USE_VPN"):
+                gluetun: dict[str, Any] | None = compose_data["services"].get("gluetun")
+                if gluetun:
+                    gluetun.setdefault("ports", [])
+                    qbit: dict[str, Any] | None = compose_data["services"].get("qbittorrent")
+                    if qbit:
+                        for p in qbit.pop("ports", []):
+                            if p not in gluetun["ports"]:
+                                gluetun["ports"].append(p)
+                        qbit["network_mode"] = "service:gluetun"
+                        qbit.setdefault("depends_on", []).append("gluetun")
+                        route_services = ["sonarr", "radarr", "lidarr", "bazarr"]
+                        if self.config.get("PROWLARR_MODE") == "local":
+                            route_services.append("prowlarr")
+                        for s in route_services:
+                            svc = compose_data["services"].get(s)
+                            if svc is not None and isinstance(svc.get("environment"), list):
+                                svc["environment"].append("QBITTORRENT_HOST=gluetun")
+                    if self.config.get("USE_PROWLARR_VPN"):
+                        prowlarr = compose_data["services"].get("prowlarr")
+                        if prowlarr:
+                            for p in prowlarr.pop("ports", []):
                                 if p not in gluetun["ports"]:
                                     gluetun["ports"].append(p)
-                            qbit["network_mode"] = "service:gluetun"
-                            qbit.setdefault("depends_on", []).append("gluetun")
-                            s: str
-                            route_services = ["sonarr", "radarr", "lidarr", "bazarr"]
-                            if self.config["PROWLARR_MODE"] == "local":
-                                route_services.append("prowlarr")
-                            for s in route_services:
-                                if s in compose_data["services"]:
-                                    compose_data["services"][s].setdefault(
-                                        "environment", []
-                                    ).append("QBITTORRENT_HOST=gluetun")
+                            prowlarr["network_mode"] = "service:gluetun"
+                            prowlarr.setdefault("depends_on", []).append("gluetun")
+                            for s in ["sonarr", "radarr", "lidarr", "bazarr", "prowlarr"]:
+                                svc = compose_data["services"].get(s)
+                                if svc is not None and isinstance(svc.get("environment"), list):
+                                    svc["environment"].append("PROWLARR_HOST=gluetun")
+            else:
+                compose_data["services"].pop("gluetun", None)
 
-                        # Route Prowlarr
-                        if self.config["USE_PROWLARR_VPN"]:
-                            prowlarr: dict[str, Any] | None = compose_data[
-                                "services"
-                            ].get("prowlarr")
-                            if prowlarr:
-                                for p in prowlarr.pop("ports", []):
-                                    if p not in gluetun["ports"]:
-                                        gluetun["ports"].append(p)
-                                prowlarr["network_mode"] = "service:gluetun"
-                                prowlarr.setdefault("depends_on", []).append("gluetun")
-                                for s in ["sonarr", "radarr", "lidarr", "bazarr"]:
-                                    if s in compose_data["services"]:
-                                        compose_data["services"][s].setdefault(
-                                            "environment", []
-                                        ).append("PROWLARR_HOST=gluetun")
-                                prowlarr.setdefault("environment", []).append(
-                                    "PROWLARR_HOST=gluetun"
-                                )
+            disabled_custom_services = {
+                item.strip()
+                for item in str(self.config.get("CUSTOM_SERVICES_DISABLED", "")).split(",")
+                if item.strip()
+            }
+            for service_name, service_config in custom_services.items():
+                if service_name in compose_data["services"]:
+                    raise ValueError(f"Custom service name collides with NYAMS service: {service_name}")
+                if service_name not in disabled_custom_services:
+                    compose_data["services"][service_name] = service_config
+
+            # Watchtower scoping: label-enable only, NYAMS services only,
+            # never Gluetun (updating it strands netns dependents) and
+            # never Watchtower itself. Custom services are not labelled.
+            watchtower = compose_data["services"].get("watchtower")
+            if watchtower is not None:
+                wt_env = watchtower.get("environment") or []
+                if isinstance(wt_env, dict):
+                    wt_env["WATCHTOWER_LABEL_ENABLE"] = "true"
+                    watchtower["environment"] = wt_env
                 else:
-                    if "gluetun" in compose_data.get("services", {}):
-                        del compose_data["services"]["gluetun"]
+                    wt_env = [e for e in wt_env if not str(e).startswith("WATCHTOWER_LABEL_ENABLE=")]
+                    wt_env.append("WATCHTOWER_LABEL_ENABLE=true")
+                    watchtower["environment"] = wt_env
+                for name, svc in compose_data["services"].items():
+                    if name in ("watchtower", "gluetun") or name in custom_services:
+                        continue
+                    labels = svc.get("labels") or {}
+                    if isinstance(labels, list):
+                        labels = dict(
+                            x.split("=", 1) for x in labels if isinstance(x, str) and "=" in x
+                        )
+                    labels["com.centurylinklabs.watchtower.enable"] = "true"
+                    svc["labels"] = labels
 
-                disabled_custom_services = {
-                    item.strip()
-                    for item in str(self.config.get("CUSTOM_SERVICES_DISABLED", "")).split(",")
-                    if item.strip()
-                }
-                for service_name, service_config in self.custom_services.items():
-                    if service_name in compose_data["services"]:
-                        raise ValueError(f"Custom service name collides with NYAMS service: {service_name}")
-                    if service_name not in disabled_custom_services:
-                        compose_data["services"][service_name] = service_config
+            # Dedupe list-style environment entries (last wins).
+            for svc in compose_data["services"].values():
+                if isinstance(svc, dict) and isinstance(svc.get("environment"), list):
+                    seen: dict[str, str] = {}
+                    order: list[str] = []
+                    for item in svc["environment"]:
+                        if isinstance(item, str) and "=" in item:
+                            key = item.split("=", 1)[0]
+                            if key not in seen:
+                                order.append(key)
+                            seen[key] = item
+                        else:
+                            order.append(str(item))
+                            seen[str(item)] = item
+                    svc["environment"] = [seen[key] for key in order]
 
-                # 3. Add initialization scripts
-                scripts_dir: Any = files("nyams.templates").joinpath("scripts")
-                target_scripts_base: Path = self.install_path / "scripts"
-                target_scripts_base.mkdir(parents=True, exist_ok=True)
+            # Validate every container_name before touching anything.
+            for name, svc in compose_data["services"].items():
+                if isinstance(svc, dict) and svc.get("container_name") is not None:
+                    if not CONTAINER_NAME_RE.fullmatch(str(svc["container_name"])):
+                        raise ValueError(f"Invalid container_name for {name}: {svc['container_name']!r}")
 
-                for svc in [
-                    "sonarr",
-                    "radarr",
-                    "lidarr",
-                    *(["prowlarr"] if self.config["PROWLARR_MODE"] == "local" else []),
-                    "qbittorrent",
-                    "bazarr",
-                    self.config["MEDIA_SERVICE"],
-                ]:
-                    script_name: str = f"{svc}-init.sh"
-                    script_source: Any = scripts_dir.joinpath(script_name)
-                    if script_source.exists():
-                        target_script: Path = target_scripts_base / script_name
-                        with (
-                            script_source.open("r") as src,
-                            open(target_script, "w", newline="\n") as dst,
-                        ):
-                            dst.write(src.read())
-                        if self.is_linux:
-                            target_script.chmod(0o755)
+            managed_services = {
+                "jellyfin", "emby", "plex", "silo", "sonarr", "radarr", "lidarr",
+                "bazarr", "qbittorrent", "sabnzbd", "prowlarr", "flaresolverr",
+                "homepage", "watchtower", "gluetun", "seerr", "unpackerr", "recyclarr",
+            }
+            containers_to_remove = [
+                str(previous_services[name].get("container_name", name))
+                for name in previous_services
+                if name in managed_services
+                and name not in compose_data["services"]
+                and isinstance(previous_services[name], dict)
+            ]
+            if not self.config.get("USE_VPN") and "gluetun" in previous_services:
+                gluetun_prev = previous_services["gluetun"]
+                if isinstance(gluetun_prev, dict):
+                    containers_to_remove.append(str(gluetun_prev.get("container_name", "gluetun")))
 
-                with open(self.install_path / "podman-compose.yml", "w") as f:
-                    yaml.dump(compose_data, f, sort_keys=False)
+            # Render every file's content before writing any of them.
+            env_path = self.install_path / ".env"
+            existing_env = ""
+            if env_path.exists() and not env_path.is_symlink():
+                existing_env = env_path.read_text(encoding="utf-8", errors="replace")
+            env_content = _env_content(self.config, existing_env)  # may raise
+            compose_content = yaml.dump(compose_data, sort_keys=False)
 
-                custom_services_path = self.install_path / "custom-services.yml"
-                if self.custom_services_yaml:
-                    custom_services_path.write_text(self.custom_services_yaml, encoding="utf-8")
-                    if self.is_linux:
-                        custom_services_path.chmod(0o600)
-                elif custom_services_path.exists():
-                    custom_services_path.unlink()
+            scripts_dir: Any = files("nyams.templates").joinpath("scripts")
+            script_contents: dict[str, str] = {}
+            for svc in [
+                "sonarr", "radarr", "lidarr",
+                *(["prowlarr"] if self.config.get("PROWLARR_MODE") == "local" else []),
+                "qbittorrent", "bazarr", self.config.get("MEDIA_SERVICE", "jellyfin"),
+            ]:
+                script_name = f"{svc}-init.sh"
+                script_source: Any = scripts_dir.joinpath(script_name)
+                if script_source.exists():
+                    script_contents[script_name] = script_source.read_text(encoding="utf-8")
 
-            except Exception as e:
-                console.print(f"[red]Failed to generate configuration: {e}[/red]")
+            # --- All validation passed: write atomically, then remove
+            # obsolete containers (label-checked inside).
+            self.install_path.mkdir(parents=True, exist_ok=True)
+            if self.is_linux:
+                try:
+                    self.install_path.chmod(0o700)
+                except OSError:
+                    pass
+            _atomic_write(env_path, env_content, 0o600)
+            _atomic_write(compose_path, compose_content, 0o600)
+            for script_name, content in script_contents.items():
+                _atomic_write(self.install_path / "scripts" / script_name, content, 0o755)
+            custom_services_path = self.install_path / "custom-services.yml"
+            if self.custom_services_yaml:
+                _atomic_write(custom_services_path, self.custom_services_yaml, 0o600)
+            elif custom_services_path.exists() and not custom_services_path.is_symlink():
+                custom_services_path.unlink()
+
+            self.remove_managed_containers(containers_to_remove)
+
+    def _is_rootless_podman(self) -> bool:
+        try:
+            result = subprocess.run(
+                ["podman", "info", "--format", "{{.Host.Security.Rootless}}"],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0 and result.stdout.strip().lower() == "true"
+
 
     @staticmethod
     def remove_managed_containers(container_names: list[str]) -> None:
@@ -919,12 +1060,17 @@ class Installer:
             console.print("[yellow]Could not inspect existing NYAMS containers before reconfiguration.[/yellow]")
             return
 
-        managed_names = set(result.stdout.splitlines())
+        managed_names = {name.strip().lstrip("/") for name in result.stdout.splitlines()}
         for container_name in dict.fromkeys(container_names):
+            # Regex first (rejects "--all"-style flag injection), then the
+            # NYAMS project-label check above via managed_names.
+            if not CONTAINER_NAME_RE.fullmatch(str(container_name)):
+                console.print(f"[yellow]Skipping invalid container name {container_name!r}.[/yellow]")
+                continue
             if container_name not in managed_names:
                 continue
             removed = subprocess.run(
-                ["podman", "rm", "--force", container_name],
+                ["podman", "rm", "--force", "--", container_name],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -949,16 +1095,29 @@ class Installer:
             ]
             for subdir in media_subdirs:
                 target_path: Path = media_path / subdir
+                existed = target_path.exists()
                 target_path.mkdir(parents=True, exist_ok=True)
-                if self.is_linux:
+                if self.is_linux and not existed:
+                    # Only chmod directories we created; never stomp a
+                    # pre-existing user directory's permissions.
                     try:
-                        os.chmod(target_path, 0o777)
+                        os.chmod(target_path, 0o755)
                     except PermissionError:
                         pass
 
             # Config directories
+            if self.is_linux:
+                try:
+                    self.install_path.chmod(0o700)
+                except OSError:
+                    pass
             config_path: Path = self.install_path / "config"
             config_path.mkdir(parents=True, exist_ok=True)
+            if self.is_linux:
+                try:
+                    config_path.chmod(0o700)
+                except OSError:
+                    pass
 
             with open(self.install_path / "podman-compose.yml", "r") as f:
                 compose_data: dict[str, Any] = yaml.safe_load(f)
@@ -968,7 +1127,7 @@ class Installer:
                 service_config_path.mkdir(parents=True, exist_ok=True)
                 if self.is_linux:
                     try:
-                        os.chmod(service_config_path, 0o777)
+                        os.chmod(service_config_path, 0o700)
                     except PermissionError:
                         pass
 

@@ -22,11 +22,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import yaml
 
-from .config import INSTALL_PATH, settings
+from .config import INSTALL_PATH, load_config, settings
 from .containers import compose_command, get_compose_env, get_install_path
-from .install import Installer
+from .install import WATCHTOWER_WARNING, Installer
 from .integrations import configure_external_qbittorrent, register_external_prowlarr
-from .wizard import SECRET_FIELDS, _render_page, _secret_status, _validate_submission
+from .wizard import CONTAINER_NAME_RE, SECRET_FIELDS, _render_page, _secret_status, _validate_submission
 
 
 SERVICE_INFO = {
@@ -53,6 +53,38 @@ _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
 _config_lock = threading.RLock()
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nyams-job")
+
+
+def _token_expired(expires_at: float | None, now: float | None = None) -> bool:
+    """Dashboard links expire; relaunching rotates the token."""
+    if expires_at is None:
+        return False
+    return (time.time() if now is None else now) >= expires_at
+
+
+def _managed_container_names(service: str) -> set[str]:
+    """Container names for `service` carrying the NYAMS project label."""
+    result = _run([
+        "podman", "ps", "-a",
+        "--filter", "label=io.podman.compose.project=nyams",
+        "--filter", f"label=io.podman.compose.service={service}",
+        "--format", "json",
+    ])
+    if result.returncode:
+        raise RuntimeError(result.stderr or "Could not inspect NYAMS containers.")
+    names: set[str] = set()
+    for container in _json_lines(result.stdout):
+        labels = container.get("Labels") or {}
+        if not isinstance(labels, dict):
+            continue
+        label = labels.get("io.podman.compose.service") or labels.get("com.docker.compose.service")
+        if label != service:
+            continue
+        raw = container.get("Names") or container.get("NamesStr") or []
+        name = raw[0] if isinstance(raw, list) and raw else str(raw).lstrip("/")
+        if name:
+            names.add(str(name).lstrip("/"))
+    return names
 
 
 def _load_compose() -> dict[str, Any]:
@@ -309,7 +341,7 @@ def _snapshot() -> dict[str, Any]:
             mode = "local"
             external_url = ""
         elif name in SERVICE_INFO:
-            enabled = bool(settings.get(enabled_key, name not in {"seerr", "unpackerr", "recyclarr", "flaresolverr", "gluetun"}))
+            enabled = bool(settings.get(enabled_key, name not in {"seerr", "unpackerr", "recyclarr", "flaresolverr", "gluetun", "watchtower"}))
             mode = settings.get(f"{name.upper()}_MODE", "local")
             external_url = settings.get(f"{name.upper()}_EXTERNAL_URL", "")
         else:
@@ -356,9 +388,18 @@ def _snapshot() -> dict[str, Any]:
         })
     running_local = [
         service for service in services
-        if service["configured"]
+        if service["enabled"]
+        and service["configured"]
         and service["mode"] == "local"
         and str(service["state"]).casefold() == "running"
+    ]
+    local_enabled = [
+        service for service in services
+        if service["enabled"] and service["mode"] == "local"
+    ]
+    stopped_local = [
+        service for service in local_enabled
+        if not (service["configured"] and str(service["state"]).casefold() == "running")
     ]
     cpu_samples = [item["cpuPercent"] for item in running_local]
     memory_samples = [item["memoryBytes"] for item in running_local]
@@ -375,9 +416,16 @@ def _snapshot() -> dict[str, Any]:
         "services": services,
         "summary": {
             "total": len([x for x in services if x["enabled"]]),
-            "running": sum(x["state"] == "running" for x in services),
-            "stopped": sum(x["enabled"] and x["mode"] == "local" and x["state"] != "running" for x in services),
+            # Only enabled, configured, local services count as running;
+            # external services are never health-checked here, and a
+            # disabled-but-running container must not inflate health.
+            "running": len(running_local),
+            "stopped": len(stopped_local),
+            "needsAttention": len(stopped_local),
+            "local": len(local_enabled),
             "external": sum(x["enabled"] and x["mode"] == "external" for x in services),
+            # Honest health: zero local services is not "all running".
+            "healthy": bool(local_enabled) and not stopped_local and not result.returncode,
         },
         "jobs": _recent_jobs(),
         "resources": {
@@ -450,8 +498,10 @@ def _service_command(service: str, action: str, confirmation: str = "", job_id: 
     available = compose.get("services", {})
     if service not in available:
         raise ValueError("That service is not part of the current NYAMS Compose project.")
-    config = available[service]
+    config = available[service] if isinstance(available[service], dict) else {}
     container_name = str(config.get("container_name", service))
+    if not CONTAINER_NAME_RE.fullmatch(container_name):
+        raise ValueError("That service has an invalid container name; refusing to act on it.")
     allowed = {"start", "stop", "restart", "pause", "resume", "update", "remove", "destroy"}
     if action not in allowed:
         raise ValueError("Unsupported service action.")
@@ -462,7 +512,10 @@ def _service_command(service: str, action: str, confirmation: str = "", job_id: 
         if confirmation != service:
             raise ValueError(f"Type {service} to confirm deleting this service's stored configuration.")
         _toggle_service(service, False, job_id)
-        result = run(["podman", "rm", "--force", container_name], timeout=45)
+        if container_name in _managed_container_names(service):
+            result = run(["podman", "rm", "--force", "--", container_name], timeout=45)
+        else:
+            result = subprocess.CompletedProcess([], 0, "Container already removed or not NYAMS-managed.", "")
         # Delete only service-specific config directories within NYAMS's config tree.
         install_dir = get_install_path().resolve()
         removed: list[str] = []
@@ -499,7 +552,11 @@ def _service_command(service: str, action: str, confirmation: str = "", job_id: 
         result = run(compose_command("rm", "--stop", "--force", service), timeout=120)
     else:
         verb = "pause" if action == "pause" else "unpause"
-        result = run(["podman", verb, container_name], timeout=60)
+        if container_name not in _managed_container_names(service):
+            raise RuntimeError(
+                f"{container_name} is not a NYAMS-managed container for {service}; refusing to {verb} it."
+            )
+        result = run(["podman", verb, "--", container_name], timeout=60)
     if result.returncode:
         raise RuntimeError(result.stderr or result.stdout or f"{action} failed")
     return (result.stdout + result.stderr).strip() or f"{service} {action} completed."
@@ -545,9 +602,9 @@ def _remove_managed_custom_container(service: str, job_id: str = "") -> str:
             continue
         names = container.get("Names") or container.get("NamesStr") or []
         name = names[0] if isinstance(names, list) and names else str(names).lstrip("/")
-        if not name:
+        if not name or not CONTAINER_NAME_RE.fullmatch(str(name)):
             continue
-        result = run(["podman", "rm", "--force", str(name)], timeout=60)
+        result = run(["podman", "rm", "--force", "--", str(name)], timeout=60)
         if result.returncode:
             raise RuntimeError(result.stderr or result.stdout or f"Could not remove {service}.")
         removed.append(str(name))
@@ -556,7 +613,15 @@ def _remove_managed_custom_container(service: str, job_id: str = "") -> str:
 
 def _toggle_service(service: str, enabled: bool, job_id: str = "") -> str:
     with _config_lock:
-        return _toggle_service_locked(service, enabled, job_id)
+        snapshot = dict(settings)
+        try:
+            return _toggle_service_locked(service, enabled, job_id)
+        except Exception:
+            # A failed save/validation must not leave in-memory settings
+            # diverged from what is on disk.
+            settings.clear()
+            settings.update(snapshot)
+            raise
 
 
 def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str:
@@ -631,10 +696,18 @@ def _toggle_service_locked(service: str, enabled: bool, job_id: str = "") -> str
     installer.create_directories()
     settings.update(installer.config)
     apply_note = _apply_saved_compose(job_id)
-    return "\n".join(note for note in (operation_note, apply_note) if note)
+    notes = [operation_note, apply_note]
+    if service == "watchtower" and enabled:
+        notes.append(WATCHTOWER_WARNING)
+    return "\n".join(note for note in notes if note)
 
 
 def _safe_initial() -> tuple[dict[str, Any], dict[str, bool]]:
+    env_file = get_install_path() / ".env"
+    if env_file.exists() and not env_file.is_symlink():
+        # Disk is the truth; a long-running dashboard must not render or
+        # re-save stale in-memory values over newer ones.
+        settings.update(load_config(env_file=env_file))
     initial = dict(settings)
     custom = get_install_path() / "custom-services.yml"
     if custom.exists():
@@ -653,17 +726,29 @@ def _setup_page(csrf: str, nonce: str, return_url: str) -> str:
     return _render_page(template, initial, saved, csrf, nonce, return_url)
 
 
-def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
-    """Serve the NYAMS management UI on this machine and its LAN."""
-    get_install_path().mkdir(parents=True, exist_ok=True)
+def serve_dashboard(port: int = 8765, open_browser: bool = True, host: str = "127.0.0.1") -> None:
+    """Serve the NYAMS management UI. Loopback by default; LAN is opt-in
+    via `host=` or the NYAMS_DASHBOARD_HOST setting (plaintext HTTP)."""
+    install_dir = get_install_path()
+    install_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        install_dir.chmod(0o700)
+    except OSError:
+        pass
+    if host == "127.0.0.1":
+        host = str(settings.get("NYAMS_DASHBOARD_HOST") or "127.0.0.1")
     token = secrets.token_urlsafe(24)
+    try:
+        ttl_hours = float(settings.get("NYAMS_DASHBOARD_TOKEN_TTL_HOURS", 24))
+    except (TypeError, ValueError):
+        ttl_hours = 24.0
+    token_expires_at = time.time() + ttl_hours * 3600 if ttl_hours > 0 else None
     csrf = secrets.token_urlsafe(24)
     nonce = secrets.token_urlsafe(18)
     html_page = files("nyams.templates").joinpath("dashboard.html").read_text(encoding="utf-8")
     dashboard = html_page.replace("{{TOKEN}}", token).replace("{{CSRF}}", csrf).replace("{{NONCE}}", nonce)
     route = f"/{token}"
     setup_route = f"{route}/configure/{csrf}"
-    setup = _setup_page(csrf, nonce, route)
     class LocalServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
@@ -690,6 +775,8 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
             self.send_body(code, json.dumps(data, separators=(",", ":")).encode())
 
         def path_ok(self, path: str) -> bool:
+            if _token_expired(token_expires_at):
+                return False
             host = self.headers.get("Host", "")
             return host in self.server.allowed_hosts and (path == route or path.startswith(route + "/"))
 
@@ -710,7 +797,9 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
             if path == route:
                 self.send_body(200, dashboard.encode(), "text/html; charset=utf-8")
             elif path == setup_route:
-                self.send_body(200, setup.encode(), "text/html; charset=utf-8")
+                # Render per request so Configuration never shows stale
+                # values or secret status from dashboard startup.
+                self.send_body(200, _setup_page(csrf, nonce, route).encode(), "text/html; charset=utf-8")
             elif path == route + "/api/state":
                 self.send_json(200, _snapshot())
             elif path.startswith(route + "/api/jobs/"):
@@ -761,7 +850,7 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
                     with _config_lock:
                         installer = Installer()
                         installer.apply_wizard_config(result or {})
-                        if installer.config.get("WATCHTOWER_ENABLED", True):
+                        if installer.config.get("WATCHTOWER_ENABLED", False):
                             installer.enable_podman_socket()
                         installer.save_files()
                         installer.create_directories()
@@ -813,10 +902,10 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
                 self.send_json(404, {"error": "Not found."})
 
     try:
-        server = LocalServer(("0.0.0.0", port), Handler)
+        server = LocalServer((host, port), Handler)
     except OSError as exc:
         if port != 0:
-            server = LocalServer(("0.0.0.0", 0), Handler)
+            server = LocalServer((host, 0), Handler)
         else:
             raise exc
     server.token = token  # type: ignore[attr-defined]
@@ -825,13 +914,16 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
     server.route = route  # type: ignore[attr-defined]
     server.setup_route = setup_route  # type: ignore[attr-defined]
     server.dashboard = dashboard  # type: ignore[attr-defined]
-    server.setup_page = setup  # type: ignore[attr-defined]
+    server.token_expires_at = token_expires_at  # type: ignore[attr-defined]
+    server.host = host  # type: ignore[attr-defined]
     server.origin = f"http://127.0.0.1:{server.server_address[1]}"  # type: ignore[attr-defined]
     server.allowed_hosts = {  # type: ignore[attr-defined]
         f"127.0.0.1:{server.server_address[1]}",
         f"localhost:{server.server_address[1]}",
     }
-    lan_address = _lan_ipv4()
+    lan_address = _lan_ipv4() if host == "0.0.0.0" else ""
+    if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        server.allowed_hosts.add(f"{host}:{server.server_address[1]}")  # type: ignore[attr-defined]
     if lan_address:
         server.allowed_hosts.add(f"{lan_address}:{server.server_address[1]}")  # type: ignore[attr-defined]
 
@@ -841,7 +933,7 @@ def serve_dashboard(port: int = 8765, open_browser: bool = True) -> None:
         url = f"{server.origin}{route}"
         print(f"NYAMS dashboard: {url}")
         if lan_address:
-            print(f"NYAMS dashboard on your LAN: http://{lan_address}:{server.server_address[1]}{route}")
+            print(f"NYAMS dashboard on your LAN (plaintext HTTP, token link is full admin): http://{lan_address}:{server.server_address[1]}{route}")
         if open_browser:
             webbrowser.open(url, new=1, autoraise=True)
         try:

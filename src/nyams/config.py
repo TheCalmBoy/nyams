@@ -9,6 +9,23 @@ OS: str = platform.system().lower()
 IS_LINUX: bool = OS == "linux"
 IS_WINDOWS: bool = OS == "windows"
 
+def detect_timezone(localtime_path: Path | None = None) -> str:
+    """Best-effort IANA timezone: $TZ, then /etc/localtime symlink, else UTC."""
+    env_tz = os.environ.get("TZ", "").strip().lstrip(":")
+    if env_tz and all(c.isalnum() or c in "_/+-" for c in env_tz):
+        return env_tz
+    try:
+        target = os.readlink(localtime_path or Path("/etc/localtime"))
+    except OSError:
+        return "UTC"
+    marker = "zoneinfo/"
+    if marker in target:
+        zone = target.split(marker, 1)[1].strip("/")
+        if zone and ".." not in zone:
+            return zone
+    return "UTC"
+
+
 # --- 2. BASE PATHS ---
 INSTALL_PATH: Path = (
     Path.home() / ".config" / "nyams"
@@ -20,7 +37,7 @@ INSTALL_PATH: Path = (
 DEFAULTS: dict[str, Any] = {
     "PUID": os.getuid() if IS_LINUX else 1000,
     "PGID": os.getgid() if IS_LINUX else 1000,
-    "TZ": "UTC",
+    "TZ": detect_timezone(),
     "MEDIA_DIRECTORY": (
         Path.home() / "media" / "nyams"
         if IS_LINUX
@@ -68,7 +85,7 @@ DEFAULTS: dict[str, Any] = {
     "FLARESOLVERR_MODE": "local",
     "FLARESOLVERR_ENABLED": False,
     "FLARESOLVERR_EXTERNAL_URL": "",
-    "WATCHTOWER_ENABLED": True,
+    "WATCHTOWER_ENABLED": False,  # opt-in: holds the Podman socket
     "SEERR_ENABLED": False,
     "UNPACKERR_ENABLED": False,
     "RECYCLARR_ENABLED": False,
@@ -91,13 +108,20 @@ DEFAULTS: dict[str, Any] = {
     "PROWLARR_API_KEY": "",
     "BAZARR_API_KEY": "",
     "LIDARR_API_KEY": "",
+    # Random per-install admin password, generated on first save and
+    # persisted in .env; init scripts consume it (never "changeme").
+    "NYAMS_ADMIN_USERNAME": "admin",
+    "NYAMS_ADMIN_PASSWORD": "",
+    # Dashboard binds loopback unless explicitly opted into LAN.
+    "NYAMS_DASHBOARD_HOST": "127.0.0.1",
+    "NYAMS_DASHBOARD_TOKEN_TTL_HOURS": 24,
 }
 
 
-def load_config() -> dict[str, Any]:
+def load_config(env_file: Path | None = None) -> dict[str, Any]:
     """Load configuration from .env file and apply type casting."""
     config: dict[str, Any] = DEFAULTS.copy()
-    env_file: Path = INSTALL_PATH / ".env"
+    env_file = env_file or INSTALL_PATH / ".env"
 
     if not env_file.exists():
         return config
@@ -108,9 +132,12 @@ def load_config() -> dict[str, Any]:
             if value is None:
                 continue
 
+            # .env writer doubles "$" so podman-compose interpolation
+            # yields a literal "$" in containers; undo that here.
+            value = value.replace("$$", "$")
             if key in config:
                 # Type Casting
-                if key in ["PUID", "PGID"]:
+                if key in ["PUID", "PGID", "NYAMS_DASHBOARD_TOKEN_TTL_HOURS"]:
                     try:
                         config[key] = int(value)
                     except ValueError:
