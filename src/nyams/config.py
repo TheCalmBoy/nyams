@@ -2,6 +2,7 @@ import os
 import platform
 from pathlib import Path
 from typing import Any
+
 from dotenv import dotenv_values
 
 # --- 1. SYSTEM DETECTION ---
@@ -91,6 +92,8 @@ DEFAULTS: dict[str, Any] = {
     "RECYCLARR_ENABLED": False,
     "RECYCLARR_API_KEY": "",
     "CUSTOM_SERVICES_DISABLED": "",
+    # service=image,... pins applied to generated Compose (see images.py).
+    "NYAMS_IMAGE_OVERRIDES": "",
     "INSTALL_DIRECTORY": INSTALL_PATH,
     "VPN_SERVICE": "",
     "VPN_TYPE": "openvpn",
@@ -173,6 +176,11 @@ def load_config(env_file: Path | None = None) -> dict[str, Any]:
         # If loading fails, we fallback to defaults silently
         pass
 
+    # Process environment wins for image pins, so a deterministic deploy
+    # can pin without editing the protected .env file.
+    env_overrides = os.environ.get("NYAMS_IMAGE_OVERRIDES")
+    if env_overrides is not None:
+        config["NYAMS_IMAGE_OVERRIDES"] = env_overrides
     return config
 
 

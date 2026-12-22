@@ -25,7 +25,6 @@ from nyams import management as mgmt  # noqa: E402
 from nyams import wizard as wizard_mod  # noqa: E402
 from nyams.install import Installer  # noqa: E402
 
-
 # ---------------------------------------------------------------- helpers
 
 def make_installer(tmp_path, monkeypatch, *, rootless=True, ps_names=""):
@@ -381,7 +380,8 @@ def test_dashboard_binds_loopback_by_default():
 
 def test_dashboard_no_token_url():
     # Fixed port + password login; the random-token URL is gone.
-    assert not hasattr(mgmt, "_token_expired")
+    import inspect as _inspect
+    assert _inspect.signature(mgmt.serve_dashboard).parameters["port"].default is None
 
 
 def _snapshot_fixture(monkeypatch, tmp_path, containers, settings_extra=None):
@@ -493,3 +493,25 @@ def test_toggle_revalidates_tampered_custom_file_and_restores_settings(tmp_path,
     with pytest.raises(ValueError):
         mgmt._toggle_service("sonarr", False)
     assert settings["SONARR_ENABLED"] is True  # rolled back
+
+
+def test_no_dead_cli_installer():
+    """Setup lives in the dashboard; the old CLI installer chain is gone.
+
+    Regression guard: Installer.run() had no caller, and it was the only
+    path to the Podman/WSL/machine auto-install prompts the README used
+    to claim. Do not re-add them without wiring a real entry point.
+    """
+    for name in (
+        "run",
+        "install_podman",
+        "check_windows_virtualization",
+        "ensure_podman_machine",
+        "check_dependencies",
+        "get_user_info",
+    ):
+        assert not hasattr(Installer, name), name
+    # The live surface management.py actually uses stays.
+    for name in ("apply_wizard_config", "save_files", "create_directories",
+                 "enable_podman_socket", "remove_managed_containers"):
+        assert hasattr(Installer, name), name
