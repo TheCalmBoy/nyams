@@ -1,11 +1,14 @@
 """Dashboard: fixed port, password login, no token URL, layout regression."""
 import http.client
 import json
+import sys
 import threading
 import urllib.parse
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from nyams import management as mgmt
 
