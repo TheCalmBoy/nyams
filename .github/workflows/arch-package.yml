@@ -5,49 +5,98 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Least privilege: only the release job writes (to publish the asset).
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  arch-package:
+  # Runs in parallel with arch-package; release needs both.
+  rust-checks:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm --needed git base-devel python python-build python-installer python-hatchling python-wheel python-pytest python-dotenv python-yaml python-requests python-rich python-typer
+        run: pacman -Syu --noconfirm --needed git rust cargo clippy
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - name: Check tag matches pyproject version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Check tag, Cargo.toml and PKGBUILD versions agree
         run: |
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != pyproject version $version"; exit 1; }
+          cargo_version=$(awk '/^\[workspace\.package\]/{f=1} f && /^version[[:space:]]*=/{gsub(/[" ]/,"",$3); print $3; exit}' Cargo.toml)
+          pkgbuild_version=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          echo "Cargo.toml=$cargo_version PKGBUILD=$pkgbuild_version ref=$GITHUB_REF_NAME"
+          test -n "$cargo_version" || { echo "no [workspace.package] version in Cargo.toml"; exit 1; }
+          test "$cargo_version" = "$pkgbuild_version" || { echo "Cargo.toml $cargo_version != PKGBUILD $pkgbuild_version"; exit 1; }
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "v$cargo_version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $cargo_version"; exit 1; }
+          fi
+
+      # --locked everywhere: a missing/stale committed Cargo.lock fails
+      # CI instead of silently floating dependencies into a release.
+      - name: Cargo check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Cargo test
+        run: cargo test --locked --workspace
+
+      - name: Cargo release build
+        run: |
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cargo build --locked --release --package nyams --bin nyams
+          ./target/release/nyams --version
+          ls -l target/release/nyams
+
+  arch-package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git base-devel rust cargo
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Build package
         run: |
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          version=$(awk '/^\[workspace\.package\]/{f=1} f && /^version[[:space:]]*=/{gsub(/[" ]/,"",$3); print $3; exit}' Cargo.toml)
+          test -n "$version" || { echo "no [workspace.package] version in Cargo.toml"; exit 1; }
           mkdir -p /tmp/build
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           # Reproducible build: pin every embedded timestamp to the
-          # commit being packaged. makepkg and hatchling both honor
-          # SOURCE_DATE_EPOCH; gzip -n keeps name/timestamp out of the
-          # source tarball header (git archive already uses commit time
-          # for member mtimes).
+          # commit being packaged. makepkg honors SOURCE_DATE_EPOCH;
+          # gzip -n keeps name/timestamp out of the source tarball
+          # header (git archive already uses commit time for mtimes).
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
           git archive --format=tar --prefix="nyams-$version/" HEAD | gzip -n -9 > "/tmp/build/nyams-$version.tar.gz"
-          cp packaging/arch/PKGBUILD /tmp/build/
+          cp packaging/arch/PKGBUILD packaging/arch/nyams-dashboard.service /tmp/build/
           useradd --create-home builder
           chown -R builder:builder /tmp/build
+          # makepkg runs prepare/build/check/package: cargo fetch
+          # --locked, cargo build --locked --release (thin LTO),
+          # cargo test --locked --release --workspace.
           runuser -u builder -- env SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" bash -c 'cd /tmp/build && makepkg --nodeps --noconfirm --cleanbuild'
           cd /tmp/build
-          sha256sum nyams-*.pkg.tar.zst > SHA256SUMS
-          ls -l nyams-*.pkg.tar.zst SHA256SUMS
-          pacman -Qip nyams-*.pkg.tar.zst
-          pacman -Qlp nyams-*.pkg.tar.zst
+          # Exact asset name for this release (0.2.0-1, x86_64): a
+          # version/arch drift must fail here, not publish a surprise.
+          asset="nyams-$version-1-x86_64.pkg.tar.zst"
+          test -f "$asset" || { echo "expected asset $asset, found:"; ls -l nyams-*.pkg.tar.zst; exit 1; }
+          sha256sum "$asset" > SHA256SUMS
+          ls -l "$asset" SHA256SUMS
+          cat SHA256SUMS
+          pacman -Qip "$asset"
+          pacman -Qlp "$asset"
+          size=$(stat -c%s "$asset")
+          echo "package size: $size bytes"
+          if [ "$size" -gt 6291456 ]; then
+            echo "::warning::package is over the 6MiB budget ($size bytes)"
+          fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -67,18 +116,53 @@ jobs:
           name: nyams-arch-package
       - name: Install only declared depends and smoke dashboard
         run: |
+          set -eu
+          ls -l nyams-*-x86_64.pkg.tar.zst SHA256SUMS
+          sha256sum -c SHA256SUMS
           pacman -Syu --noconfirm
-          pacman -U --noconfirm nyams-*.pkg.tar.zst
-          ! pacman -Q python-pytest python-build python-hatchling
-          nyams --help
-          python -c "from rich.console import Console; Console(emoji=False).print('[green]ok[/green]')"
-          python -c "import pkgutil, nyams, importlib; [importlib.import_module(m.name) for m in pkgutil.walk_packages(nyams.__path__, 'nyams.')]"
-          ls /usr/lib/python3*/site-packages/nyams/templates/dashboard.html
+          pacman -U --noconfirm nyams-*-x86_64.pkg.tar.zst
+          # The Rust package must stand alone: no Python, no toolchain.
+          # (Per-package: `! pacman -Q a b c` would mask a present
+          # package behind the missing ones' error exit.)
+          for p in python cargo rust clippy; do
+            if pacman -Q "$p" > /dev/null 2>&1; then
+              echo "$p unexpectedly installed in clean install"
+              exit 1
+            fi
+          done
+          nyams --version
+          nyams --help > /dev/null
+          ldd /usr/bin/nyams
+          test -f /usr/share/licenses/nyams/LICENSE
+          grep -q '^complete -c nyams' /usr/share/fish/vendor_completions.d/nyams.fish
+          grep -q '^ExecStart=/usr/bin/nyams dashboard --no-browser' /usr/lib/systemd/user/nyams-dashboard.service
           useradd -m tester
-          runuser -u tester -- bash -c 'mkdir -p ~/.config/nyams && printf "NYAMS_ADMIN_PASSWORD=testpass\n" > ~/.config/nyams/.env && chmod 600 ~/.config/nyams/.env && timeout 5 nyams dashboard --no-browser --port 18765 & sleep 2; curl -sf http://127.0.0.1:18765/login | grep -qi NYAMS'
+          runuser -u tester -- bash -c '
+            set -eu
+            mkdir -p ~/.config/nyams
+            printf "NYAMS_ADMIN_PASSWORD=ci-test-password-123\n" > ~/.config/nyams/.env
+            chmod 600 ~/.config/nyams/.env
+            nyams dashboard --no-browser --port 18765 > /tmp/nyams-dashboard.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            ok=0
+            for i in $(seq 1 50); do
+              if curl -sf http://127.0.0.1:18765/login -o /tmp/nyams-login.html; then ok=1; break; fi
+              kill -0 $pid 2>/dev/null || break
+              sleep 0.2
+            done
+            if [ "$ok" != 1 ] || ! grep -qi nyams /tmp/nyams-login.html; then
+              echo "dashboard login smoke failed; dashboard log:"
+              cat /tmp/nyams-dashboard.log || true
+              echo "login page (if any):"
+              cat /tmp/nyams-login.html || true
+              exit 1
+            fi
+            echo "dashboard login page OK"
+          '
 
   release:
-    needs: [arch-package, clean-install]
+    needs: [rust-checks, arch-package, clean-install]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -90,5 +174,5 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            nyams-*.pkg.tar.zst
+            nyams-*-x86_64.pkg.tar.zst
             SHA256SUMS

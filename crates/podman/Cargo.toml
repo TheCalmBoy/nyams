@@ -1,0 +1,12 @@
+[package]
+name = "nyams-podman"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+description = "NYAMS Podman subprocess management (std::process::Command only, zero dependencies)"
+license = "MIT"
+
+# Deliberately zero dependencies: std Command + a small JSON reader for
+# `podman ps/stats --format json`. Drop src/podman.rs into the main crate
+# as a module, or depend on this crate as-is.
+

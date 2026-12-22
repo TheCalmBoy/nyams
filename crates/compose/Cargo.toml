@@ -1,0 +1,11 @@
+[package]
+name = "nyams-compose"
+version.workspace = true
+edition.workspace = true
+description = "Nyams compose generation: typed catalog, deterministic YAML, validation before write"
+license = "MIT"
+
+# Zero dependencies by design: hand-rolled deterministic YAML emitter.
+# serde_yaml would pull a parser we never need (we only emit) and its
+# formatting is not byte-stable across versions. Emitting is ~120 lines.
+

@@ -1,0 +1,10 @@
+[package]
+name = "nyams-dashboard"
+version.workspace = true
+edition.workspace = true
+description = "std-only bounded thread-per-connection dashboard HTTP server prototype for nyams (login/session/rate-limit)"
+license = "MIT"
+
+# Zero dependencies by design: parser is the security boundary, we own it.
+[dependencies]
+

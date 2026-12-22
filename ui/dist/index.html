@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0f1420">
+<title>Nyams · Overview</title>
+<script>try{var t=localStorage.getItem("nyams-theme");if(t)document.documentElement.dataset.theme=t;
+else if(matchMedia("(prefers-color-scheme: light)").matches)document.documentElement.dataset.theme="light";}catch(e){}</script>
+<style>
+:root{color-scheme:dark;--bg:#0b0f17;--bg2:#0e1420;--surface:#131b29;--surface2:#182338;--rule:#26334d;--text:#eef2fa;--muted:#9fb0c9;--accent:#7ea6ff;--accent-bg:#2b4fae;--on-accent:#fff;--green:#5fd598;--amber:#f2c879;--red:#ff9d94;--danger-bg:#4a2326;--radius:14px;font-family:ui-sans-serif,system-ui,"Segoe UI",sans-serif}
+html[data-theme="light"]{color-scheme:light;--bg:#eef1f6;--bg2:#e6ebf3;--surface:#fff;--surface2:#eef2f8;--rule:#c9d4e4;--text:#172338;--muted:#4c5d76;--accent:#2450b8;--accent-bg:#2450b8;--green:#14663f;--amber:#7a4d00;--red:#9c2b2b;--danger-bg:#fdeceb}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(1100px 520px at 78% -10%,#1c2c52 0,transparent 60%),var(--bg);color:var(--text);line-height:1.45}
+html[data-theme="light"] body{background:var(--bg)}
+a{color:var(--accent)}button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+.skip{position:absolute;left:-999px;top:0;background:var(--surface);padding:10px 14px;z-index:40}.skip:focus{left:8px;top:8px}
+/* ---- shell: sidebar + content (desktop-first) ---- */
+.shell{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
+aside.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px;padding:22px 16px;border-right:1px solid var(--rule);background:color-mix(in srgb,var(--bg2) 88%,transparent);backdrop-filter:blur(8px)}
+.brand{font-weight:850;letter-spacing:.08em;font-size:20px;padding:2px 10px 4px}.brand small{display:block;font-weight:450;letter-spacing:0;color:var(--muted);font-size:12.5px;margin-top:2px}
+.brand .mark{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#3b6fe0,#7ea6ff);color:#fff;margin-right:9px;vertical-align:-8px;font-size:16px}
+nav{display:grid;gap:4px;margin-top:20px}nav a{min-height:44px;display:flex;align-items:center;gap:11px;padding:9px 12px;color:var(--muted);text-decoration:none;border-radius:10px;font-weight:550}
+nav a svg{width:18px;height:18px;flex:none}nav a:hover{color:var(--text);background:var(--surface2)}
+nav a[aria-current="page"]{color:var(--text);background:var(--surface2);box-shadow:inset 3px 0 0 var(--accent)}
+.badge{margin-left:auto;font-variant-numeric:tabular-nums;background:var(--surface2);border:1px solid var(--rule);border-radius:99px;padding:0 8px;font-size:12px}
+.badge.warn{color:#14100a;background:var(--amber);border-color:var(--amber);font-weight:750}
+.side-foot{margin-top:auto;display:grid;gap:10px}
+.side-status{border:1px solid var(--rule);border-radius:12px;padding:12px;background:var(--surface);font-size:13px;color:var(--muted)}
+.side-status strong{color:var(--text);display:block;font-size:14px}
+.side-actions{display:flex;gap:8px}.side-actions .btn{flex:1;justify-content:center}
+main{padding:30px 36px 64px;max-width:1460px;width:100%;margin:0 auto;min-width:0}
+h1{font-size:30px;margin:0;letter-spacing:-.02em;text-wrap:balance}h2{font-size:16px;margin:0 0 12px;letter-spacing:.01em}
+.sub{color:var(--muted);margin:5px 0 22px;max-width:72ch}
+.page-head{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap}.page-head .spacer{flex:1}
+.btn{min-height:40px;display:inline-flex;align-items:center;gap:7px;padding:8px 15px;border:1px solid var(--rule);border-radius:10px;background:var(--surface);cursor:pointer;text-decoration:none;color:var(--text);touch-action:manipulation;font-weight:550}
+.btn:hover{border-color:var(--accent);background:var(--surface2)}.btn.primary{background:var(--accent-bg);border-color:var(--accent-bg);color:var(--on-accent);font-weight:700}
+.btn.danger{background:var(--danger-bg);color:var(--red);border-color:var(--red)}.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn.small{min-height:36px;padding:5px 11px;font-size:14px}.btn.ghost{background:transparent}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+/* ---- hero health ---- */
+.hero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:26px;align-items:center;border:1px solid var(--rule);border-radius:18px;padding:24px 28px;background:linear-gradient(120deg,var(--surface2),var(--surface) 55%);margin-bottom:22px}
+.ring{--p:72;width:118px;height:118px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(var(--amber) calc(var(--p)*1%),var(--surface2) 0);flex:none}
+.ring-in{width:94px;height:94px;border-radius:50%;background:var(--surface);display:grid;place-content:center;text-align:center}
+.ring-in b{font-size:30px;line-height:1;font-variant-numeric:tabular-nums}.ring-in span{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
+.hero h2{font-size:23px;margin:0 0 4px}.hero p{margin:0;color:var(--muted);max-width:56ch}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.chip{display:inline-flex;gap:7px;align-items:center;border:1px solid var(--rule);background:var(--surface);border-radius:99px;padding:4px 12px;font-size:13.5px;font-variant-numeric:tabular-nums}
+.hero-actions{display:grid;gap:8px;min-width:190px}.hero-actions .btn{justify-content:center}
+/* ---- two-column work area ---- */
+.cols{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(320px,1fr);gap:22px;align-items:start}
+.panel{background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius);padding:18px;min-width:0}
+.panel>h2{display:flex;align-items:center;gap:9px}.panel>h2 .badge{margin-left:auto}
+.rail{display:grid;gap:22px}
+/* service rows (table-like, dense) */
+.svc-head,.svc{display:grid;grid-template-columns:minmax(190px,1.6fr) 118px 92px minmax(110px,.8fr) auto;gap:14px;align-items:center;padding:11px 10px}
+.svc-head{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em;border-bottom:1px solid var(--rule);padding-bottom:8px}
+.svc{border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);border-radius:10px}
+.svc:last-child{border-bottom:0}.svc:hover{background:var(--surface2)}
+.svc-id{display:flex;gap:12px;align-items:center;min-width:0}
+.mono{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;font-weight:800;color:#fff;flex:none;font-size:15px}
+.svc-id h3{margin:0;font-size:15.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svc-id p{margin:1px 0 0;color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.num{font-variant-numeric:tabular-nums;color:var(--muted);font-size:14px}
+.ram{display:grid;gap:4px}.ram .meter{margin:0}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:13px;border:1px solid var(--rule);border-radius:99px;padding:2px 10px;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.dot.running{background:var(--green)}.dot.stopped,.dot.error{background:var(--red)}.dot.external{background:var(--accent)}
+.svc-actions{display:flex;gap:6px;align-items:center;justify-content:flex-end}
+.switch{position:relative;width:46px;height:27px;flex:none;border:1px solid var(--rule);border-radius:99px;background:var(--surface2);cursor:pointer;padding:0}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;background:var(--muted)}
+.switch[aria-checked="true"]{background:var(--green)}.switch[aria-checked="true"]::after{left:22px;background:#fff}
+/* attention queue */
+.queue{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.queue li{display:grid;grid-template-columns:26px minmax(0,1fr);gap:11px}
+.qn{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-weight:750;font-size:13px;background:var(--surface2);border:1px solid var(--amber);color:var(--amber)}
+.qn.bad{border-color:var(--red);color:var(--red)}
+.queue strong{display:block;font-size:14.5px}.queue p{margin:2px 0 8px;color:var(--muted);font-size:13.5px}
+/* machine + activity */
+.gauge{display:grid;grid-template-columns:86px minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 0;font-size:14px}
+.gauge .lbl{color:var(--muted)}.gauge b{font-variant-numeric:tabular-nums}
+.meter{height:8px;background:var(--surface2);border-radius:99px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--accent);border-radius:99px}.meter i.hot{background:var(--amber)}
+.path{overflow-wrap:anywhere;font-size:13.5px;color:var(--muted);border-top:1px solid var(--rule);padding-top:11px;margin-top:6px}
+.feed{list-style:none;margin:0;padding:0;display:grid;gap:13px;font-size:14px}
+.feed li{display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:10px;align-items:start}
+.feed .when{color:var(--muted);font-size:12.5px;white-space:nowrap}.feed p{margin:1px 0 0;color:var(--muted);font-size:13px}
+.sev{font-weight:700;font-size:12px;text-transform:uppercase;letter-spacing:.05em}.sev.warn{color:var(--amber)}.sev.bad{color:var(--red)}.sev.ok{color:var(--green)}
+/* other views */
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:0 0 16px}
+.field{display:grid;gap:4px}.field label{font-size:13px;color:var(--muted)}
+.field input,.field select{min-height:42px;padding:8px 12px;border:1px solid var(--rule);border-radius:10px;background:var(--surface);color:var(--text)}
+table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius);overflow:hidden}
+th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--rule);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+th{color:var(--muted);font-size:13px}
+.card{background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius);padding:18px;min-width:0}
+.stack{display:grid;gap:22px}.desc{color:var(--muted)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:7px 20px}.kv dt{color:var(--muted)}.kv dd{margin:0;overflow-wrap:anywhere}
+dialog{background:var(--surface);color:var(--text);border:1px solid var(--rule);border-radius:14px;max-width:min(560px,92vw);width:100%;padding:22px;overscroll-behavior:contain}
+dialog::backdrop{background:#000a}dialog h2{margin-top:0}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--surface2);border:1px solid var(--rule);border-radius:10px;padding:12px 18px;max-width:92vw;z-index:30}
+.demo{border:1px dashed var(--amber);color:var(--amber);border-radius:10px;padding:8px 12px;margin-bottom:16px;font-size:14px}
+.empty{color:var(--muted);border:1px dashed var(--rule);border-radius:var(--radius);padding:28px;text-align:center}
+@media (prefers-reduced-motion:no-preference){.btn,nav a,.svc{transition:background-color .15s,border-color .15s}.switch::after{transition:left .15s}}
+@media (max-width:1180px){.cols{grid-template-columns:1fr}.hero{grid-template-columns:auto minmax(0,1fr)}.hero-actions{grid-column:1/-1;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
+@media (max-width:900px){.shell{grid-template-columns:1fr}aside.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;border-bottom:1px solid var(--rule);padding:14px 16px}nav{display:flex;margin:0;flex-wrap:wrap}.side-foot{margin:0 0 0 auto;display:flex;align-items:center}.side-status{display:none}main{padding:22px 16px 48px}}
+@media (max-width:700px){.svc-head{display:none}.svc{grid-template-columns:minmax(0,1fr) auto}.svc .num,.svc .ram{display:none}.hero{grid-template-columns:1fr;justify-items:start}}
+.nav-ic{width:9px;height:9px;border-radius:3px;background:var(--accent);flex:none;opacity:.75}
+.svc-head,.svc{grid-template-columns:minmax(165px,1.35fr) 106px 62px 104px auto;gap:10px}
+.svc-actions .btn.small{padding:5px 8px}
+.panel{overflow:hidden}
+.feed+p a{display:inline-block;padding:6px 2px}
+@media (max-width:1180px){.svc-head,.svc{grid-template-columns:minmax(165px,1.35fr) 106px 62px auto}.svc .ram,.svc-head span:nth-child(4){display:none}}
+@media (max-width:700px){.svc{grid-template-columns:minmax(0,1fr) auto}.svc-actions{grid-column:1/-1;justify-content:flex-start;flex-wrap:wrap}.hero-actions{min-width:0;width:100%}}
+@media (max-width:420px){main{padding:18px 12px 40px}.hero{padding:18px}.ring{width:96px;height:96px}.ring-in{width:76px;height:76px}nav a{padding:8px 9px}}
+@media (min-width:1181px){.cols{grid-template-columns:minmax(0,1.72fr) minmax(330px,1fr)}.svc-head,.svc{grid-template-columns:minmax(150px,1.25fr) 102px 56px 92px auto;gap:8px}.svc-id{gap:9px}.mono{width:36px;height:36px}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<noscript><p style="padding:24px">Nyams dashboard needs JavaScript. The CLI works without it: <code>nyams status</code>, <code>nyams doctor</code>.</p></noscript>
+<script nonce="{{NONCE}}">
+!function(){var n,t,e,i,r,o,f,u,c,s,a,h,l,p,y="http://www.w3.org/2000/svg",v="http://www.w3.org/1999/xhtml",d=null,w=void 0,_={},m=[],g=/acit|ex(?:s|g|n|p|$)|rph|grid|ows|mnc|ntw|ine[ch]|zoo|^ord|itera/i,b=Array.isArray;function k(n,t){for(var e in t)n[e]=t[e];return n}function C(n){n&&n.parentNode&&n.parentNode.removeChild(n)}function x(t,e,i){var r,o,f,u={};for(f in e)"key"==f?r=e[f]:"ref"==f?o=e[f]:u[f]=e[f];if(arguments.length>2&&(u.children=arguments.length>3?n.call(arguments,2):i),"function"==typeof t&&t.defaultProps!=d)for(f in t.defaultProps)u[f]===w&&(u[f]=t.defaultProps[f]);return S(t,u,r,o,d)}function S(n,i,r,o,f){var u={type:n,props:i,key:r,ref:o,__k:d,__:d,__b:0,__e:d,__c:d,constructor:w,__v:f==d?++e:f,__i:-1,__u:0};return f==d&&t.vnode!=d&&t.vnode(u),u}function M(n){return n.children}function $(n,t){this.props=n,this.context=t}function A(n,t){if(t==d)return n.__?A(n.__,n.__i+1):d;for(var e;t<n.__k.length;t++)if((e=n.__k[t])!=d&&e.__e!=d)return e.__e;return"function"==typeof n.type?A(n):d}function I(n){var t,e;if((n=n.__)!=d&&n.__c!=d){for(n.__e=n.__c.base=d,t=0;t<n.__k.length;t++)if((e=n.__k[t])!=d&&e.__e!=d){n.__e=n.__c.base=e.__e;break}return I(n)}}function P(n){(!n.__d&&(n.__d=!0)&&r.push(n)&&!E.__r++||o!=t.debounceRendering)&&((o=t.debounceRendering)||f)(E)}function E(){for(var n,e,i,o,f,c,s,a=1;r.length;)r.length>a&&r.sort(u),n=r.shift(),a=r.length,n.__d&&(i=void 0,f=(o=(e=n).__v).__e,c=[],s=[],e.__P&&((i=k({},o)).__v=o.__v+1,t.vnode&&t.vnode(i),z(e.__P,i,o,e.__n,e.__P.namespaceURI,32&o.__u?[f]:d,c,f==d?A(o):f,!!(32&o.__u),s),i.__v=o.__v,i.__.__k[i.__i]=i,N(c,i,s),i.__e!=f&&I(i)));E.__r=0}function F(n,t,e,i,r,o,f,u,c,s,a){var h,l,p,y,v,g,b=i&&i.__k||m,k=t.length;for(c=H(e,t,b,c,k),h=0;h<k;h++)(p=e.__k[h])!=d&&(l=-1==p.__i?_:b[p.__i]||_,p.__i=h,g=z(n,p,l,r,o,f,u,c,s,a),y=p.__e,p.ref&&l.ref!=p.ref&&(l.ref&&B(l.ref,d,p),a.push(p.ref,p.__c||y,p)),v==d&&y!=d&&(v=y),4&p.__u||l.__k===p.__k?c=L(p,c,n):"function"==typeof p.type&&g!==w?c=g:y&&(c=y.nextSibling),p.__u&=-7);return e.__e=v,c}function H(n,t,e,i,r){var o,f,u,c,s,a=e.length,h=a,l=0;for(n.__k=new Array(r),o=0;o<r;o++)(f=t[o])!=d&&"boolean"!=typeof f&&"function"!=typeof f?(c=o+l,(f=n.__k[o]="string"==typeof f||"number"==typeof f||"bigint"==typeof f||f.constructor==String?S(d,f,d,d,d):b(f)?S(M,{children:f},d,d,d):f.constructor==w&&f.__b>0?S(f.type,f.props,f.key,f.ref?f.ref:d,f.__v):f).__=n,f.__b=n.__b+1,s=f.__i=T(f,e,c,h),u=d,-1!=s&&(h--,(u=e[s])&&(u.__u|=2)),u==d||u.__v==d?(-1==s&&(r>a?l--:r<a&&l++),"function"!=typeof f.type&&(f.__u|=4)):s!=c&&(s==c-1?l--:s==c+1?l++:(s>c?l--:l++,f.__u|=4))):n.__k[o]=d;if(h)for(o=0;o<a;o++)(u=e[o])!=d&&0==(2&u.__u)&&(u.__e==i&&(i=A(u)),D(u,u));return i}function L(n,t,e){var i,r;if("function"==typeof n.type){for(i=n.__k,r=0;i&&r<i.length;r++)i[r]&&(i[r].__=n,t=L(i[r],t,e));return t}n.__e!=t&&(t&&n.type&&!e.contains(t)&&(t=A(n)),e.insertBefore(n.__e,t||d),t=n.__e);do{t=t&&t.nextSibling}while(t!=d&&8==t.nodeType);return t}function T(n,t,e,i){var r,o,f=n.key,u=n.type,c=t[e];if(c===d&&null==n.key||c&&f==c.key&&u==c.type&&0==(2&c.__u))return e;if(i>(c!=d&&0==(2&c.__u)?1:0))for(r=e-1,o=e+1;r>=0||o<t.length;){if(r>=0){if((c=t[r])&&0==(2&c.__u)&&f==c.key&&u==c.type)return r;r--}if(o<t.length){if((c=t[o])&&0==(2&c.__u)&&f==c.key&&u==c.type)return o;o++}}return-1}function j(n,t,e){"-"==t[0]?n.setProperty(t,e==d?"":e):n[t]=e==d?"":"number"!=typeof e||g.test(t)?e:e+"px"}function O(n,t,e,i,r){var o,f;n:if("style"==t)if("string"==typeof e)n.style.cssText=e;else{if("string"==typeof i&&(n.style.cssText=i=""),i)for(t in i)e&&t in e||j(n.style,t,"");if(e)for(t in e)i&&e[t]==i[t]||j(n.style,t,e[t])}else if("o"==t[0]&&"n"==t[1])o=t!=(t=t.replace(c,"$1")),f=t.toLowerCase(),t=f in n||"onFocusOut"==t||"onFocusIn"==t?f.slice(2):t.slice(2),n.l||(n.l={}),n.l[t+o]=e,e?i?e.t=i.t:(e.t=s,n.addEventListener(t,o?h:a,o)):n.removeEventListener(t,o?h:a,o);else{if(r==y)t=t.replace(/xlink(H|:h)/,"h").replace(/sName$/,"s");else if("width"!=t&&"height"!=t&&"href"!=t&&"list"!=t&&"form"!=t&&"tabIndex"!=t&&"download"!=t&&"rowSpan"!=t&&"colSpan"!=t&&"role"!=t&&"popover"!=t&&t in n)try{n[t]=e==d?"":e;break n}catch(n){}"function"==typeof e||(e==d||!1===e&&"-"!=t[4]?n.removeAttribute(t):n.setAttribute(t,"popover"==t&&1==e?"":e))}}function V(n){return function(e){if(this.l){var i=this.l[e.type+n];if(e.i==d)e.i=s++;else if(e.i<i.t)return;return i(t.event?t.event(e):e)}}}function z(n,e,i,r,o,f,u,c,s,a){var h,l,p,y,v,_,m,g,x,S,A,I,P,E,H,L,T,j=e.type;if(e.constructor!=w)return d;128&i.__u&&(s=!!(32&i.__u),f=[c=e.__e=i.__e]),(h=t.__b)&&h(e);n:if("function"==typeof j)try{if(g=e.props,x="prototype"in j&&j.prototype.render,S=(h=j.contextType)&&r[h.__c],A=h?S?S.props.value:h.__:r,i.__c?m=(l=e.__c=i.__c).__=l.__E:(x?e.__c=l=new j(g,A):(e.__c=l=new $(g,A),l.constructor=j,l.render=G),S&&S.sub(l),l.props=g,l.state||(l.state={}),l.context=A,l.__n=r,p=l.__d=!0,l.__h=[],l._sb=[]),x&&l.__s==d&&(l.__s=l.state),x&&j.getDerivedStateFromProps!=d&&(l.__s==l.state&&(l.__s=k({},l.__s)),k(l.__s,j.getDerivedStateFromProps(g,l.__s))),y=l.props,v=l.state,l.__v=e,p)x&&j.getDerivedStateFromProps==d&&l.componentWillMount!=d&&l.componentWillMount(),x&&l.componentDidMount!=d&&l.__h.push(l.componentDidMount);else{if(x&&j.getDerivedStateFromProps==d&&g!==y&&l.componentWillReceiveProps!=d&&l.componentWillReceiveProps(g,A),!l.__e&&l.shouldComponentUpdate!=d&&!1===l.shouldComponentUpdate(g,l.__s,A)||e.__v==i.__v){for(e.__v!=i.__v&&(l.props=g,l.state=l.__s,l.__d=!1),e.__e=i.__e,e.__k=i.__k,e.__k.some(function(n){n&&(n.__=e)}),I=0;I<l._sb.length;I++)l.__h.push(l._sb[I]);l._sb=[],l.__h.length&&u.push(l);break n}l.componentWillUpdate!=d&&l.componentWillUpdate(g,l.__s,A),x&&l.componentDidUpdate!=d&&l.__h.push(function(){l.componentDidUpdate(y,v,_)})}if(l.context=A,l.props=g,l.__P=n,l.__e=!1,P=t.__r,E=0,x){for(l.state=l.__s,l.__d=!1,P&&P(e),h=l.render(l.props,l.state,l.context),H=0;H<l._sb.length;H++)l.__h.push(l._sb[H]);l._sb=[]}else do{l.__d=!1,P&&P(e),h=l.render(l.props,l.state,l.context),l.state=l.__s}while(l.__d&&++E<25);l.state=l.__s,l.getChildContext!=d&&(r=k(k({},r),l.getChildContext())),x&&!p&&l.getSnapshotBeforeUpdate!=d&&(_=l.getSnapshotBeforeUpdate(y,v)),L=h,h!=d&&h.type===M&&h.key==d&&(L=R(h.props.children)),c=F(n,b(L)?L:[L],e,i,r,o,f,u,c,s,a),l.base=e.__e,e.__u&=-161,l.__h.length&&u.push(l),m&&(l.__E=l.__=d)}catch(n){if(e.__v=d,s||f!=d)if(n.then){for(e.__u|=s?160:128;c&&8==c.nodeType&&c.nextSibling;)c=c.nextSibling;f[f.indexOf(c)]=d,e.__e=c}else for(T=f.length;T--;)C(f[T]);else e.__e=i.__e,e.__k=i.__k;t.__e(n,e,i)}else f==d&&e.__v==i.__v?(e.__k=i.__k,e.__e=i.__e):c=e.__e=q(i.__e,e,i,r,o,f,u,s,a);return(h=t.diffed)&&h(e),128&e.__u?void 0:c}function N(n,e,i){for(var r=0;r<i.length;r++)B(i[r],i[++r],i[++r]);t.__c&&t.__c(e,n),n.some(function(e){try{n=e.__h,e.__h=[],n.some(function(n){n.call(e)})}catch(n){t.__e(n,e.__v)}})}function R(n){return"object"!=typeof n||n==d||n.__b&&n.__b>0?n:b(n)?n.map(R):k({},n)}function q(e,i,r,o,f,u,c,s,a){var h,l,p,m,g,k,x,S=r.props,M=i.props,$=i.type;if("svg"==$?f=y:"math"==$?f="http://www.w3.org/1998/Math/MathML":f||(f=v),u!=d)for(h=0;h<u.length;h++)if((g=u[h])&&"setAttribute"in g==!!$&&($?g.localName==$:3==g.nodeType)){e=g,u[h]=d;break}if(e==d){if($==d)return document.createTextNode(M);e=document.createElementNS(f,$,M.is&&M),s&&(t.__m&&t.__m(i,u),s=!1),u=d}if($==d)S===M||s&&e.data==M||(e.data=M);else{if(u=u&&n.call(e.childNodes),S=r.props||_,!s&&u!=d)for(S={},h=0;h<e.attributes.length;h++)S[(g=e.attributes[h]).name]=g.value;for(h in S)if(g=S[h],"children"==h);else if("dangerouslySetInnerHTML"==h)p=g;else if(!(h in M)){if("value"==h&&"defaultValue"in M||"checked"==h&&"defaultChecked"in M)continue;O(e,h,d,g,f)}for(h in M)g=M[h],"children"==h?m=g:"dangerouslySetInnerHTML"==h?l=g:"value"==h?k=g:"checked"==h?x=g:s&&"function"!=typeof g||S[h]===g||O(e,h,g,S[h],f);if(l)s||p&&(l.__html==p.__html||l.__html==e.innerHTML)||(e.innerHTML=l.__html),i.__k=[];else if(p&&(e.innerHTML=""),F("template"==i.type?e.content:e,b(m)?m:[m],i,r,o,"foreignObject"==$?v:f,u,c,u?u[0]:r.__k&&A(r,0),s,a),u!=d)for(h=u.length;h--;)C(u[h]);s||(h="value","progress"==$&&k==d?e.removeAttribute("value"):k!=w&&(k!==e[h]||"progress"==$&&!k||"option"==$&&k!=S[h])&&O(e,h,k,S[h],f),h="checked",x!=w&&x!=e[h]&&O(e,h,x,S[h],f))}return e}function B(n,e,i){try{if("function"==typeof n){var r="function"==typeof n.__u;r&&n.__u(),r&&e==d||(n.__u=n(e))}else n.current=e}catch(n){t.__e(n,i)}}function D(n,e,i){var r,o;if(t.unmount&&t.unmount(n),(r=n.ref)&&(r.current&&r.current!=n.__e||B(r,d,e)),(r=n.__c)!=d){if(r.componentWillUnmount)try{r.componentWillUnmount()}catch(n){t.__e(n,e)}r.base=r.__P=d}if(r=n.__k)for(o=0;o<r.length;o++)r[o]&&D(r[o],e,i||"function"!=typeof n.type);i||C(n.__e),n.__c=n.__=n.__e=w}function G(n,t,e){return this.constructor(n,e)}function J(e,i,r){var o,f,u,c;i==document&&(i=document.documentElement),t.__&&t.__(e,i),f=(o="function"==typeof r)?d:r&&r.__k||i.__k,u=[],c=[],z(i,e=(!o&&r||i).__k=x(M,d,[e]),f||_,_,i.namespaceURI,!o&&r?[r]:f?d:i.firstChild?n.call(i.childNodes):d,u,!o&&r?r:f?f.__e:i.firstChild,o,c),N(u,e,c)}n=m.slice,t={__e:function(n,t,e,i){for(var r,o,f;t=t.__;)if((r=t.__c)&&!r.__)try{if((o=r.constructor)&&o.getDerivedStateFromError!=d&&(r.setState(o.getDerivedStateFromError(n)),f=r.__d),r.componentDidCatch!=d&&(r.componentDidCatch(n,i||{}),f=r.__d),f)return r.__E=r}catch(t){n=t}throw n}},e=0,i=function(n){return n!=d&&n.constructor==w},$.prototype.setState=function(n,t){var e;e=this.__s!=d&&this.__s!=this.state?this.__s:this.__s=k({},this.state),"function"==typeof n&&(n=n(k({},e),this.props)),n&&k(e,n),n!=d&&this.__v&&(t&&this._sb.push(t),P(this))},$.prototype.forceUpdate=function(n){this.__v&&(this.__e=!0,n&&this.__h.push(n),P(this))},$.prototype.render=M,r=[],f="function"==typeof Promise?Promise.prototype.then.bind(Promise.resolve()):setTimeout,u=function(n,t){return n.__v.__b-t.__v.__b},E.__r=0,c=/(PointerCapture)$|Capture$/i,s=0,a=V(!1),h=V(!0),l=0,p={__proto__:null,render:J,hydrate:function n(t,e){J(t,e,n)},createElement:x,h:x,Fragment:M,createRef:function(){return{current:d}},isValidElement:i,Component:$,cloneElement:function(t,e,i){var r,o,f,u,c=k({},t.props);for(f in t.type&&t.type.defaultProps&&(u=t.type.defaultProps),e)"key"==f?r=e[f]:"ref"==f?o=e[f]:c[f]=e[f]===w&&u!=w?u[f]:e[f];return arguments.length>2&&(c.children=arguments.length>3?n.call(arguments,2):i),S(t.type,c,r||t.key,o||t.ref,d)},createContext:function(n){function t(n){var e,i;return this.getChildContext||(e=new Set,(i={})[t.__c]=this,this.getChildContext=function(){return i},this.componentWillUnmount=function(){e=d},this.shouldComponentUpdate=function(n){this.props.value!=n.value&&e.forEach(function(n){n.__e=!0,P(n)})},this.sub=function(n){e.add(n);var t=n.componentWillUnmount;n.componentWillUnmount=function(){e&&e.delete(n),t&&t.call(n)}}),n.children}return t.__c="__cC"+l++,t.__=n,t.Provider=t.__l=(t.Consumer=function(n,t){return n.children(t)}).contextType=t,t},toChildArray:function n(t,e){return e=e||[],t==d||"boolean"==typeof t||(b(t)?t.some(function(t){n(t,e)}):e.push(t)),e},options:t},typeof module<"u"?module.exports=p:self.preact=p}();
+//# sourceMappingURL=preact.min.js.map
+
+</script>
+<script nonce="{{NONCE}}">
+!function(n,t){"object"==typeof exports&&"undefined"!=typeof module?t(exports,require("preact")):"function"==typeof define&&define.amd?define(["exports","preact"],t):t((n||self).preactHooks={},n.preact)}(this,function(n,t){var u,i,r,o,f=0,c=[],e=t.options,a=e.__b,v=e.__r,l=e.diffed,d=e.__c,s=e.unmount,p=e.__;function y(n,t){e.__h&&e.__h(i,n,f||t),f=0;var u=i.__H||(i.__H={__:[],__h:[]});return n>=u.__.length&&u.__.push({}),u.__[n]}function h(n){return f=1,m(j,n)}function m(n,t,r){var o=y(u++,2);if(o.t=n,!o.__c&&(o.__=[r?r(t):j(void 0,t),function(n){var t=o.__N?o.__N[0]:o.__[0],u=o.t(t,n);t!==u&&(o.__N=[u,o.__[1]],o.__c.setState({}))}],o.__c=i,!i.__f)){var f=function(n,t,u){if(!o.__c.__H)return!0;var i=o.__c.__H.__.filter(function(n){return!!n.__c});if(i.every(function(n){return!n.__N}))return!c||c.call(this,n,t,u);var r=o.__c.props!==n;return i.forEach(function(n){if(n.__N){var t=n.__[0];n.__=n.__N,n.__N=void 0,t!==n.__[0]&&(r=!0)}}),c&&c.call(this,n,t,u)||r};i.__f=!0;var c=i.shouldComponentUpdate,e=i.componentWillUpdate;i.componentWillUpdate=function(n,t,u){if(this.__e){var i=c;c=void 0,f(n,t,u),c=i}e&&e.call(this,n,t,u)},i.shouldComponentUpdate=f}return o.__N||o.__}function T(n,t){var r=y(u++,4);!e.__s&&g(r.__H,t)&&(r.__=n,r.u=t,i.__h.push(r))}function _(n,t){var i=y(u++,7);return g(i.__H,t)&&(i.__=n(),i.__H=t,i.__h=n),i.__}function b(){for(var n;n=c.shift();)if(n.__P&&n.__H)try{n.__H.__h.forEach(A),n.__H.__h.forEach(F),n.__H.__h=[]}catch(t){n.__H.__h=[],e.__e(t,n.__v)}}e.__b=function(n){i=null,a&&a(n)},e.__=function(n,t){n&&t.__k&&t.__k.__m&&(n.__m=t.__k.__m),p&&p(n,t)},e.__r=function(n){v&&v(n),u=0;var t=(i=n.__c).__H;t&&(r===i?(t.__h=[],i.__h=[],t.__.forEach(function(n){n.__N&&(n.__=n.__N),n.u=n.__N=void 0})):(t.__h.forEach(A),t.__h.forEach(F),t.__h=[],u=0)),r=i},e.diffed=function(n){l&&l(n);var t=n.__c;t&&t.__H&&(t.__H.__h.length&&(1!==c.push(t)&&o===e.requestAnimationFrame||((o=e.requestAnimationFrame)||x)(b)),t.__H.__.forEach(function(n){n.u&&(n.__H=n.u),n.u=void 0})),r=i=null},e.__c=function(n,t){t.some(function(n){try{n.__h.forEach(A),n.__h=n.__h.filter(function(n){return!n.__||F(n)})}catch(u){t.some(function(n){n.__h&&(n.__h=[])}),t=[],e.__e(u,n.__v)}}),d&&d(n,t)},e.unmount=function(n){s&&s(n);var t,u=n.__c;u&&u.__H&&(u.__H.__.forEach(function(n){try{A(n)}catch(n){t=n}}),u.__H=void 0,t&&e.__e(t,u.__v))};var q="function"==typeof requestAnimationFrame;function x(n){var t,u=function(){clearTimeout(i),q&&cancelAnimationFrame(t),setTimeout(n)},i=setTimeout(u,35);q&&(t=requestAnimationFrame(u))}function A(n){var t=i,u=n.__c;"function"==typeof u&&(n.__c=void 0,u()),i=t}function F(n){var t=i;n.__c=n.__(),i=t}function g(n,t){return!n||n.length!==t.length||t.some(function(t,u){return t!==n[u]})}function j(n,t){return"function"==typeof t?t(n):t}n.useCallback=function(n,t){return f=8,_(function(){return n},t)},n.useContext=function(n){var t=i.context[n.__c],r=y(u++,9);return r.c=n,t?(null==r.__&&(r.__=!0,t.sub(i)),t.props.value):n.__},n.useDebugValue=function(n,t){e.useDebugValue&&e.useDebugValue(t?t(n):n)},n.useEffect=function(n,t){var r=y(u++,3);!e.__s&&g(r.__H,t)&&(r.__=n,r.u=t,i.__H.__h.push(r))},n.useErrorBoundary=function(n){var t=y(u++,10),r=h();return t.__=n,i.componentDidCatch||(i.componentDidCatch=function(n,u){t.__&&t.__(n,u),r[1](n)}),[r[0],function(){r[1](void 0)}]},n.useId=function(){var n=y(u++,11);if(!n.__){for(var t=i.__v;null!==t&&!t.__m&&null!==t.__;)t=t.__;var r=t.__m||(t.__m=[0,0]);n.__="P"+r[0]+"-"+r[1]++}return n.__},n.useImperativeHandle=function(n,t,u){f=6,T(function(){if("function"==typeof n){var u=n(t());return function(){n(null),u&&"function"==typeof u&&u()}}if(n)return n.current=t(),function(){return n.current=null}},null==u?u:u.concat(n))},n.useLayoutEffect=T,n.useMemo=_,n.useReducer=m,n.useRef=function(n){return f=5,_(function(){return{current:n}},[])},n.useState=h});
+//# sourceMappingURL=hooks.umd.js.map
+
+</script>
+<script nonce="{{NONCE}}">
+!function(n,e){"object"==typeof exports&&"undefined"!=typeof module?module.exports=e():"function"==typeof define&&define.amd?define(e):n.htm=e()}(this,function(){var n=function(e,t,u,s){var r;t[0]=0;for(var p=1;p<t.length;p++){var h=t[p++],o=t[p]?(t[0]|=h?1:2,u[t[p++]]):t[++p];3===h?s[0]=o:4===h?s[1]=Object.assign(s[1]||{},o):5===h?(s[1]=s[1]||{})[t[++p]]=o:6===h?s[1][t[++p]]+=o+"":h?(r=e.apply(o,n(e,o,u,["",null])),s.push(r),o[0]?t[0]|=2:(t[p-2]=0,t[p]=r)):s.push(o)}return s},e=new Map;return function(t){var u=e.get(this);return u||(u=new Map,e.set(this,u)),(u=n(this,u.get(t)||(u.set(t,u=function(n){for(var e,t,u=1,s="",r="",p=[0],h=function(n){1===u&&(n||(s=s.replace(/^\s*\n\s*|\s*\n\s*$/g,"")))?p.push(0,n,s):3===u&&(n||s)?(p.push(3,n,s),u=2):2===u&&"..."===s&&n?p.push(4,n,0):2===u&&s&&!n?p.push(5,0,!0,s):u>=5&&((s||!n&&5===u)&&(p.push(u,0,s,t),u=6),n&&(p.push(u,n,0,t),u=6)),s=""},o=0;o<n.length;o++){o&&(1===u&&h(),h(o));for(var f=0;f<n[o].length;f++)e=n[o][f],1===u?"<"===e?(h(),p=[p],u=3):s+=e:4===u?"--"===s&&">"===e?(u=1,s=""):s=e+s[0]:r?e===r?r="":s+=e:'"'===e||"'"===e?r=e:">"===e?(h(),u=1):u&&("="===e?(u=5,t=s,s=""):"/"===e&&(u<5||">"===n[o][f+1])?(h(),3===u&&(p=p[0]),u=p,(p=p[0]).push(2,0,u),u=0):" "===e||"\t"===e||"\n"===e||"\r"===e?(h(),u=2):s+=e),3===u&&"!--"===s&&(u=4,p=p[0])}return h(),p}(t)),u),arguments,[])).length>1?u:u[0]}});
+
+</script>
+<script nonce="{{NONCE}}">
+/* Nyams dashboard — Preact + htm, no build step. Embedded in Rust binary via include_str!. */
+const CSRF = '{{CSRF}}';
+const { h, render } = preact;
+const { useState, useEffect, useRef } = preactHooks;
+const html = htm.bind(h);
+
+/* Demo fallback shaped like GET /api/state — used only when the API is unreachable (prototype). */
+const DEMO = {
+  demo: true, configured: true, engineError: null, version: "0.2.0-rust",
+  mediaDirectory: "/mnt/disk1/pedram/Entertainment",
+  summary: { total: 9, running: 8, stopped: 1, external: 1 },
+  resources: { cpuPercent: 12.6, cpuCores: 0.5, hostCpuCount: 4, memoryBytes: 1.1e9, hostMemoryBytes: 12e9,
+               diskUsedPercent: 89, diskFreeBytes: 45e9 },
+  attention: [
+    { sev: "warn", title: "Disk 89% full", detail: "45 GB free on the media drive. Updates and downloads may fail.", fix: "Review storage" },
+    { sev: "warn", title: "Prowlarr has no indexers synced", detail: "Sonarr/Radarr report no RSS or automatic-search indexers.", fix: "Sync indexers" },
+    { sev: "warn", title: "Legacy host-network containers", detail: "7 services still expose ports on the LAN. Re-saving configuration moves them to loopback.", fix: "Re-save configuration" },
+    { sev: "bad", title: "Watchtower holds the Podman socket", detail: "Auto-updates with no rollback. Nyams update replaces it.", fix: "Disable Watchtower" },
+  ],
+  services: [
+    ["jellyfin","Jellyfin","Watch movies and shows",8096,"running",310e6],
+    ["sonarr","Sonarr","TV shows — search and organize",8989,"running",180e6],
+    ["radarr","Radarr","Movies — search and organize",7878,"running",165e6],
+    ["lidarr","Lidarr","Music — search and organize",8686,"running",140e6],
+    ["prowlarr","Prowlarr","Indexer manager for Sonarr/Radarr",9696,"running",120e6],
+    ["qbittorrent","qBittorrent","Torrent download client",null,"external",null],
+    ["bazarr","Bazarr","Subtitles for Sonarr/Radarr",6767,"running",90e6],
+    ["seerr","Seerr","Request movies and shows",5055,"running",95e6],
+    ["flaresolverr","FlareSolverr","Cloudflare challenge solver for indexers",8191,"stopped",0],
+  ].map(([name,title,description,port,state,memoryBytes])=>({name,title,description,port,state,
+    mode: state==="external"?"external":"local", enabled:true, configured:true,
+    url: port?`http://127.0.0.1:${port}/`:null, cpuPercent: state==="running"?1.4:null, memoryBytes})),
+  jobs: [
+    { id:1, label:"Restart stack", status:"succeeded", when:"01:07", detail:"9 containers restarted, 1 warning" },
+    { id:2, label:"Configure Sonarr / Radarr / Lidarr", status:"failed", when:"01:07", detail:"HTTP 401 — API key mismatch (fix: re-save configuration)" },
+    { id:3, label:"Backup created", status:"succeeded", when:"Yesterday 23:50", detail:"nyams-backup-2026-12-22.zip · 412 MB · verified" },
+  ],
+  doctor: [
+    ["ok","Podman 6.2.1 connected"],["ok","Dashboard on 127.0.0.1:8765, password set"],
+    ["warn","Disk 89% — 45 GB free"],["warn","7 containers on legacy host network (LAN-exposed)"],
+    ["warn","Watchtower running with socket access"],["ok","Autostart enabled (systemd user unit)"],
+    ["ok","Media folder writable, hardlinks work"],
+  ].map(([sev,label])=>({sev,label})),
+};
+
+const fmtBytes = n => n==null ? "—" : new Intl.NumberFormat(undefined,{style:"unit",unit:n>=1e9?"gigabyte":"megabyte",maximumFractionDigits:1}).format(n/(n>=1e9?1e9:1e6));
+const routes = [["overview","Overview"],["services","Services"],["activity","Activity"],["settings","Settings"]];
+
+function useRoute(){
+  const get=()=>{const r=location.hash.replace(/^#\/?/,"");return routes.some(([k])=>k===r)?r:"overview";};
+  const [route,setRoute]=useState(get);
+  useEffect(()=>{const f=()=>{setRoute(get());};addEventListener("hashchange",f);return()=>removeEventListener("hashchange",f);},[]);
+  useEffect(()=>{document.title=`Nyams · ${routes.find(([k])=>k===route)[1]}`;
+    document.querySelector("main h1")?.focus({preventScroll:true});},[route]);
+  return route;
+}
+
+function Pill({s}){
+  const label=!s.enabled?"Disabled":s.mode==="external"?"External":s.state==="running"?"Running":s.state==="stopped"?"Stopped":s.state;
+  const cls=!s.enabled?"disabled":s.mode==="external"?"external":s.state;
+  return html`<span class="pill"><span class="dot ${cls}" aria-hidden="true"></span>${label}</span>`;
+}
+
+const COLORS={jellyfin:"#7b5cd6",sonarr:"#2e9be6",radarr:"#e6b93d",lidarr:"#3fae6a",prowlarr:"#d65c5c",qbittorrent:"#4a7dd6",bazarr:"#c65cd6",seerr:"#5c8ad6",flaresolverr:"#d67b3d"};
+const ICONS={overview:'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',services:'M4 6h16M4 12h16M4 18h16',activity:'M3 12h4l3-8 4 16 3-8h4',settings:'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2'};
+function ServiceCard({s,act}){
+  const ramPct=s.memoryBytes?Math.min(100,s.memoryBytes/4e8*100):0;
+  return html`<article class="svc">
+    <div class="svc-id"><span class="mono" style=${`background:${COLORS[s.name]||"#3b6fe0"}`} aria-hidden="true">${s.title.slice(0,1)}</span>
+      <div style="min-width:0"><h3 title=${s.title}>${s.title}</h3><p title=${s.description}>${s.description}</p></div></div>
+    <span><${Pill} s=${s}/></span>
+    <span class="num">${s.mode==="external"?"External":s.port?`:${s.port}`:"—"}</span>
+    <span class="ram"><span class="num">${s.memoryBytes?fmtBytes(s.memoryBytes)+" RAM":"—"}${s.cpuPercent!=null?` · ${s.cpuPercent}%`:""}</span>
+      <span class="meter" role="img" aria-label=${`${s.title} memory`}><i style=${`width:${ramPct}%`}></i></span></span>
+    <span class="svc-actions">
+      ${s.url&&html`<a class="btn small primary" href=${s.url} target="_blank" rel="noopener noreferrer">Open</a>`}
+      <button class="btn small ghost" onClick=${()=>act("manage",s)}>Manage</button>
+      <button class="btn small ghost" onClick=${()=>act("logs",s)}>Logs</button>
+      <button class="switch" role="switch" aria-checked=${s.enabled} aria-label=${`${s.enabled?"Disable":"Enable"} ${s.title}`}
+        onClick=${()=>act("toggle",s)}></button>
+    </span></article>`;
+}
+function ServiceTable({list,act}){
+  return html`<div><div class="svc-head" aria-hidden="true"><span>Service</span><span>Status</span><span>Port</span><span>Memory · CPU</span><span></span></div>
+  ${list.map(s=>html`<${ServiceCard} key=${s.name} s=${s} act=${act}/>` )}</div>`;
+}
+
+function Hero({d,act,score,verdict}){
+  const r=d.resources;
+  return html`<section class="hero" aria-label="Stack health">
+    <div class="ring" style=${`--p:${score}`} role="img" aria-label=${`Health score ${score} of 100`}>
+      <div class="ring-in"><b>${score}</b><span>health</span></div></div>
+    <div><h2>${verdict}</h2>
+      <p>${d.attention.length?`${d.attention.length} item${d.attention.length>1?"s":""} in the fix queue on the right. Wiring (download client, mappings, indexers) reconciles itself on start.`:"Podman connected, wiring reconciled, nothing needs you."}</p>
+      <div class="chips">
+        <span class="chip"><span class="dot running"></span>${d.summary.running} running</span>
+        <span class="chip"><span class="dot stopped"></span>${d.summary.stopped} stopped</span>
+        <span class="chip"><span class="dot external"></span>${d.summary.external} external</span>
+        <span class="chip">Disk ${r.diskUsedPercent}% · ${fmtBytes(r.diskFreeBytes)} free</span>
+        <span class="chip">RAM ${fmtBytes(r.memoryBytes)} / ${fmtBytes(r.hostMemoryBytes)}</span>
+      </div></div>
+    <div class="hero-actions">
+      <button class="btn primary" onClick=${()=>act("start")}>Start stack</button>
+      <button class="btn" onClick=${()=>act("restart")}>Restart</button>
+      <button class="btn" onClick=${()=>act("update")}>Check updates</button>
+      <button class="btn" onClick=${()=>act("backup")}>Back up now</button>
+    </div></section>`;
+}
+
+function Overview({d,act}){
+  const r=d.resources, bad=d.attention.filter(a=>a.sev==="bad").length;
+  const score=Math.max(5,100-d.attention.length*7-(d.summary.stopped*4));
+  const verdict=bad?"Needs a fix":d.attention.length?"Running, with warnings":"All healthy";
+  return html`<div class="overview"><h1 tabindex="-1">Overview</h1><p class="sub">Health, fixes, services and this machine — one screen, nothing buried.</p>
+  <${Hero} d=${d} act=${act} score=${score} verdict=${verdict}/>
+  <div class="cols">
+    <section class="panel" aria-label="Services"><h2>Services <span class="badge">${d.services.length}</span></h2>
+      <${ServiceTable} list=${d.services} act=${act}/></section>
+    <${Rail} d=${d} act=${act}/>
+  </div></div>`;
+}
+
+function FixQueue({d,act}){ const r=d.resources; return html`<section class="panel" aria-label="Needs attention"><h2>Fix queue ${d.attention.length>0&&html`<span class="badge warn">${d.attention.length}</span>`}</h2>
+        ${d.attention.length?html`<ol class="queue">${d.attention.map((a,i)=>html`<li key=${a.title}>
+          <span class="qn ${a.sev}">${i+1}</span><div><strong>${a.title}</strong><p>${a.detail}</p>
+          <button class="btn small ${a.sev==="bad"?"primary":""}" onClick=${()=>act("fix",a)}>${a.fix}</button></div></li>`)}</ol>`
+        :html`<p class="desc">Nothing needs attention.</p>`}</section>`; }
+function Machine({d,act}){ const r=d.resources; return html`<section class="panel" aria-label="This machine"><h2>This machine</h2>
+        <div class="gauge"><span class="lbl">CPU</span><span class="meter" role="img" aria-label=${`CPU ${r.cpuPercent} percent`}><i style=${`width:${Math.min(100,r.cpuPercent)}%`}></i></span><b>${r.cpuPercent}%</b></div>
+        <div class="gauge"><span class="lbl">RAM</span><span class="meter" role="img" aria-label="RAM usage"><i style=${`width:${r.memoryBytes/r.hostMemoryBytes*100}%`}></i></span><b>${fmtBytes(r.memoryBytes)}</b></div>
+        <div class="gauge"><span class="lbl">Disk</span><span class="meter" role="img" aria-label=${`Disk ${r.diskUsedPercent} percent full`}><i class=${r.diskUsedPercent>=85?"hot":""} style=${`width:${r.diskUsedPercent}%`}></i></span><b>${r.diskUsedPercent}%</b></div>
+        <p class="path">Media folder<br/><strong style="color:var(--text)">${d.mediaDirectory}</strong><br/>Hardlinks on · ${fmtBytes(r.diskFreeBytes)} free</p></section>`; }
+function Feed({d,act}){ const r=d.resources; return html`<section class="panel" aria-label="Recent activity"><h2>Recent activity</h2>
+        <ul class="feed">${d.jobs.map(j=>html`<li key=${j.id}><span class="dot ${j.status==="succeeded"?"running":"stopped"}" style="margin-top:7px"></span>
+          <div><strong>${j.label}</strong><p>${j.detail}</p></div><span class="when">${j.when}</span></li>`)}</ul>
+        <p style="margin:14px 0 0"><a href="#/activity">All activity →</a></p></section>`; }
+function Rail({d,act}){
+  return html`<div class="rail"><${FixQueue} d=${d} act=${act}/> <${Machine} d=${d} act=${act}/> <${Feed} d=${d} act=${act}/></div>`;
+}
+
+function Services({d,act}){
+  const [q,setQ]=useState("");const [f,setF]=useState("all");
+  const list=d.services.filter(s=>(f==="all"||(f==="attention"?s.state!=="running"&&s.mode!=="external":s.state===f||s.mode===f))
+    &&(s.title+s.description).toLowerCase().includes(q.toLowerCase()));
+  return html`<h1 tabindex="-1">Services</h1>
+  <p class="sub">Open, restart, read logs, or disable any app. Wiring between apps is reconciled automatically — no manual Sonarr/Radarr edits.</p>
+  <div class="toolbar">
+    <div class="field"><label for="q">Search services</label>
+      <input id="q" name="q" type="search" autocomplete="off" placeholder="e.g. sonarr…" value=${q} onInput=${e=>setQ(e.target.value)}/></div>
+    <div class="field"><label for="f">Show</label>
+      <select id="f" name="f" value=${f} onChange=${e=>setF(e.target.value)}>
+        <option value="all">All ${d.services.length}</option><option value="running">Running</option>
+        <option value="attention">Needs attention</option><option value="external">External</option></select></div>
+    <a class="btn primary" href="#/settings">Edit configuration</a>
+  </div>
+  ${list.length?html`<section class="panel"><${ServiceTable} list=${list} act=${act}/></section>`
+    :html`<p class="empty">No services match. <button class="btn small" onClick=${()=>{setQ("");setF("all");}}>Clear search and filter</button></p>`}`;
+}
+
+function Activity({d}){
+  return html`<h1 tabindex="-1">Activity</h1>
+  <p class="sub">Every operation Nyams ran, with the actual error and the fix — never a bare “HTTPError”.</p>
+  <table><thead><tr><th>When</th><th>Operation</th><th>Result</th><th>Detail</th></tr></thead>
+  <tbody>${d.jobs.map(j=>html`<tr key=${j.id}><td>${j.when}</td><td>${j.label}</td>
+    <td><span class="sev ${j.status==="succeeded"?"ok":"bad"}">${j.status}</span></td><td>${j.detail}</td></tr>`)}</tbody></table>`;
+}
+
+function Settings({d,act}){
+  return html`<h1 tabindex="-1">Settings</h1>
+  <p class="sub">Configuration, health checks, and the dangerous stuff — clearly separated.</p>
+  <h2>Configuration</h2>
+  <div class="card"><dl class="kv">
+    <dt>Media folder</dt><dd>${d.mediaDirectory}</dd>
+    <dt>Dashboard</dt><dd>http://127.0.0.1:8765/ · password-only sign-in</dd>
+    <dt>Autostart</dt><dd>On — starts with your login (systemd user unit)</dd>
+    <dt>Updates</dt><dd>Notify only — never auto-recreate without rollback</dd>
+    <dt>Version</dt><dd>Nyams ${d.version}</dd></dl>
+    <div class="actions" style="margin-top:14px">
+      <button class="btn primary" onClick=${()=>act("configure")}>Edit configuration</button>
+      <button class="btn" onClick=${()=>act("backup")}>Back up now</button>
+      <button class="btn" onClick=${()=>act("restore")}>Restore backup…</button>
+    </div></div>
+  <h2>Health checks (doctor)</h2>
+  <ul class="queue">${d.doctor.map(c=>html`<li key=${c.label}>
+    <span class="sev ${c.sev}">${c.sev==="ok"?"Pass":"Check"}</span><div class="what"><strong>${c.label}</strong></div></li>`)}</ul>
+  <h2 style="margin-top:26px">Danger zone</h2>
+  <div class="card"><p class="desc">Stop removes containers but keeps all data. Destroy deletes configuration and container data — media files are never touched, and you must type the stack name.</p>
+    <div class="actions"><button class="btn" onClick=${()=>act("stop")}>Stop stack</button>
+    <button class="btn danger" onClick=${()=>act("destroy")}>Destroy stack…</button></div></div>`;
+}
+
+function Sidebar({d,route,warn,theme,say}){
+  return html`<aside class="side">
+    <div class="brand"><span class="mark" aria-hidden="true">N</span>NYAMS<small>media stack manager</small></div>
+    <nav aria-label="Main">${routes.map(([k,label])=>html`
+      <a key=${k} href=${`#/${k}`} aria-current=${route===k?"page":null}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${ICONS[k]}/></svg>${label}
+      ${k==="overview"&&warn>0&&html`<span class="badge warn" aria-label=${`${warn} need attention`}>${warn}</span>`}
+      ${k==="services"&&html`<span class="badge">${d.services.length}</span>`}</a>`)}</nav>
+    <div class="side-foot">
+      <div class="side-status"><strong>${d.summary.running} of ${d.summary.total} running</strong>
+        127.0.0.1:8765 · autostart on<br/>Nyams ${d.version}</div>
+      <div class="side-actions">
+        <button class="btn small" onClick=${theme} aria-label="Toggle light or dark theme">Theme</button>
+        <button class="btn small" onClick=${()=>say("Signed out.")}>Sign out</button>
+      </div>
+    </div>
+  </aside>`;
+}
+
+function App(){
+  const route=useRoute();
+  const [d,setD]=useState(null);const [toast,setToast]=useState("");const [manage,setManage]=useState(null);
+  const dlg=useRef(null);
+  useEffect(()=>{let live=true;
+    const load=()=>fetch("/api/state",{headers:{Accept:"application/json"}})
+      .then(r=>{if(r.status===401){location.href="/login";throw 0;}if(!r.ok)throw 0;return r.json();})
+      .then(s=>live&&setD(s)).catch(()=>live&&setD(prev=>prev||DEMO));
+    load();const t=setInterval(()=>{if(!document.hidden)load();},10000);
+    return()=>{live=false;clearInterval(t);};},[]);
+  useEffect(()=>{if(manage)dlg.current?.showModal();},[manage]);
+  const say=m=>{setToast(m);setTimeout(()=>setToast(""),4500);};
+  const act=(kind,obj)=>{
+    if(kind==="manage")return setManage(obj);
+    if(kind==="toggle"){setD(p=>({...p,services:p.services.map(s=>s.name===obj.name?{...s,enabled:!s.enabled}:s)}));
+      return say(`${obj.title} ${obj.enabled?"disabled":"enabled"} — applies on next start.`);}
+    say({start:"Starting stack…",restart:"Restarting stack…",stop:"Stopping stack…",update:"Checking for updates…",
+      backup:"Backup started — see Activity.",restore:"Choose a backup file to restore.",
+      configure:"Opening configuration…",destroy:"Destroy needs typed confirmation.",
+      logs:`Opening ${obj?.title} logs…`,fix:`${obj?.fix} — queued, see Activity.`}[kind]||"Queued.");
+  };
+  const theme=()=>{const el=document.documentElement;const next=el.dataset.theme==="dark"?"light":"dark";
+    el.dataset.theme=next;try{localStorage.setItem("nyams-theme",next);}catch(_){}};
+  if(!d)return html`<main id="main"><p role="status">Loading your stack…</p></main>`;
+  const warn=d.attention?.length||0;
+  return html`<div class="shell"><a class="skip" href="#main">Skip to content</a>
+  <${Sidebar} d=${d} route=${route} warn=${warn} theme=${theme} say=${say}/>
+  <main id="main">
+    ${d.demo&&html`<p class="demo" role="status">Demo data — the Nyams API is not reachable from this prototype.</p>`}
+    ${route==="overview"&&html`<${Overview} d=${d} act=${act}/>`}
+    ${route==="services"&&html`<${Services} d=${d} act=${act}/>`}
+    ${route==="activity"&&html`<${Activity} d=${d}/>`}
+    ${route==="settings"&&html`<${Settings} d=${d} act=${act}/>`}
+  <div role="status" aria-live="polite">${toast&&html`<div class="toast">${toast}</div>`}</div>
+  ${manage&&html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${()=>setManage(null)}>
+    <h2 id="manage-title">Manage ${manage.title}</h2>
+    <dl class="kv"><dt>Status</dt><dd>${manage.mode==="external"?"External":manage.state}</dd>
+    <dt>Address</dt><dd>${manage.url||"—"}</dd>
+    <dt>Memory</dt><dd>${fmtBytes(manage.memoryBytes)}</dd>
+    <dt>Wiring</dt><dd>Reconciled automatically on start — download client, mappings, indexers.</dd></dl>
+    <div class="actions" style="margin-top:16px">
+      <button class="btn" onClick=${()=>say(`Restarting ${manage.title}…`)}>Restart</button>
+      <button class="btn" onClick=${()=>say(`Updating ${manage.title}…`)}>Update</button>
+      <button class="btn" onClick=${()=>say(`Opening ${manage.title} logs…`)}>Logs</button>
+      <span style="flex:1"></span>
+      <button class="btn primary" onClick=${()=>dlg.current.close()}>Done</button>
+    </div></dialog>`}</main></div>`;
+}
+render(html`<${App}/>`, document.getElementById("app"));
+
+</script>
+</body>
+</html>

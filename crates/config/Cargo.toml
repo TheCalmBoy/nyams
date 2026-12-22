@@ -1,0 +1,9 @@
+[package]
+name = "nyams-config"
+version.workspace = true
+edition.workspace = true
+description = "Typed, zero-dependency configuration for nyams (Rust rewrite)"
+license = "MIT"
+
+[dependencies]
+

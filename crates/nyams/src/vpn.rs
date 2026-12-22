@@ -1,0 +1,210 @@
+//! `nyams check-vpn`: is the Gluetun tunnel actually up?
+//!
+//! The probe runs **inside gluetun's network namespace only**: it execs
+//! `wget` in the gluetun container against Gluetun's own control
+//! server on `127.0.0.1:8000` (`/v1/vpn/status`, `/v1/publicip/ip`).
+//! Nothing is sent to third-party IP-echo services and the host's
+//! public IP is never fetched or compared — the old Python check sent
+//! both IPs to five echo services plus ipinfo, which is exactly the
+//! kind of exfiltration a VPN check should not do. The public IP shown
+//! is the tunnel's egress IP as Gluetun itself reports it.
+//!
+//! Verdicts (always the first word of the returned string, so CLI and
+//! doctor can key off it):
+//! - `PASS` — control server says the tunnel is running and reports a
+//!   public egress IP.
+//! - `FAIL` — control server explicitly reports the tunnel stopped /
+//!   in error. Dependents in the netns should be killswitched, but
+//!   the VPN the user asked for is not up.
+//! - `UNKNOWN` — cannot tell: VPN off in config, gluetun container
+//!   absent/not running (killswitch state, not proof of a leak),
+//!   control server unreachable or unauthenticated, unparseable reply.
+//!   UNKNOWN is never dressed up as PASS.
+//!
+//! `Err` is reserved for "podman itself is unavailable", where there
+//! is no verdict to give at all.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use crate::App;
+
+/// Gluetun control server, loopback inside its own netns. Never
+/// published on the host (see the VPN design doc).
+const STATUS_URL: &str = "http://127.0.0.1:8000/v1/vpn/status";
+const PUBLIC_IP_URL: &str = "http://127.0.0.1:8000/v1/publicip/ip";
+const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Exec a fixed `wget` inside the gluetun container. The argv is
+/// hard-coded here — never user input.
+fn wget_in_gluetun(app: &App, container: &str, url: &str) -> Result<String, String> {
+    let out = app
+        .podman
+        .exec(
+            container,
+            &["wget", "-qO-", "--timeout=5", url],
+            EXEC_TIMEOUT,
+        )
+        .map_err(|e| {
+            let detail = e.detail();
+            if detail.is_empty() {
+                e.to_string()
+            } else {
+                format!("{e}: {detail}")
+            }
+        })?;
+    Ok(out.stdout.trim().to_owned())
+}
+
+/// Extract a field from a JSON object reply, tolerating the field-name
+/// drift across Gluetun versions (`public_ip` vs `ip`, etc.).
+fn json_field(text: &str, keys: &[&str]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// A syntactically valid IP from the publicip reply: JSON field if
+/// present, else the whole body if it is a bare IP.
+fn parse_public_ip(text: &str) -> Option<IpAddr> {
+    if let Some(ip) = json_field(text, &["public_ip", "ip", "address"]) {
+        if let Ok(ip) = ip.parse::<IpAddr>() {
+            return Some(ip);
+        }
+    }
+    text.trim().parse::<IpAddr>().ok()
+}
+
+pub fn check_vpn(app: &App) -> Result<String, String> {
+    if !app.cfg.use_vpn && !app.cfg.use_prowlarr_vpn {
+        return Ok(
+            "UNKNOWN: VPN is off in config (USE_VPN=false) — nothing to check. \
+             qBittorrent traffic is not routed through a tunnel."
+                .into(),
+        );
+    }
+
+    let containers = app.podman.list_containers().map_err(|e| {
+        format!(
+            "could not list containers to find gluetun: {}",
+            if e.detail().is_empty() {
+                e.to_string()
+            } else {
+                format!("{e}: {}", e.detail())
+            }
+        )
+    })?;
+    let Some(gluetun) = containers.iter().find(|c| c.service_or_name() == "gluetun") else {
+        return Ok(
+            "UNKNOWN: VPN is on in config but there is no gluetun container. \
+             Regenerate the compose file / run `nyams start`; until then \
+             nothing is routed through a tunnel."
+                .into(),
+        );
+    };
+    if !gluetun.state.is_running() {
+        return Ok(format!(
+            "UNKNOWN: gluetun container is {} ({}), so the tunnel cannot be \
+             verified. Services sharing its network namespace should be \
+             blocked by the killswitch rather than leaking, but check \
+             `nyams logs gluetun`.",
+            gluetun.state.as_str(),
+            gluetun.status.trim()
+        ));
+    }
+
+    let status_text = match wget_in_gluetun(app, &gluetun.name, STATUS_URL) {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(format!(
+                "UNKNOWN: gluetun is running but its control server did not \
+                 answer inside the container ({e}). If you set a control-server \
+                 API key, this check cannot authenticate; otherwise check \
+                 `nyams logs gluetun`."
+            ));
+        }
+    };
+    let status = json_field(&status_text, &["status", "vpn_status", "state"])
+        .unwrap_or_else(|| status_text.trim().to_ascii_lowercase());
+    let status_lc = status.to_ascii_lowercase();
+
+    if status_lc.contains("stop") || status_lc.contains("error") || status_lc.contains("fail") {
+        return Ok(format!(
+            "FAIL: gluetun control server reports the tunnel is \"{status}\". \
+             The VPN is not up; dependents in its network namespace should be \
+             killswitched, not leaking. Check `nyams logs gluetun`."
+        ));
+    }
+    if !status_lc.contains("running") && !status_lc.contains("up") {
+        return Ok(format!(
+            "UNKNOWN: gluetun control server reported an unrecognised tunnel \
+             status \"{status}\" — not treating that as proof the VPN is up."
+        ));
+    }
+
+    // Tunnel claims to be up: require a reported egress IP before PASS.
+    let ip_text = match wget_in_gluetun(app, &gluetun.name, PUBLIC_IP_URL) {
+        Ok(t) => t,
+        Err(e) => {
+            return Ok(format!(
+                "UNKNOWN: gluetun reports the tunnel running, but querying its \
+                 public IP inside the container failed ({e}). Not calling \
+                 that a pass."
+            ));
+        }
+    };
+    match parse_public_ip(&ip_text) {
+        Some(ip) => {
+            let country = json_field(&ip_text, &["country", "country_code"])
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            Ok(format!(
+                "PASS: gluetun tunnel is running; egress IP reported inside \
+                 the VPN network namespace is {ip}{country}. (Checked via \
+                 Gluetun's control server in-container only — no host IP was \
+                 fetched and nothing was sent to IP-echo services. DNS/IPv6 \
+                 leak checks are not covered.)"
+            ))
+        }
+        None => Ok(format!(
+            "UNKNOWN: gluetun reports the tunnel running but returned no \
+             usable public IP ({:?}). Not calling that a pass.",
+            ip_text.chars().take(120).collect::<String>()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_ip_parsing() {
+        assert_eq!(
+            parse_public_ip(r#"{"public_ip":"185.1.2.3","country":"NL"}"#)
+                .unwrap()
+                .to_string(),
+            "185.1.2.3"
+        );
+        assert_eq!(
+            parse_public_ip(r#"{"ip":"2001:db8::1"}"#).unwrap().to_string(),
+            "2001:db8::1"
+        );
+        assert_eq!(parse_public_ip(" 185.1.2.3 \n").unwrap().to_string(), "185.1.2.3");
+        assert_eq!(parse_public_ip(r#"{"public_ip":"999.1.1.1"}"#), None);
+        assert_eq!(parse_public_ip("not an ip"), None);
+        assert_eq!(parse_public_ip(""), None);
+    }
+
+    #[test]
+    fn status_field_parsing() {
+        assert_eq!(
+            json_field(r#"{"status":"running"}"#, &["status"]).as_deref(),
+            Some("running")
+        );
+        assert_eq!(json_field("garbage", &["status"]), None);
+    }
+}

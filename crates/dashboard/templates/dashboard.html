@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#F4F6F9">
+  <title>NYAMS · Control center</title>
+  <script nonce="{{NONCE}}">try { const stored = localStorage.getItem('nyams-theme'); document.documentElement.dataset.theme = stored ? (stored === 'dark' ? 'dark' : 'light') : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch (_) { document.documentElement.dataset.theme = 'light'; }</script>
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #F4F6F9;
+      --surface: #FFFFFF;
+      --surface-soft: #F8FAFC;
+      --rule: #D7DEE8;
+      --paper: #172338;
+      --sage: #55657B;
+      --brass: #315BC8;
+      --green: #18734E;
+      --amber: #835200;
+      --red: #A93434;
+      --header-bg: #FFFFFF;
+      --nav-hover: #F2F5F9;
+      --button-hover: #EDF2F8;
+      --accent-hover: #2449A8;
+      --danger-line: #DDA9A5;
+      --danger-soft: #FFF0EF;
+      --danger-hover: #FFE2DF;
+      --meter-track: #E5EAF1;
+      --row-rule: #E2E7EE;
+      --surface-hover: #F7F9FC;
+      --inactive-dot: #5F7189;
+      --switch-line: #7E8FA6;
+      --switch-off: #EDF1F5;
+      --switch-on-line: #155F41;
+      --switch-on: #18734E;
+      --switch-knob: #FFFFFF;
+      --warning-soft: #FFF4DC;
+      --success-soft: #E7F4ED;
+      --code-bg: #F2F5F8;
+      --backdrop: #192A4266;
+      --button-text: #FFFFFF;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: #111827;
+      --surface: #192337;
+      --surface-soft: #202C41;
+      --rule: #35445B;
+      --paper: #ECF1FA;
+      --sage: #AAB8CD;
+      --brass: #91AEFF;
+      --green: #76D8A6;
+      --amber: #F1C779;
+      --red: #FF9F98;
+      --header-bg: #151F31;
+      --nav-hover: #202C41;
+      --button-hover: #263652;
+      --accent-hover: #ADC2FF;
+      --danger-line: #76433F;
+      --danger-soft: #422928;
+      --danger-hover: #55322F;
+      --meter-track: #2C384C;
+      --row-rule: #2D3A50;
+      --surface-hover: #202C41;
+      --inactive-dot: #9DB0C8;
+      --switch-line: #8498B4;
+      --switch-off: #263249;
+      --switch-on-line: #50A77E;
+      --switch-on: #227B57;
+      --switch-knob: #FFFFFF;
+      --warning-soft: #3B321F;
+      --success-soft: #19382D;
+      --code-bg: #121B2B;
+      --backdrop: #050A14B8;
+      --button-text: #111827;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; color: var(--paper); background: var(--canvas); }
+    button, input, select { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    a { color: inherit; text-decoration: none; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--brass); outline-offset: 3px; }
+    .app-shell { min-height: 100vh; }
+    .global-header { border-bottom: 1px solid var(--rule); background: var(--header-bg); }
+    .global-inner { min-height: 72px; max-width: 1440px; display: flex; align-items: center; gap: 28px; margin: 0 auto; padding: 0 34px; }
+    .brand { display: flex; align-items: center; gap: 12px; flex: none; }
+    .brand-mark { width: 3px; height: 34px; background: var(--brass); }
+    .brand-name { font-size: 16px; font-weight: 800; letter-spacing: .07em; }
+    .brand-tag { display: block; margin-top: 3px; color: var(--sage); font-size: 12px; }
+    .nav { height: 72px; display: flex; align-items: stretch; gap: 4px; }
+    .nav-button { position: relative; min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 13px; border: 0; color: var(--sage); background: transparent; font-size: 12px; text-align: left; }
+    .nav-button:hover { color: var(--paper); background: var(--nav-hover); }
+    .nav-button.active { color: var(--paper); }
+    .nav-button.active::after { position: absolute; right: 13px; bottom: 0; left: 13px; height: 2px; background: var(--brass); content: ""; }
+    .nav-count { color: var(--brass); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .engine-card { margin-left: auto; text-align: right; }
+    .engine-line { display: flex; align-items: center; justify-content: flex-end; gap: 8px; font-size: 12px; font-weight: 650; }
+    .engine-dot, .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--green); }
+    .engine-dot.warning { background: var(--amber); }
+    .engine-details { display: block; max-width: 260px; margin-top: 4px; overflow: hidden; color: var(--sage); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+    .main { width: 100%; max-width: 1440px; min-width: 0; margin: 0 auto; padding: 0 34px 48px; }
+    .topbar { min-height: 54px; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--rule); }
+    .breadcrumb { color: var(--sage); font-size: 12px; }
+    .breadcrumb strong { color: var(--paper); font-weight: 600; }
+    .topbar-actions { display: flex; align-items: center; gap: 10px; }
+    .theme-toggle { min-height: 38px; display: inline-flex; align-items: center; gap: 8px; padding: 8px 11px; border: 1px solid var(--rule); border-radius: 6px; background: transparent; color: var(--paper); font-size: 12px; font-weight: 620; cursor: pointer; }
+    .theme-toggle:hover { border-color: var(--brass); background: var(--button-hover); }
+    .theme-toggle-icon { color: var(--brass); font-size: 16px; line-height: 1; }
+    .updated-at { color: var(--sage); font-size: 12px; white-space: nowrap; }
+    .button, .button-primary, .button-danger { min-height: 38px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--rule); border-radius: 6px; background: transparent; color: var(--paper); font-size: 12px; font-weight: 620; transition: background .15s, border-color .15s; }
+    .button:hover { border-color: var(--brass); background: var(--button-hover); }
+    .button-primary { border-color: var(--brass); background: var(--brass); color: var(--button-text); }
+    .button-primary:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
+    .button-danger { border-color: var(--danger-line); background: var(--danger-soft); color: var(--red); }
+    .button-danger:hover { background: var(--danger-hover); }
+    .button:disabled, .button-primary:disabled { opacity: .55; cursor: not-allowed; }
+    .icon-button { width: 38px; min-width: 38px; padding: 0; font-size: 17px; }
+    .page { display: none; padding-top: 30px; }
+    .page.active { display: block; }
+    .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
+    h1 { margin: 0 0 6px; font-family: Georgia, "Times New Roman", serif; font-size: clamp(30px, 3.8vw, 42px); font-weight: 500; line-height: 1.1; letter-spacing: -.025em; }
+    .page-heading p { max-width: 620px; margin: 0; color: var(--sage); font-size: 13px; line-height: 1.55; }
+    .welcome { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 18px; padding: 18px 20px; border-left: 3px solid var(--brass); background: var(--surface); }
+    .welcome[hidden] { display: none; }
+    .welcome h2 { margin: 0 0 6px; font-size: 16px; }
+    .welcome p { max-width: 640px; margin: 0; color: var(--sage); font-size: 12px; line-height: 1.55; }
+    .service-health { display: flex; align-items: center; justify-content: space-between; gap: 22px; margin: 24px 0 20px; padding: 15px 18px; border-left: 3px solid var(--green); background: var(--surface); }
+    .service-health.warning { border-left-color: var(--amber); }
+    .health-primary { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .health-primary .status-dot { width: 10px; height: 10px; }
+    .health-primary h2 { margin: 0; font-size: 14px; font-weight: 680; }
+    .health-primary p { margin: 4px 0 0; color: var(--sage); font-size: 12px; line-height: 1.4; }
+    .summary-grid { display: flex; align-items: center; flex: none; }
+    .summary-card { min-width: 94px; padding: 2px 16px; border-left: 1px solid var(--rule); }
+    .summary-card:first-child { border-left: 0; }
+    .summary-label { display: block; color: var(--sage); font-size: 12px; }
+    .summary-value { display: inline-block; margin-top: 4px; font-size: 17px; line-height: 1; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .summary-note { display: none; }
+    .resource-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 34px; margin-bottom: 10px; padding: 4px 18px 18px; border-bottom: 1px solid var(--rule); }
+    .resource-card { min-width: 0; padding: 5px 0 0; }
+    .resource-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .resource-title { color: var(--sage); font-size: 12px; font-weight: 600; }
+    .resource-value { display: block; margin-top: 8px; font-family: Georgia, "Times New Roman", serif; font-size: clamp(26px, 3vw, 34px); font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+    .resource-context { min-height: 30px; margin-top: 4px; color: var(--sage); font-size: 12px; line-height: 1.45; }
+    .meter { height: 3px; margin-top: 11px; overflow: hidden; background: var(--meter-track); }
+    .meter-fill { width: 0; height: 100%; background: var(--brass); transition: width .25s ease; }
+    .meter-fill.memory { background: var(--green); }
+    .resource-footnote { margin: 0 0 22px; padding: 0 18px; color: var(--sage); font-size: 12px; line-height: 1.5; }
+    .content-grid { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(250px, .7fr); gap: 32px; align-items: start; }
+    .panel { min-width: 0; }
+    .panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 9px; padding-bottom: 12px; border-bottom: 1px solid var(--rule); }
+    .panel-heading h2 { margin: 0; font-family: Georgia, "Times New Roman", serif; font-size: 21px; font-weight: 500; }
+    .panel-note { color: var(--sage); font-size: 12px; }
+    .text-button { min-height: 28px; padding: 6px 4px; border: 0; color: var(--brass); background: transparent; font-size: 12px; font-weight: 650; }
+    .text-button:hover { color: var(--accent-hover); text-decoration: underline; }
+    .service-grid { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .service-card { min-width: 0; display: grid; grid-template-columns: minmax(180px, 1.45fr) minmax(120px, .8fr) minmax(150px, 1fr) minmax(105px, .65fr) auto; align-items: center; gap: 14px; padding: 13px 8px; border-bottom: 1px solid var(--row-rule); background: transparent; transition: background .12s; }
+    .service-card:hover { background: var(--surface-hover); }
+    .service-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .service-icon { display: none; }
+    .service-info { min-width: 0; flex: 1; }
+    .service-name { overflow: hidden; color: var(--paper); font-size: 12px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
+    .service-description { margin-top: 3px; color: var(--sage); font-size: 12px; line-height: 1.35; }
+    .service-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-width: 0; color: var(--sage); font-size: 12px; overflow-wrap: anywhere; }
+    .service-readings { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; color: var(--paper); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .service-readings span { min-width: 0; overflow-wrap: anywhere; }
+    .service-state { display: flex; align-items: center; justify-content: space-between; gap: 9px; min-width: 0; }
+    .status-pill { display: inline-flex; align-items: center; gap: 6px; color: var(--sage); font-size: 12px; font-weight: 620; white-space: nowrap; }
+    .status-pill .status-dot { width: 7px; height: 7px; background: var(--inactive-dot); }
+    .status-pill.running { color: var(--green); }
+    .status-pill.running .status-dot { background: var(--green); }
+    .status-pill.stopped { color: var(--amber); }
+    .status-pill.stopped .status-dot { background: var(--amber); }
+    .status-pill.external { color: var(--brass); }
+    .status-pill.external .status-dot { background: var(--brass); }
+    .status-pill.disabled { color: var(--sage); }
+    .service-actions { display: flex; justify-content: flex-end; }
+    .service-actions .button { min-height: 38px; padding: 7px 12px; font-size: 12px; }
+    .service-switch { width: 42px; height: 26px; min-height: 26px; flex: none; position: relative; padding: 0; border: 1px solid var(--switch-line); border-radius: 99px; background: var(--switch-off); transition: background .15s, border-color .15s; }
+    .service-switch::after { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--paper); content: ""; transition: transform .15s; }
+    .service-switch[aria-checked="true"] { border-color: var(--switch-on-line); background: var(--switch-on); }
+    .service-switch[aria-checked="true"]::after { transform: translateX(16px); background: var(--switch-knob); }
+    .service-switch:disabled { opacity: .45; cursor: not-allowed; }
+    .service-link { color: var(--brass); font-weight: 620; }
+    .service-link:hover { color: var(--accent-hover); text-decoration: underline; }
+    .empty-state { padding: 22px 8px; border-bottom: 1px solid var(--rule); color: var(--sage); text-align: left; font-size: 12px; line-height: 1.6; }
+    .activity-panel { min-width: 0; min-height: 180px; padding-left: 23px; border-left: 1px solid var(--rule); }
+    .activity-list { display: grid; gap: 0; }
+    .activity-row { display: flex; align-items: flex-start; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--row-rule); }
+    .activity-row:last-child { border-bottom: 0; }
+    .activity-mark { width: 7px; height: 7px; flex: none; margin-top: 5px; border-radius: 50%; background: var(--brass); }
+    .activity-mark.completed { background: var(--green); }
+    .activity-mark.failed { background: var(--red); }
+    .activity-copy { min-width: 0; flex: 1; }
+    .activity-title { font-size: 12px; font-weight: 620; }
+    .activity-meta { display: block; margin-top: 4px; color: var(--sage); font-size: 12px; }
+    .filter-bar { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 13px; }
+    .filter-bar input, .filter-bar select { min-height: 39px; padding: 8px 11px; border: 1px solid var(--rule); border-radius: 5px; color: var(--paper); background: var(--surface); }
+    .filter-bar input { min-width: 220px; flex: 1; }
+    .filter-bar select { min-width: 160px; }
+    .notice { margin: 12px 0 15px; padding: 11px 13px; border-left: 2px solid var(--amber); color: var(--amber); background: var(--warning-soft); font-size: 12px; line-height: 1.5; }
+    .notice[hidden] { display: none; }
+    .notice.error { border-left-color: var(--red); color: var(--red); background: var(--danger-soft); }
+    .toast { position: fixed; right: 22px; bottom: 22px; z-index: 9; max-width: min(440px, calc(100vw - 32px)); padding: 12px 15px; border-left: 3px solid var(--green); color: var(--paper); background: var(--success-soft); font-size: 12px; opacity: 0; pointer-events: none; transform: translateY(8px); transition: opacity .18s, transform .18s; }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.error { border-left-color: var(--red); background: var(--danger-soft); }
+    dialog { width: min(560px, calc(100vw - 28px)); max-height: min(86vh, 800px); overflow: auto; padding: 0; border: 1px solid var(--rule); border-radius: 4px; color: var(--paper); background: var(--surface); }
+    dialog::backdrop { background: var(--backdrop); }
+    .dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 18px 19px 14px; border-bottom: 1px solid var(--rule); }
+    .dialog-head h2 { margin: 0; font-family: Georgia, "Times New Roman", serif; font-size: 20px; font-weight: 500; }
+    .dialog-description { margin: 5px 0 0; color: var(--sage); font-size: 12px; line-height: 1.5; }
+    .dialog-body { padding: 17px 19px 19px; }
+    .detail-list { display: grid; grid-template-columns: 110px minmax(0,1fr); gap: 9px 12px; color: var(--sage); font-size: 12px; }
+    .detail-list dt { color: var(--paper); }
+    .detail-list dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: var(--paper); }
+    .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
+    .dialog-actions .button, .dialog-actions .button-primary, .dialog-actions .button-danger { min-height: 40px; font-size: 12px; }
+    .confirm-label { display: block; margin-top: 14px; color: var(--sage); font-size: 12px; }
+    .confirm-label input { width: 100%; margin-top: 7px; padding: 10px 11px; border: 1px solid var(--rule); border-radius: 4px; color: var(--paper); background: var(--canvas); }
+    pre { max-height: 50vh; overflow: auto; margin: 0; padding: 12px; border: 1px solid var(--rule); color: var(--paper); background: var(--code-bg); font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .connection-notice { display: none; margin: 15px 0 0; padding: 12px 14px; border-left: 2px solid var(--red); color: var(--red); background: var(--danger-soft); font-size: 12px; }
+    .connection-notice.visible { display: block; }
+    @media (max-width: 1240px) {
+      .global-inner { gap: 17px; padding-right: 23px; padding-left: 23px; }
+      .nav-button { padding-right: 9px; padding-left: 9px; }
+      .service-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "top state" "meta actions" "readings actions"; gap: 8px 12px; }
+      .service-top { grid-area: top; } .service-meta { grid-area: meta; } .service-readings { grid-area: readings; } .service-state { grid-area: state; justify-content: flex-end; } .service-actions { grid-area: actions; align-items: center; }
+      .content-grid { grid-template-columns: minmax(0, 1fr); }
+      .activity-panel { padding: 20px 0 0; border-top: 1px solid var(--rule); border-left: 0; }
+    }
+    @media (max-width: 880px) {
+      .global-inner { min-height: 0; display: grid; grid-template-columns: 1fr auto; gap: 7px 12px; padding: 12px 18px 0; }
+      .nav { height: 46px; grid-column: 1 / -1; overflow-x: auto; }
+      .nav-button { min-height: 42px; flex: none; padding: 0 11px; }
+      .engine-card { align-self: start; }
+      .engine-details { display: none; }
+      .main { padding-right: 18px; padding-left: 18px; }
+      .service-health { align-items: flex-start; flex-direction: column; gap: 14px; }
+      .summary-grid { width: 100%; justify-content: space-around; border-top: 1px solid var(--rule); padding-top: 12px; }
+      .summary-card { min-width: 0; flex: 1; padding: 2px 10px; }
+      .summary-card:first-child { padding-left: 0; }
+      .content-grid { grid-template-columns: minmax(0, 1fr); gap: 27px; }
+      .activity-panel { padding: 20px 0 0; border-top: 1px solid var(--rule); border-left: 0; }
+    }
+    @media (max-width: 700px) {
+      .global-inner { padding-right: 14px; padding-left: 14px; }
+      .nav { gap: 1px; }
+      .nav-button { padding: 0 9px; font-size: 12px; }
+      .main { padding: 0 14px 32px; }
+      .topbar { min-height: 50px; }
+      .updated-at { max-width: 118px; overflow: hidden; font-size: 12px; text-overflow: ellipsis; }
+      .button, .button-primary { min-height: 36px; padding: 7px 9px; font-size: 12px; }
+      .theme-toggle { width: 36px; min-width: 36px; min-height: 36px; justify-content: center; padding: 0; }
+      .theme-toggle-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+      .page { padding-top: 22px; }
+      .page-heading { align-items: flex-start; flex-direction: column; }
+      .welcome { align-items: flex-start; flex-direction: column; padding: 15px; }
+      .service-health { margin-top: 18px; padding: 14px; }
+      .resource-grid { grid-template-columns: 1fr; gap: 19px; padding: 4px 14px 16px; }
+      .resource-footnote { padding: 0 14px; }
+      .service-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "top state" "meta actions" "readings actions"; gap: 8px 12px; padding: 13px 4px; }
+      .service-top { grid-area: top; }
+      .service-meta { grid-area: meta; }
+      .service-readings { grid-area: readings; font-size: 12px; }
+      .service-state { grid-area: state; justify-content: flex-end; }
+      .service-actions { grid-area: actions; align-items: center; }
+      .service-actions .button { white-space: nowrap; }
+      .filter-bar input { min-width: 100%; }
+      .filter-bar select { flex: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; } }
+    .noscript-note { margin: 16px; padding: 14px 16px; border-left: 3px solid var(--amber); background: var(--warning-soft); font-size: 13px; line-height: 1.55; }
+  </style>
+</head>
+<body>
+  <noscript><p class="noscript-note">NYAMS needs JavaScript for the control center. Enable JavaScript for this local page, or manage the stack from the terminal with <code>nyams status</code>, <code>nyams start</code>, and <code>nyams stop</code>.</p></noscript>
+  <div class="app-shell">
+    <header class="global-header" aria-label="NYAMS navigation">
+      <div class="global-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div><div class="brand-name">NYAMS</div><span class="brand-tag">Media stack manager</span></div></div>
+        <nav class="nav" aria-label="Main navigation">
+          <button class="nav-button active" data-action="view" data-view="overview" aria-current="page">Overview</button>
+          <button class="nav-button" data-action="view" data-view="services">Services <span class="nav-count" id="nav-count">—</span></button>
+          <button class="nav-button" data-action="view" data-view="activity">Activity</button>
+          <button class="nav-button" data-action="configure">Configuration</button>
+        </nav>
+        <div class="engine-card"><div class="engine-line"><i class="engine-dot" id="engine-dot"></i><span id="engine-label">Connecting to Podman</span></div><small class="engine-details" id="media-dir">Loading stack details…</small></div>
+      </div>
+    </header>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="breadcrumb">NYAMS <span aria-hidden="true">/</span> <strong id="crumb-title">Overview</strong></div>
+        <div class="topbar-actions"><span class="updated-at" id="updated-at">Waiting for first refresh</span><button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" aria-label="Switch to dark mode"><span class="theme-toggle-icon" aria-hidden="true">◐</span><span class="theme-toggle-label" id="theme-toggle-label">Dark mode</span></button><button class="button icon-button" id="refresh" title="Refresh dashboard" aria-label="Refresh dashboard">↻</button><button class="button" data-action="configure">Configure</button><button class="button" id="sign-out" type="button">Sign out</button></div>
+      </header>
+      <div class="connection-notice" id="connection-notice" role="status"></div>
+
+      <section class="page active" id="view-overview" aria-labelledby="overview-title">
+        <div class="page-heading"><div><h1 id="overview-title">Your media stack</h1><p>See what’s running, check this machine’s load, and manage each service.</p></div></div>
+        <section class="welcome" id="first-run" hidden><div><h2>Welcome to NYAMS</h2><p>Choose your media server, storage, and services. Your selections are saved here, and setup progress returns to this dashboard.</p></div><button class="button-primary" data-action="configure">Set up NYAMS</button></section>
+        <section class="service-health" id="service-health" aria-label="Stack health">
+          <div class="health-primary"><i class="status-dot" id="health-dot"></i><div><h2 id="health-title">Checking services…</h2><p id="health-detail">Waiting for a live service snapshot.</p></div></div>
+          <div class="summary-grid" aria-label="Service summary">
+            <div class="summary-card"><span class="summary-label">Enabled</span><strong class="summary-value" id="stat-enabled">—</strong></div>
+            <div class="summary-card"><span class="summary-label">Running</span><strong class="summary-value" id="stat-running">—</strong></div>
+            <div class="summary-card"><span class="summary-label">Attention</span><strong class="summary-value" id="stat-stopped">—</strong></div>
+            <div class="summary-card"><span class="summary-label">External</span><strong class="summary-value" id="stat-external">—</strong></div>
+          </div>
+        </section>
+        <div class="resource-grid" aria-label="Live resource usage">
+          <article class="resource-card"><div class="resource-head"><span class="resource-title">CPU used by local services</span><span class="panel-note" id="cpu-count">—</span></div><strong class="resource-value" id="resource-cpu">—</strong><div class="resource-context" id="cpu-context">Waiting for Podman metrics…</div><div class="meter" role="progressbar" id="cpu-meter" aria-label="NYAMS container CPU use as a percentage of total host capacity" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="meter-fill" id="cpu-fill"></div></div></article>
+          <article class="resource-card"><div class="resource-head"><span class="resource-title">Memory used by local services</span><span class="panel-note" id="memory-percent">—</span></div><strong class="resource-value" id="resource-memory">—</strong><div class="resource-context" id="memory-context">Waiting for Podman metrics…</div><div class="meter" role="progressbar" id="memory-meter" aria-label="Container RAM as a percentage of host RAM" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="meter-fill memory" id="memory-fill"></div></div></article>
+        </div>
+        <p class="resource-footnote">CPU is a brief Podman sample normalized across logical CPUs. Resource snapshots refresh every 10 seconds.</p>
+        <div class="content-grid">
+          <section class="panel"><div class="panel-heading"><div><h2>Services</h2><span class="panel-note" id="service-overview-note">Your selected apps and their current state</span></div><button class="text-button" data-action="view" data-view="services">All services</button></div><div class="service-grid" id="overview-services"></div></section>
+          <section class="activity-panel"><div class="panel-heading"><div><h2>Recent activity</h2><span class="panel-note">Container changes and setup jobs</span></div><button class="text-button" data-action="view" data-view="activity">All activity</button></div><div class="activity-list" id="recent-activity"></div></section>
+        </div>
+      </section>
+
+      <section class="page" id="view-services" aria-labelledby="services-title">
+        <div class="page-heading"><div><h1 id="services-title">Services</h1><p>Enable apps, open their web interfaces, and control their containers.</p></div><button class="button-primary" data-action="configure">Edit configuration</button></div>
+        <div class="filter-bar"><input id="service-search" type="search" placeholder="Search services" aria-label="Search services"><select id="service-filter" aria-label="Filter services"><option value="all">All services</option><option value="running">Running</option><option value="attention">Needs attention</option><option value="external">External</option><option value="disabled">Disabled</option></select></div>
+        <section class="panel"><div class="panel-heading"><h2>Service inventory</h2><span class="panel-note">State and controls update automatically</span></div><div class="service-grid" id="all-services"></div></section>
+      </section>
+
+      <section class="page" id="view-activity" aria-labelledby="activity-title">
+        <div class="page-heading"><div><h1 id="activity-title">Activity</h1><p>Follow setup changes and service operations.</p></div><button class="button" id="activity-refresh">Refresh activity</button></div>
+        <section class="panel"><div class="panel-heading"><div><h2>Recent operations</h2><span class="panel-note">Latest tasks</span></div></div><div class="activity-list" id="all-activity"></div></section>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="detail-dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head"><div><h2 id="dialog-title">Service details</h2><p class="dialog-description" id="dialog-description"></p></div><button class="button icon-button" data-action="close-dialog" aria-label="Close dialog">×</button></div>
+    <div class="dialog-body" id="dialog-body"></div>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script nonce="{{NONCE}}">
+    const BASE = '';
+    const CSRF = '{{CSRF}}';
+    const themeToggle = document.getElementById('theme-toggle');
+    const themeToggleLabel = document.getElementById('theme-toggle-label');
+    let state = null;
+    let services = [];
+    let toastTimer;
+
+    function syncThemeToggle() {
+      const isDark = document.documentElement.dataset.theme === 'dark';
+      themeToggle.setAttribute('aria-pressed', String(isDark));
+      themeToggle.setAttribute('aria-label', 'Switch to ' + (isDark ? 'light' : 'dark') + ' mode');
+      themeToggleLabel.textContent = isDark ? 'Light mode' : 'Dark mode';
+      document.querySelector('meta[name="theme-color"]').content = isDark ? '#111827' : '#F4F6F9';
+    }
+    themeToggle.addEventListener('click', () => {
+      const nextTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = nextTheme;
+      try { localStorage.setItem('nyams-theme', nextTheme); } catch (_) { /* Theme remains available for this page. */ }
+      syncThemeToggle();
+    });
+    document.getElementById('sign-out').addEventListener('click', async () => {
+      try { await fetch('/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ csrf: CSRF }) }); } catch (_) {}
+      window.location.assign('/login');
+    });
+    syncThemeToggle();
+
+    async function api(path, options = {}) {
+      const response = await fetch(BASE + path, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
+      let data;
+      try { data = await response.json(); } catch (_) { throw new Error('NYAMS returned an unreadable response. Refresh and try again.'); }
+      if (response.status === 401) { window.location.assign('/login?next=' + encodeURIComponent(location.pathname)); throw new Error('Sign in required.'); }
+      if (!response.ok) throw new Error(data.error || data.message || `Request failed (${response.status})`);
+      return data;
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+    }
+
+    function notify(message, error = false) {
+      const toast = document.getElementById('toast');
+      toast.setAttribute('role', error ? 'alert' : 'status');
+      toast.setAttribute('aria-live', error ? 'assertive' : 'polite');
+      toast.textContent = message;
+      toast.className = `toast show${error ? ' error' : ''}`;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('show'), 3600);
+    }
+
+    function formatBytes(value) {
+      if (!Number.isFinite(value) || value < 0) return 'Unavailable';
+      const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+      let amount = value;
+      let index = 0;
+      while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index += 1; }
+      return `${amount.toFixed(index === 0 ? 0 : amount >= 100 ? 0 : 1)} ${units[index]}`;
+    }
+
+    function formatCpuPercent(value) {
+      if (!Number.isFinite(value) || value < 0) return 'Unavailable';
+      return value > 0 && value < 0.1 ? '<0.1%' : `${value.toFixed(1)}%`;
+    }
+
+    function localUrl(service) {
+      if (!service.url) return '';
+      try {
+        const url = new URL(service.url, location.href);
+        if (service.mode !== 'external' && ['localhost', '127.0.0.1'].includes(url.hostname) && !['localhost', '127.0.0.1'].includes(location.hostname)) url.hostname = location.hostname;
+        return url.href;
+      } catch (_) { return ''; }
+    }
+
+    function serviceState(service) {
+      if (!service.enabled) return ['Disabled', 'disabled'];
+      if (service.mode === 'external') return ['External', 'external'];
+      const status = String(service.state || '').toLowerCase();
+      if (status === 'running') return ['Running', 'running'];
+      if (status === 'paused') return ['Paused', 'stopped'];
+      if (!service.configured) return ['Not installed', 'stopped'];
+      if (status && status !== 'stopped') return [status.charAt(0).toUpperCase() + status.slice(1), 'stopped'];
+      return ['Stopped', 'stopped'];
+    }
+
+    function serviceCard(service) {
+      const [label, className] = serviceState(service);
+      const href = localUrl(service);
+      const isRunning = service.mode === 'local' && String(service.state).toLowerCase() === 'running';
+      const readings = service.mode === 'external'
+        ? 'Resource use is reported by the external host.'
+        : !isRunning
+          ? 'Live readings appear while this service is running.'
+          : Number.isFinite(service.cpuPercent) && Number.isFinite(service.memoryBytes)
+            ? `${formatCpuPercent(service.cpuPercent)} host CPU · ${formatBytes(service.memoryBytes)} RAM`
+            : 'Podman did not return a complete resource reading.';
+      const locationLabel = service.mode === 'external' ? 'External instance' : service.port ? `Local · port ${service.port}` : 'Local background service';
+      const openLink = href ? `<a class="service-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${service.mode === 'external' ? 'Open service' : 'Open app'}</a>` : '';
+      return `<article class="service-card">
+        <div class="service-top"><div class="service-info"><div class="service-name">${escapeHtml(service.title)}</div><div class="service-description">${escapeHtml(service.description)}</div></div></div>
+        <div class="service-meta"><span>${locationLabel}</span>${openLink}</div>
+        <div class="service-readings"><span>${readings}</span></div>
+        <div class="service-state"><span class="status-pill ${className}"><i class="status-dot"></i>${label}</span><button class="service-switch" type="button" role="switch" aria-checked="${service.enabled}" aria-label="${service.enabled ? 'Disable' : 'Enable'} ${escapeHtml(service.title)}" data-action="toggle" data-service="${escapeHtml(service.name)}" data-enabled="${!service.enabled}" ${state && !state.configured ? 'disabled title="Configure the stack first"' : ''}></button></div>
+        <div class="service-actions"><button class="button" data-action="manage" data-service="${escapeHtml(service.name)}">Manage</button></div>
+      </article>`;
+    }
+
+    function renderSummary() {
+      document.getElementById('first-run').hidden = state.configured;
+      document.getElementById('stat-enabled').textContent = state.summary.total;
+      document.getElementById('stat-running').textContent = state.summary.running;
+      document.getElementById('stat-stopped').textContent = state.summary.stopped;
+      document.getElementById('stat-external').textContent = state.summary.external;
+      document.getElementById('nav-count').textContent = state.summary.total;
+      const health = document.getElementById('service-health');
+      const healthTitle = document.getElementById('health-title');
+      const healthDetail = document.getElementById('health-detail');
+      const healthDot = document.getElementById('health-dot');
+      const needsAttention = Boolean(state.engineError) || state.summary.stopped > 0 || !state.configured || (state.configured && !state.summary.running && !state.summary.external);
+      health.classList.toggle('warning', needsAttention);
+      healthDot.style.background = state.engineError ? 'var(--red)' : needsAttention ? 'var(--amber)' : 'var(--green)';
+      if (!state.configured) {
+        healthTitle.textContent = 'Set up your media stack';
+        healthDetail.textContent = 'Choose a media server, select services, and set their connections.';
+      } else if (state.engineError) {
+        healthTitle.textContent = 'Podman needs attention';
+        healthDetail.textContent = state.engineError;
+      } else if (state.summary.stopped) {
+        healthTitle.textContent = `${state.summary.stopped} local service${state.summary.stopped === 1 ? '' : 's'} need attention`;
+        healthDetail.textContent = `${state.summary.running} running · ${state.summary.external} hosted externally (not health-checked by NYAMS)`;
+      } else if (!state.summary.running && state.summary.external) {
+        healthTitle.textContent = 'No local services are running';
+        healthDetail.textContent = `${state.summary.external} external service${state.summary.external === 1 ? '' : 's'} configured; NYAMS does not health-check external instances.`;
+      } else if (!state.summary.running) {
+        healthTitle.textContent = 'No services are running';
+        healthDetail.textContent = 'Enable a service or check Configuration to get started.';
+      } else {
+        healthTitle.textContent = 'Your local services are running';
+        healthDetail.textContent = `${state.summary.running} local running · ${state.summary.external} hosted externally (not health-checked by NYAMS)`;
+      }
+      document.getElementById('service-overview-note').textContent = `${state.summary.total} enabled · ${state.summary.external} external`;
+      document.getElementById('media-dir').textContent = state.mediaDirectory || 'No media folder selected';
+      const engine = document.getElementById('engine-label');
+      const engineDot = document.getElementById('engine-dot');
+      engine.textContent = state.engineError ? 'Podman unavailable' : state.configured ? 'Podman connected' : 'Setup needed';
+      engineDot.classList.toggle('warning', Boolean(state.engineError) || !state.configured);
+    }
+
+    function renderResources() {
+      const resources = state.resources || {};
+      const cpuValue = document.getElementById('resource-cpu');
+      const cpuContext = document.getElementById('cpu-context');
+      const cpuCount = document.getElementById('cpu-count');
+      const cpuFill = document.getElementById('cpu-fill');
+      const cpuMeter = document.getElementById('cpu-meter');
+      const memoryValue = document.getElementById('resource-memory');
+      const memoryPercent = document.getElementById('memory-percent');
+      const memoryContext = document.getElementById('memory-context');
+      const memoryFill = document.getElementById('memory-fill');
+      const memoryMeter = document.getElementById('memory-meter');
+      if (!resources.available) {
+        cpuValue.textContent = memoryValue.textContent = 'Unavailable';
+        cpuContext.textContent = memoryContext.textContent = 'Podman did not return a resource snapshot.';
+        cpuCount.textContent = memoryPercent.textContent = '—';
+        cpuFill.style.width = memoryFill.style.width = '0%';
+        cpuMeter.setAttribute('aria-valuenow', '0');
+        memoryMeter.setAttribute('aria-valuenow', '0');
+        return;
+      }
+      cpuCount.textContent = `${resources.runningContainers} running`;
+      if (Number.isFinite(resources.cpuPercent)) {
+        const cpu = Math.max(0, resources.cpuPercent);
+        cpuValue.textContent = `${formatCpuPercent(cpu)} of host`;
+        cpuContext.textContent = Number.isFinite(resources.cpuCores) && Number.isFinite(resources.hostCpuCount)
+          ? `Using ${resources.cpuCores.toFixed(2)} of ${resources.hostCpuCount} logical CPU cores.`
+          : 'CPU use is normalized to total host capacity.';
+        cpuFill.style.width = `${Math.min(100, cpu)}%`;
+        cpuMeter.setAttribute('aria-valuenow', String(Math.min(100, cpu)));
+      } else {
+        cpuValue.textContent = 'Unavailable';
+        cpuContext.textContent = 'Podman missed a reading for at least one running container.';
+        cpuFill.style.width = '0%';
+        cpuMeter.setAttribute('aria-valuenow', '0');
+      }
+      if (Number.isFinite(resources.memoryBytes)) {
+        memoryValue.textContent = formatBytes(resources.memoryBytes);
+        if (Number.isFinite(resources.hostMemoryBytes) && resources.hostMemoryBytes > 0) {
+          const percent = resources.memoryBytes / resources.hostMemoryBytes * 100;
+          memoryPercent.textContent = `${percent.toFixed(1)}% of host RAM`;
+          memoryContext.textContent = `${formatBytes(resources.memoryBytes)} used out of ${formatBytes(resources.hostMemoryBytes)} installed RAM.`;
+          memoryFill.style.width = `${Math.min(100, percent)}%`;
+          memoryMeter.setAttribute('aria-valuenow', String(Math.min(100, percent)));
+        } else {
+          memoryPercent.textContent = 'Host total unavailable';
+          memoryContext.textContent = `${formatBytes(resources.memoryBytes)} used by running NYAMS containers.`;
+          memoryFill.style.width = '0%';
+          memoryMeter.setAttribute('aria-valuenow', '0');
+        }
+      } else {
+        memoryValue.textContent = 'Unavailable';
+        memoryPercent.textContent = '—';
+        memoryContext.textContent = 'Podman missed a memory reading for at least one running container.';
+        memoryFill.style.width = '0%';
+        memoryMeter.setAttribute('aria-valuenow', '0');
+      }
+    }
+
+    function renderActivity(target, jobs, limit = Infinity) {
+      const rows = jobs.slice(0, limit).map(job => `<div class="activity-row"><i class="activity-mark ${escapeHtml(job.status)}"></i><div class="activity-copy"><div class="activity-title">${escapeHtml(job.title)}</div><small class="activity-meta">${escapeHtml(job.status)} · ${new Date(job.created * 1000).toLocaleString()}</small></div><button class="text-button" data-action="job" data-job="${escapeHtml(job.id)}">Output</button></div>`);
+      target.innerHTML = rows.join('') || '<div class="empty-state">No activity yet. Setup and service actions will appear here.</div>';
+    }
+
+    function renderServices() {
+      const selected = services.filter(service => service.enabled || service.configured);
+      document.getElementById('overview-services').innerHTML = selected.map(serviceCard).join('') || '<div class="empty-state">No services selected. Configure your stack to choose the apps you need.</div>';
+      const query = document.getElementById('service-search').value.trim().toLowerCase();
+      const filter = document.getElementById('service-filter').value;
+      const visible = services.filter(service => {
+        const matchesQuery = !query || service.title.toLowerCase().includes(query) || service.name.toLowerCase().includes(query);
+        const matchesFilter = filter === 'all'
+          || filter === 'running' && service.enabled && service.mode === 'local' && service.state === 'running'
+          || filter === 'attention' && service.enabled && service.mode === 'local' && service.state !== 'running'
+          || filter === 'external' && service.enabled && service.mode === 'external'
+          || filter === 'disabled' && !service.enabled;
+        return matchesQuery && matchesFilter;
+      });
+      document.getElementById('all-services').innerHTML = visible.map(serviceCard).join('') || '<div class="empty-state">No services match these filters.</div>';
+    }
+
+    function render() {
+      if (!state) return;
+      const active = document.activeElement;
+      const focusKey = active && active.dataset && (active.dataset.service || active.dataset.job)
+        ? {action: active.dataset.action, service: active.dataset.service, job: active.dataset.job}
+        : null;
+      services = state.services || [];
+      renderSummary();
+      renderResources();
+      renderServices();
+      const jobs = state.jobs || [];
+      renderActivity(document.getElementById('recent-activity'), jobs, 4);
+      renderActivity(document.getElementById('all-activity'), jobs);
+      if (focusKey && document.activeElement === document.body) {
+        const replacement = [...document.querySelectorAll('[data-action]')].find(element =>
+          element.dataset.action === focusKey.action &&
+          element.dataset.service === focusKey.service &&
+          element.dataset.job === focusKey.job);
+        if (replacement) replacement.focus({preventScroll: true});
+      }
+    }
+
+    let refreshing = false;
+    async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
+      const notice = document.getElementById('connection-notice');
+      try {
+        state = await api('/api/state');
+        render();
+        notice.className = 'connection-notice';
+        document.getElementById('updated-at').textContent = `Updated ${new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'})}`;
+      } catch (error) {
+        notice.textContent = state ? `Could not refresh: ${error.message}. Showing the last successful snapshot.` : `Could not load NYAMS: ${error.message}. Check Podman and refresh.`;
+        notice.setAttribute('role', 'alert');
+        notice.className = 'connection-notice visible';
+      } finally { refreshing = false; }
+    }
+
+    function showView(name) {
+      document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `view-${name}`));
+      document.querySelectorAll('.nav-button[data-action="view"]').forEach(button => { const active = button.dataset.view === name; button.classList.toggle('active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
+      const current = document.querySelector(`.nav-button[data-action="view"][data-view="${name}"]`);
+      document.getElementById('crumb-title').textContent = current ? current.textContent.trim() : 'Overview';
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    }
+
+    function openConfigure() { window.location.assign('/configure'); }
+    function showDialog(title, description, body) {
+      delete document.getElementById('detail-dialog').dataset.jobId;
+      document.getElementById('dialog-title').textContent = title;
+      document.getElementById('dialog-description').textContent = description || '';
+      document.getElementById('dialog-body').innerHTML = body;
+      const dialog = document.getElementById('detail-dialog');
+      if (!dialog.open) dialog.showModal();
+    }
+
+    function manageService(name) {
+      const service = services.find(item => item.name === name);
+      if (!service) return;
+      const [label] = serviceState(service);
+      const href = localUrl(service);
+      const rows = [
+        `<dt>Status</dt><dd>${escapeHtml(label)}</dd>`,
+        `<dt>Placement</dt><dd>${service.mode === 'external' ? 'External service' : service.port ? `Local · port ${service.port}` : 'Local background service'}</dd>`,
+        `<dt>Container</dt><dd>${escapeHtml(service.containerName || 'Not created')}</dd>`,
+      ];
+      if (service.image) rows.push(`<dt>Image</dt><dd>${escapeHtml(service.image)}</dd>`);
+      if (service.mode === 'external') {
+        rows.push(`<dt>URL</dt><dd>${href ? `<a class="service-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">Open service ↗</a>` : 'No external URL saved'}</dd>`);
+      } else if (String(service.state).toLowerCase() === 'running') {
+        const readings = Number.isFinite(service.cpuPercent) && Number.isFinite(service.memoryBytes)
+          ? `${formatCpuPercent(service.cpuPercent)} host CPU · ${formatBytes(service.memoryBytes)} RAM`
+          : 'Podman did not return a complete resource reading.';
+        rows.push(`<dt>Resources</dt><dd>${readings}</dd>`);
+        if (service.network && service.network !== '—') rows.push(`<dt>Network I/O</dt><dd>${escapeHtml(service.network)}</dd>`);
+      }
+      const details = `<dl class="detail-list">${rows.join('')}</dl>`;
+      let actions = '';
+      if (service.mode === 'external') {
+        actions = `<button class="button-primary" data-action="configure">Edit connection</button>`;
+      } else if (!service.enabled) {
+        actions = `<button class="button-primary" data-action="enable" data-service="${escapeHtml(name)}">Enable and start</button><button class="button" data-action="configure">Edit configuration</button>`;
+      } else if (!service.configured) {
+        actions = `<button class="button-primary" data-action="configure">Add to stack</button>`;
+      } else {
+        const stateName = String(service.state || '').toLowerCase();
+        if (stateName === 'running') {
+          actions += `<button class="button" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="restart">Restart</button><button class="button" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="stop">Stop</button>`;
+          actions += `<button class="button" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="pause">Pause</button>`;
+        } else if (stateName === 'paused') {
+          actions += `<button class="button-primary" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="resume">Resume</button>`;
+        } else {
+          actions += `<button class="button-primary" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="start">Start</button>`;
+        }
+        actions += `<button class="button" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="update">Update</button><button class="button" data-action="logs" data-service="${escapeHtml(name)}">View logs</button><button class="button" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="remove">Remove container</button><button class="button-danger" data-action="service-op" data-service="${escapeHtml(name)}" data-operation="destroy">Destroy service data</button>`;
+      }
+      showDialog(`Manage ${service.title}`, 'Actions apply to this service only. Removing a container keeps its saved data.', `${details}<div class="dialog-actions">${actions}</div>`);
+    }
+
+    function showDestroyPrompt(name, message) {
+      showDialog('Destroy service data?', message, `<label class="confirm-label">Type <strong>${escapeHtml(name)}</strong> to confirm<input id="destroy-confirm" autocomplete="off" placeholder="${escapeHtml(name)}"></label><div class="dialog-actions"><button class="button-danger" data-action="confirm-destroy" data-service="${escapeHtml(name)}">Destroy service data</button><button class="button" data-action="close-dialog">Cancel</button></div>`);
+    }
+
+    async function runServiceAction(name, operation, confirm = '') {
+      document.querySelectorAll('[data-action="service-op"],[data-action="confirm-destroy"]').forEach(b=>b.disabled=true);
+      try {
+        const data = await api(`/api/services/${encodeURIComponent(name)}/${operation}`, {method:'POST', body:JSON.stringify({csrf:CSRF, confirm})});
+        if (data.confirm) { showDestroyPrompt(name, data.message); return; }
+        document.getElementById('detail-dialog').close();
+        await refresh();
+        if (data.jobId) { await showJob(data.jobId); watchJob(data.jobId); }
+      } catch (error) { document.querySelectorAll('button[disabled]').forEach(b=>b.disabled=false); notify(error.message, true); }
+    }
+
+    async function toggleService(name, enabled) {
+      document.querySelectorAll('[data-action="toggle"],[data-action="enable"]').forEach(b=>b.disabled=true);
+      try {
+        const data = await api(`/api/services/${encodeURIComponent(name)}/configure`, {method:'POST', body:JSON.stringify({csrf:CSRF, enabled})});
+        document.getElementById('detail-dialog').close();
+        await refresh();
+        if (data.jobId) { await showJob(data.jobId); watchJob(data.jobId); }
+      } catch (error) { notify(error.message, true); }
+    }
+
+    async function showJob(id) {
+      try {
+        const job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+        showDialog(job.title, `${job.status} · live command output`, `<pre id="job-output">${escapeHtml(job.output || 'Waiting for output…')}</pre>`);
+        document.getElementById('detail-dialog').dataset.jobId = id;
+      } catch (error) { notify(error.message, true); }
+    }
+
+    let watchToken = 0;
+    async function watchJob(id) {
+      const token = ++watchToken;
+      for (let attempt = 0; attempt < 720; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (token !== watchToken) return;
+        try {
+          const job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+          await refresh();
+          const dialog = document.getElementById('detail-dialog');
+          if (dialog.open && dialog.dataset.jobId === id) {
+            document.getElementById('dialog-description').textContent = `${job.status} · live command output`;
+            const output = document.getElementById('job-output');
+            if (output) { output.textContent = job.output || 'Waiting for output…'; output.scrollTop = output.scrollHeight; }
+          }
+          if (['completed', 'failed'].includes(job.status)) {
+            notify(job.status === 'completed' ? `${job.title} complete` : `${job.title} failed`, job.status === 'failed');
+            return;
+          }
+        } catch (_) { return; }
+      }
+    }
+
+    async function showLogs(name) {
+      try {
+        const data = await api(`/api/logs/${encodeURIComponent(name)}?tail=200`);
+        showDialog(`${name} logs`, 'Recent container output', `<pre>${escapeHtml(data.output || 'No logs available.')}</pre>`);
+      } catch (error) { notify(error.message, true); }
+    }
+
+    document.addEventListener('click', event => {
+      const button = event.target.closest('[data-action]');
+      if (!button) return;
+      const {action, view, service, operation, job} = button.dataset;
+      if (action === 'view') showView(view);
+      else if (action === 'configure') openConfigure();
+      else if (action === 'manage') manageService(service);
+      else if (action === 'refresh') refresh();
+      else if (action === 'close-dialog') document.getElementById('detail-dialog').close();
+      else if (action === 'enable') toggleService(service, true);
+      else if (action === 'toggle') toggleService(service, button.dataset.enabled === 'true');
+      else if (action === 'service-op') runServiceAction(service, operation);
+      else if (action === 'logs') showLogs(service);
+      else if (action === 'job') showJob(job);
+      else if (action === 'confirm-destroy') {
+        const input = document.getElementById('destroy-confirm');
+        if (input && input.value === service) runServiceAction(service, 'destroy', input.value);
+        else notify(`Enter ${service} exactly to confirm.`, true);
+      }
+    });
+
+    document.getElementById('detail-dialog').addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.id === 'destroy-confirm') {
+        event.preventDefault();
+        document.querySelector('[data-action="confirm-destroy"]')?.click();
+      }
+    });
+    document.getElementById('detail-dialog').addEventListener('click', event => {
+      if (event.target === event.currentTarget) event.currentTarget.close();
+    });
+    document.getElementById('refresh').addEventListener('click', refresh);
+    document.getElementById('activity-refresh').addEventListener('click', refresh);
+    document.getElementById('service-search').addEventListener('input', renderServices);
+    document.getElementById('service-filter').addEventListener('change', renderServices);
+    const pendingJob = new URLSearchParams(location.search).get('job');
+    refresh().then(() => {
+      if (pendingJob) { showView('activity'); showJob(pendingJob).then(() => watchJob(pendingJob)); }
+    });
+    setInterval(refresh, 10000);
+  </script>
+</body>
+</html>

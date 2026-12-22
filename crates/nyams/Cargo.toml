@@ -1,0 +1,19 @@
+[package]
+name = "nyams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nyams media stack manager (Rust)"
+[[bin]]
+name = "nyams"
+path = "src/main.rs"
+[dependencies]
+nyams-config = { path = "../config" }
+nyams-compose = { path = "../compose" }
+nyams-dashboard = { path = "../dashboard" }
+nyams-arr = { path = "../arr" }
+nyams-cli = { path = "../cli" }
+nyams-backup = { path = "../backup" }
+nyams-doctor = { path = "../doctor" }
+nyams-podman = { path = "../podman" }
+serde_json = "1"

@@ -1,0 +1,11 @@
+[package]
+name = "nyams-cli"
+version.workspace = true
+edition.workspace = true
+description = "NYAMS CLI layer (std-only, zero dependencies)"
+license = "MIT"
+
+[lib]
+name = "nyams_cli"
+path = "src/lib.rs"
+

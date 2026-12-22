@@ -1,0 +1,29 @@
+# nyams doctor (Rust, squad G)
+
+Std-only, zero dependencies. 1,175 lines incl. tests.
+Build: `CARGO_TARGET_DIR=~/.cache/nyams-impl-g-target cargo test --offline`
+(/tmp is a 512M tmpfs, full of swarm targets — keep target dir in $HOME.)
+
+Implemented from nyams-rust-doctor-design.md:
+- Engine: parallel scoped-thread checks, panic in a check = FAIL row,
+  shared Ctx built once, exit 1 iff FAIL, text + `--json` renderers,
+  stable ids, fix command mandatory on WARN/FAIL (constructor-enforced).
+- Host: podman present (5s deadline), disk install/media/downloads
+  via df (media disk mandatory — 89% WARNs), inotify, PUID=0 FAIL.
+- Config: env lint (duplicate/unknown/weak+changeme password, .env
+  mode via symlink target), compose drift (host-net incl. Seerr no
+  exemption, 0.0.0.0 ports, bare-port loopback bypass, port
+  collisions, watchtower), hardlink same-filesystem check.
+- Containers: one ps snapshot parse, down=FAIL, host-net/LAN WARN.
+- APIs: Arr identity via appName (wrong app on port FAILs), 401
+  fail-fast API-key mismatch, X-Api-Key header only, no redirects;
+  qBit version probe, 403 ban reported never retried; dashboard probe.
+- Wiring: Arr->qBit from inside container, host derived from network
+  mode (host=127.0.0.1, bridge=host.containers.internal).
+
+Verified: 12 tests pass, clippy pedantic clean, release binary 503K,
+smoke run against empty install exits 1 with grouped FAIL/WARN/fix rows.
+
+Not yet (integration): Arr /health surfacing, download-client/mapping
+mismatch rows, Prowlarr fullSync/indexer rows, Jellyfin/Seerr/Bazarr
+probes, RSS totals, doctor --fix. Pure outcome fns are ready to extend.

@@ -1,0 +1,19 @@
+# nyams-config (Rust rewrite, squad A)
+
+Zero-dependency typed config module. `src/config.rs` (schema table: all 75
+Python keys, same defaults), `src/envfile.rs` (strict .env parser + atomic
+0600 writer), `tests/config.rs` (14 tests, all passing, clippy -D warnings
+clean, release tests pass).
+
+API: `Config::load(path)`, `Config::from_str(text, source, &DefaultsCtx)`,
+`cfg.render()`, `cfg.save(path)` (atomic, symlink-refusing, one-time
+`.env.pre-rust` backup, no-op if unchanged), `cfg.ensure_admin_password()`,
+`cfg.session_ttl_hours()`, `cfg.warnings`, `cfg.unknown`.
+
+Dumb bugs fixed vs Python: corrupt .env = error listing every problem
+(never silent defaults), bool accepts 1/yes/on/true..., port 0/99999 and
+enum typos (`externl`, `banana`) are line-numbered errors, duplicate keys
+error, `${}` interpolation rejected, single-quoted values literal (`$$`
+escape hatch), unknown keys preserved + did-you-mean warning,
+`NYAMS_ADMIN_USERNAME` ignored with note (password-only), weak password
+warns but loads, secrets redacted in Debug, NYAMS_* env overrides.

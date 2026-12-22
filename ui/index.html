@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0f1420">
+<title>Nyams · Overview</title>
+<script>try{var t=localStorage.getItem("nyams-theme");if(t)document.documentElement.dataset.theme=t;
+else if(matchMedia("(prefers-color-scheme: light)").matches)document.documentElement.dataset.theme="light";}catch(e){}</script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app"></div>
+<noscript><p style="padding:24px">Nyams dashboard needs JavaScript. The CLI works without it: <code>nyams status</code>, <code>nyams doctor</code>.</p></noscript>
+<script src="vendor/preact.min.js"></script>
+<script src="vendor/hooks.umd.js"></script>
+<script src="vendor/htm.umd.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

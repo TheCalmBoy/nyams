@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#111827">
+<title>Sign in · NYAMS</title>
+<style nonce="{{NONCE}}">
+  :root { color-scheme: dark; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#111827; color:#e5e7eb;
+         font:16px/1.5 system-ui, sans-serif; }
+  main { width:min(360px, calc(100vw - 32px)); }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p { color:#9ca3af; margin:0 0 20px; font-size:14px; }
+  .error { background:#7f1d1d; color:#fecaca; border-radius:8px; padding:10px 12px; margin:0 0 16px; font-size:14px; }
+  label { display:block; font-size:14px; margin-bottom:6px; }
+  .row { display:flex; gap:8px; }
+  input { flex:1; min-height:44px; padding:0 12px; border-radius:8px; border:1px solid #374151;
+          background:#1f2937; color:inherit; font-size:16px; }
+  input:focus-visible, button:focus-visible { outline:2px solid #60a5fa; outline-offset:2px; }
+  button { min-height:44px; padding:0 16px; border-radius:8px; border:1px solid #374151;
+           background:#1f2937; color:inherit; cursor:pointer; }
+  button[type=submit] { width:100%; margin-top:16px; background:#2563eb; border-color:#2563eb; font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>NYAMS</h1>
+  <p>Enter the admin password to open the dashboard.</p>
+  {{ERROR}}
+  <form method="post" action="/login">
+    <input type="hidden" name="csrf" value="{{CSRF}}">
+    <input type="hidden" name="next" value="{{NEXT}}">
+    <label for="password">Admin password</label>
+    <div class="row">
+      <input id="password" name="password" type="password" required autofocus
+             autocomplete="current-password" aria-describedby="hint">
+      <button type="button" id="toggle" aria-pressed="false" aria-controls="password">Show</button>
+    </div>
+    <p id="hint">Stored as <code>NYAMS_ADMIN_PASSWORD</code> in <code>~/.config/nyams/.env</code>. No username — this is a single-admin tool.</p>
+    <button type="submit">Sign in</button>
+  </form>
+</main>
+<script nonce="{{NONCE}}">
+  const field = document.getElementById('password');
+  const toggle = document.getElementById('toggle');
+  toggle.addEventListener('click', () => {
+    const showing = field.type === 'text';
+    field.type = showing ? 'password' : 'text';
+    toggle.textContent = showing ? 'Show' : 'Hide';
+    toggle.setAttribute('aria-pressed', String(!showing));
+    field.focus();
+  });
+</script>
+</body>
+</html>

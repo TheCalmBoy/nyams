@@ -1,0 +1,26 @@
+[Unit]
+Description=NYAMS dashboard
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/nyams dashboard --no-browser
+Restart=on-failure
+RestartSec=2
+# Creates ~/.config/nyams (0700: it holds .env with the admin
+# password) before start, so first run under systemd cannot fail on
+# a missing config directory.
+ConfigurationDirectory=nyams
+ConfigurationDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+# Deliberately NOT ProtectSystem=strict / MemoryMax: the dashboard
+# spawns podman/podman-compose, which write under $HOME and
+# /run/user/$UID and would blow a tight cgroup cap as children.
+# ProtectSystem=full still makes /usr, /boot and /etc read-only.
+ProtectSystem=full
+
+[Install]
+WantedBy=default.target
