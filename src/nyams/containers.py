@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import json
 import shutil
@@ -6,11 +7,19 @@ from pathlib import Path
 from typing import Any
 import yaml
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm
 from rich.table import Table
 from .config import settings, INSTALL_PATH
 
 console: Console = Console()
+
+# Generous but finite: a hung podman must not hang the CLI forever.
+TIMEOUT_PS = 30
+TIMEOUT_STOP = 300
+TIMEOUT_COMPOSE = 900  # up/pull may download images
+
+_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def get_compose_env() -> dict[str, str]:
@@ -38,59 +47,118 @@ def get_install_path() -> Path:
     return INSTALL_PATH
 
 
-def print_container_summary(services: list[str] | None = None) -> None:
+def valid_service_names(services: list[str] | None) -> bool:
+    """Reject names that could be read as flags (e.g. --all) by podman."""
+    bad = [s for s in (services or []) if not _SERVICE_RE.match(s)]
+    if bad:
+        console.print(
+            f"[red]Invalid service name(s): {escape(', '.join(bad))}[/red]"
+        )
+        return False
+    return True
+
+
+def _run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: int = TIMEOUT_COMPOSE,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run a command; print an escaped error and return None on
+    missing binary / timeout instead of raising a traceback."""
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=capture,
+            text=True,
+            timeout=timeout,
+            env=get_compose_env(),
+        )
+    except FileNotFoundError:
+        console.print(
+            f"[red]{escape(cmd[0])} not found in PATH. "
+            "Install Podman (and podman-compose) first.[/red]"
+        )
+    except subprocess.TimeoutExpired:
+        console.print(
+            f"[red]Timed out after {timeout}s: {escape(' '.join(cmd))}[/red]"
+        )
+    except OSError as e:
+        console.print(f"[red]Could not run {escape(cmd[0])}: {escape(str(e))}[/red]")
+    return None
+
+
+def _report_failure(action: str, result: subprocess.CompletedProcess[str]) -> None:
+    console.print(f"[red]Failed to {action} (exit {result.returncode}):[/red]")
+    detail = (result.stderr or result.stdout or "").strip()
+    if detail:
+        console.print(f"[dim]{escape(detail)}[/dim]")
+
+
+def _compose_file() -> Path | None:
+    """Return the compose file path, or None (with message) if not installed."""
+    compose_file = get_install_path() / "podman-compose.yml"
+    if not compose_file.exists():
+        console.print(
+            f"[red]Compose file not found at {escape(str(compose_file))}. "
+            "Please run install first.[/red]"
+        )
+        return None
+    return compose_file
+
+
+def print_container_summary(services: list[str] | None = None) -> bool:
     """Print a simple summary of the container statuses using a Rich table."""
     install_path: Path = get_install_path()
     compose_file: Path = install_path / "podman-compose.yml"
 
     if not compose_file.exists():
-        return
+        return False
 
-    # 1. Get expected services from compose file
     try:
         with open(compose_file, "r") as f:
-            compose_data: dict[str, Any] = yaml.safe_load(f)
-        all_services: list[str] = list(compose_data.get("services", {}).keys())
+            compose_data: dict[str, Any] = yaml.safe_load(f) or {}
+        all_services: list[str] = list(
+            (compose_data.get("services") or {}).keys()
+        )
     except Exception:
         all_services = []
 
-    # Filter by requested services if provided
     expected_services: list[str] = [
         s for s in all_services if not services or s in services
     ]
 
-    # 2. Get actual container status from podman
+    result = _run(
+        [
+            "podman",
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.podman.compose.project=nyams",
+            "--format",
+            "json",
+        ],
+        timeout=TIMEOUT_PS,
+    )
+    if result is None or result.returncode != 0:
+        if result is not None:
+            _report_failure("list containers", result)
+        return False
     try:
-        result: subprocess.CompletedProcess = subprocess.run(
-            [
-                "podman",
-                "ps",
-                "-a",
-                "--filter",
-                "label=io.podman.compose.project=nyams",
-                "--format",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        containers: list[dict[str, Any]] = json.loads(result.stdout)
-    except Exception:
+        containers: list[dict[str, Any]] = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
         containers = []
 
-    # Map service names to their status
     service_status: dict[str, str] = {}
-    container: dict[str, Any]
     for container in containers:
-        labels: dict[str, Any] = container.get("Labels", {})
+        labels: dict[str, Any] = container.get("Labels") or {}
+        names = container.get("Names") or ["unknown"]
         service_name: str = (
-            labels.get("com.docker.compose.service")
-            or container.get("Names", ["unknown"])[0]
+            labels.get("com.docker.compose.service") or names[0]
         )
         service_status[service_name] = container.get("State", "unknown")
 
-    # 3. Create and display the table
     table: Table = Table(title="Container Status Summary", title_justify="left")
     table.add_column("Service", style="cyan")
     table.add_column("Status", style="magenta")
@@ -98,407 +166,446 @@ def print_container_summary(services: list[str] | None = None) -> None:
 
     for service in expected_services:
         status: str = service_status.get(service, "not created")
-
         if status == "running":
             result_icon: str = "[green]✓ Started[/green]"
         elif status == "not created":
             result_icon = "[red]✗ Failed to create[/red]"
         else:
-            result_icon = f"[yellow]! {status.capitalize()}[/yellow]"
-
-        table.add_row(service, status, result_icon)
+            result_icon = f"[yellow]! {escape(status.capitalize())}[/yellow]"
+        table.add_row(escape(service), escape(status), result_icon)
 
     console.print(table)
+    return True
 
 
-def show_status(services: list[str] | None = None) -> None:
+def show_status(services: list[str] | None = None) -> bool:
     """Public command to show container status with a nicely formatted Rich table."""
+    if not valid_service_names(services):
+        return False
+    result = _run(
+        [
+            "podman",
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.podman.compose.project=nyams",
+            "--format",
+            "json",
+        ],
+        timeout=TIMEOUT_PS,
+    )
+    if result is None:
+        return False
+    if result.returncode != 0:
+        _report_failure("check services", result)
+        return False
     try:
-        # Get actual container status from podman
-        result: subprocess.CompletedProcess = subprocess.run(
-            [
-                "podman",
-                "ps",
-                "-a",
-                "--filter",
-                "label=io.podman.compose.project=nyams",
-                "--format",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
+        containers: list[dict[str, Any]] = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError as e:
+        console.print(f"[red]Could not parse podman output: {escape(str(e))}[/red]")
+        return False
+
+    if not containers:
+        console.print("[yellow]No containers found for this project.[/yellow]")
+        return False
+
+    table: Table = Table(
+        title="NYAMS Service Status",
+        title_justify="left",
+        show_header=True,
+        header_style="bold magenta",
+    )
+    table.add_column("Service", style="cyan")
+    table.add_column("Status")
+    table.add_column("Ports")
+
+    matched = 0
+    for container in containers:
+        labels: dict[str, Any] = container.get("Labels") or {}
+        service_name: str = labels.get("com.docker.compose.service", "unknown")
+        if services and service_name not in services:
+            continue
+        matched += 1
+        status: str = container.get("Status", "unknown")
+        state: str = container.get("State", "unknown")
+        if state == "running":
+            display_status: str = f"[green]{escape(status)}[/green]"
+        elif state == "exited":
+            display_status = f"[red]{escape(status)}[/red]"
+        else:
+            display_status = f"[yellow]{escape(status)}[/yellow]"
+
+        ports_list: list[dict[str, Any]] = container.get("Ports") or []
+        port_mappings: list[str] = []
+        for p in ports_list:
+            if p and p.get("host_port"):
+                port_mappings.append(
+                    f"{p['host_port']}->{p.get('container_port')}/{p.get('protocol')}"
+                )
+        table.add_row(
+            escape(service_name), display_status, escape(", ".join(port_mappings))
         )
-        containers: list[dict[str, Any]] = json.loads(result.stdout)
 
-        if not containers:
-            console.print("[yellow]No containers found for this project.[/yellow]")
-            return
-
-        table: Table = Table(
-            title="NYAMS Service Status",
-            title_justify="left",
-            show_header=True,
-            header_style="bold magenta",
-        )
-        table.add_column("Service", style="cyan")
-        table.add_column("Status")
-        table.add_column("Ports")
-
-        container: dict[str, Any]
-        for container in containers:
-            labels: dict[str, Any] = container.get("Labels") or {}
-            service_name: str = labels.get("com.docker.compose.service", "unknown")
-
-            # Filter if services are specified
-            if services and service_name not in services:
-                continue
-
-            status: str = container.get("Status", "unknown")
-            state: str = container.get("State", "unknown")
-
-            # Colorize status based on state
-            if state == "running":
-                display_status: str = f"[green]{status}[/green]"
-            elif state == "exited":
-                display_status = f"[red]{status}[/red]"
-            else:
-                display_status = f"[yellow]{status}[/yellow]"
-
-            # Format ports - safely handle None
-            ports_list: list[dict[str, Any]] = container.get("Ports") or []
-            port_mappings: list[str] = []
-            p: dict[str, Any]
-            for p in ports_list:
-                if p and p.get("host_port"):
-                    port_mappings.append(
-                        f"{p['host_port']}->{p['container_port']}/{p['protocol']}"
-                    )
-            ports_str: str = ", ".join(port_mappings)
-
-            table.add_row(service_name, display_status, ports_str)
-
-        console.print(table)
-
-    except subprocess.CalledProcessError:
-        console.print("[bold red]Failed to check services[/bold red]")
-    except Exception as e:
+    if services and matched == 0:
         console.print(
-            f"[bold red]An error occurred while formatting status:[/bold red] {str(e)}"
+            f"[yellow]No containers found for: {escape(', '.join(services))}[/yellow]"
         )
+        return False
+    console.print(table)
+    return True
 
 
-def create_containers() -> None:
+def create_containers() -> bool:
     """Check if containers exist and create them if they don't."""
     install_path: Path = get_install_path()
-    compose_file: Path = install_path / "podman-compose.yml"
+    if _compose_file() is None:
+        return False
 
-    if not compose_file.exists():
-        console.print(
-            f"[red]Compose file not found at {compose_file}. Please run install first.[/red]"
+    with console.status("[bold blue]Checking for existing containers..."):
+        result = _run(
+            compose_command("ps", "--quiet"),
+            cwd=install_path,
+            timeout=TIMEOUT_PS,
         )
-        return
-
-    try:
-        # Check if containers are already running or created
-        with console.status("[bold blue]Checking for existing containers..."):
-            result: subprocess.CompletedProcess = subprocess.run(
-                compose_command("ps", "--quiet"),
-                cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
-            )
-        if result.stdout.strip():
-            console.print(
-                "[yellow]Containers already exist. Skipping creation.[/yellow]"
-            )
-            return
-    except subprocess.CalledProcessError:
-        pass
-
-    # If they don't exist, start them
-    start_containers()
+    if result is None:
+        return False
+    if result.returncode == 0 and result.stdout.strip():
+        console.print("[yellow]Containers already exist. Skipping creation.[/yellow]")
+        return True
+    return start_containers()
 
 
-def start_containers(services: list[str] | None = None) -> None:
+def _compose_action(
+    action: str,
+    verb: str,
+    services: list[str] | None,
+    timeout: int,
+    extra: list[str] | None = None,
+) -> bool:
+    install_path: Path = get_install_path()
+    if _compose_file() is None:
+        return False
+    if not valid_service_names(services):
+        return False
+    msg = (
+        f"{verb} containers"
+        if not services
+        else f"{verb} services: {', '.join(services)}"
+    )
+    console.print(f"[blue]{escape(msg)} using Podman Compose...[/blue]")
+    cmd = compose_command(action, *(extra or []), *(services or []))
+    with console.status(f"[bold]{verb} containers..."):
+        result = _run(cmd, cwd=install_path, timeout=timeout)
+    if result is None:
+        return False
+    if result.returncode != 0:
+        _report_failure(f"{verb.lower()} containers", result)
+        return False
+    past = {"Start": "started", "Stop": "stopped", "Restart": "restarted"}[verb]
+    console.print(f"[green]Containers {past} successfully![/green]")
+    return True
+
+
+def start_containers(services: list[str] | None = None) -> bool:
     """Start containers defined in the compose file."""
-    install_path: Path = get_install_path()
-    compose_file: Path = install_path / "podman-compose.yml"
-
-    if not compose_file.exists():
-        console.print(
-            f"[red]Compose file not found at {compose_file}. Please run install first.[/red]"
-        )
-        return
-
-    msg: str = (
-        "Starting containers"
-        if not services
-        else f"Starting services: {', '.join(services)}"
-    )
-    console.print(f"[blue]{msg} using Podman Compose...[/blue]")
-
-    cmd: list[str] = compose_command("up", "-d")
-    if services:
-        cmd.extend(services)
-
-    try:
-        with console.status(
-            "[bold green]Processing containers... (this may take a minute)"
-        ):
-            subprocess.run(
-                cmd,
-                cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
-            )
-        console.print("[green]Containers started successfully![/green]")
-    except subprocess.CalledProcessError as e:
-        console.print("[red]Failed to start containers:[/red]")
-        console.print(f"[dim]{e.stderr if e.stderr else e.stdout}[/dim]")
-    except FileNotFoundError:
-        console.print("[red]Podman Compose provider not found.[/red]")
+    extra = ["-d"] + ([] if services else ["--remove-orphans"])
+    return _compose_action("up", "Start", services, TIMEOUT_COMPOSE, extra)
 
 
-def stop_containers(services: list[str] | None = None) -> None:
+def stop_containers(services: list[str] | None = None) -> bool:
     """Stop containers defined in the compose file."""
-    install_path: Path = get_install_path()
-
-    msg: str = (
-        "Stopping containers"
-        if not services
-        else f"Stopping services: {', '.join(services)}"
-    )
-    console.print(f"[blue]{msg} using Podman Compose...[/blue]")
-
-    cmd: list[str] = compose_command("stop")
-    if services:
-        cmd.extend(services)
-
-    try:
-        with console.status("[bold red]Stopping containers..."):
-            subprocess.run(
-                cmd,
-                cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
-            )
-        console.print("[green]Containers stopped successfully![/green]")
-    except subprocess.CalledProcessError as e:
-        console.print("[red]Failed to stop containers:[/red]")
-        console.print(f"[dim]{e.stderr if e.stderr else e.stdout}[/dim]")
+    return _compose_action("stop", "Stop", services, TIMEOUT_STOP)
 
 
-def restart_containers(services: list[str] | None = None) -> None:
+def restart_containers(services: list[str] | None = None) -> bool:
     """Restart containers defined in the compose file."""
-    install_path: Path = get_install_path()
-
-    msg: str = (
-        "Restarting containers"
-        if not services
-        else f"Restarting services: {', '.join(services)}"
-    )
-    console.print(f"[blue]{msg} using Podman Compose...[/blue]")
-
-    cmd: list[str] = compose_command("restart")
-    if services:
-        cmd.extend(services)
-
-    try:
-        with console.status("[bold yellow]Restarting containers..."):
-            subprocess.run(
-                cmd,
-                cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
-            )
-        console.print("[green]Containers restarted successfully![/green]")
-    except subprocess.CalledProcessError as e:
-        console.print("[red]Failed to restart containers:[/red]")
-        console.print(f"[dim]{e.stderr if e.stderr else e.stdout}[/dim]")
+    return _compose_action("restart", "Restart", services, TIMEOUT_COMPOSE)
 
 
-def remove_containers() -> None:
+def remove_containers() -> bool:
     """Stop and remove all containers and networks defined in the compose file."""
     install_path: Path = get_install_path()
+    if _compose_file() is None:
+        return False
     if not Confirm.ask(
         "[red]Are you sure you want to remove all containers? This will not delete your data, but it will remove the container instances.[/red]",
         default=False,
     ):
-        return
-
+        console.print("[yellow]Cancelled.[/yellow]")
+        return True
     console.print("[blue]Removing containers using Podman Compose...[/blue]")
-    try:
-        with console.status("[bold red]Removing containers and networks..."):
-            subprocess.run(
-                compose_command("down"),
-                cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
-            )
-        console.print("[green]Containers removed successfully![/green]")
-    except subprocess.CalledProcessError as e:
-        console.print("[red]Failed to remove containers:[/red]")
-        console.print(f"[dim]{e.stderr if e.stderr else e.stdout}[/dim]")
+    with console.status("[bold red]Removing containers and networks..."):
+        result = _run(
+            compose_command("down", "--remove-orphans"),
+            cwd=install_path,
+            timeout=TIMEOUT_STOP,
+        )
+    if result is None:
+        return False
+    if result.returncode != 0:
+        _report_failure("remove containers", result)
+        return False
+    console.print("[green]Containers removed successfully![/green]")
+    return True
 
 
-def destroy_containers() -> None:
-    """Stop and remove all containers, networks, AND VOLUMES, then clean up host files."""
+def _is_marked_install(path: Path) -> bool:
+    return (path / "podman-compose.yml").exists() or (path / ".env").exists()
+
+
+def _destroy_problem(
+    raw: Path, resolved: Path, kind: str, install_resolved: Path
+) -> str | None:
+    """Return a refusal reason for a destroy target, or None if acceptable."""
+    home = Path.home().resolve()
+    if not raw.is_absolute():
+        return f"{kind} path {raw} is not absolute; fix it in .env first"
+    if raw.is_symlink():
+        return f"{kind} path {raw} is a symlink to {resolved}; refusing"
+    if resolved == Path(resolved.anchor):
+        return f"{kind} path is the filesystem root"
+    if resolved == home:
+        return f"{kind} path is your home directory"
+    if resolved in home.parents:
+        return f"{kind} path is an ancestor of your home directory"
+    if len(resolved.parts) < 3:
+        return f"{kind} path {resolved} is too shallow to delete safely"
+    if kind == "media" and (
+        resolved == install_resolved or resolved in install_resolved.parents
+    ):
+        return "media path contains the install directory; refusing"
+    return None
+
+
+def destroy_containers() -> bool:
+    """Stop and remove all containers, networks, AND VOLUMES, then clean up host files.
+
+    Refuses (deleting nothing) unless every existing target is a plausible
+    NYAMS directory: resolved paths are printed first, and /, $HOME,
+    ancestors of $HOME, symlinks, relative and unmarked dirs are refused.
+    """
     install_path: Path = get_install_path()
+    media_raw = settings.get("MEDIA_DIRECTORY")
+    config_raw = settings.get("INSTALL_DIRECTORY", install_path)
+
+    raw_targets: list[tuple[str, Path]] = []
+    if media_raw:
+        raw_targets.append(("media", Path(media_raw)))
+    raw_targets.append(("config", Path(config_raw)))
+    if Path(config_raw) != install_path:
+        raw_targets.append(("config", install_path))
+
+    install_resolved = install_path.resolve()
+    # A marked install dir proves this machine was actually configured;
+    # without it, defaults (e.g. ~/media/nyams) must not be deleted.
+    marked = any(
+        _is_marked_install(Path(r).resolve())
+        for kind, r in raw_targets
+        if kind == "config" and Path(r).exists()
+    )
+
+    console.print("[bold red]Destroy would permanently delete:[/bold red]")
+    targets: list[tuple[str, Path]] = []
+    problems: list[str] = []
+    seen: set[Path] = set()
+    for kind, raw in raw_targets:
+        resolved = raw.resolve()
+        state = "exists" if raw.exists() or raw.is_symlink() else "missing"
+        console.print(f"  {kind}: {escape(str(resolved))} ({state})")
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not (raw.exists() or raw.is_symlink()):
+            continue
+        problem = _destroy_problem(raw, resolved, kind, install_resolved)
+        if problem is None and kind == "config" and not _is_marked_install(resolved):
+            problem = (
+                f"config path {resolved} has no NYAMS marker "
+                "(podman-compose.yml/.env); refusing to delete an unmarked directory"
+            )
+        if problem is None and kind == "media" and not marked:
+            problem = (
+                f"media path {resolved} but no marked NYAMS install found; "
+                "refusing to delete an unmarked directory"
+            )
+        if problem:
+            problems.append(problem)
+        else:
+            targets.append((kind, resolved))
+
+    if problems:
+        for problem in problems:
+            console.print(f"[red]Refusing to destroy: {escape(problem)}[/red]")
+        console.print("[red]Nothing was deleted.[/red]")
+        return False
+    if not targets:
+        console.print(
+            "[yellow]Nothing to destroy: no NYAMS installation found.[/yellow]"
+        )
+        return False
+
     if not Confirm.ask(
-        "[bold red]WARNING: This will destroy all containers, networks, VOLUMES, and LOCAL CONFIGURATION (including the 'config' and 'media' folders). Your media and database data will be PERMANENTLY DELETED. Are you sure?[/bold red]",
+        "[bold red]WARNING: This will destroy all containers, networks, VOLUMES, and the directories listed above. Your media and database data will be PERMANENTLY DELETED. Are you sure?[/bold red]",
         default=False,
     ):
-        return
-
+        console.print("[yellow]Cancelled.[/yellow]")
+        return True
     if not Confirm.ask(
         "[bold red]Are you REALLY sure? This action is IRREVERSIBLE and all your media will be lost.[/bold red]",
         default=False,
     ):
-        return
+        console.print("[yellow]Cancelled.[/yellow]")
+        return True
 
-    # 1. Pull directory paths from current settings
-    media_dir: Path | None = settings.get("MEDIA_DIRECTORY")
-    config_dir: Path = settings.get("INSTALL_DIRECTORY", install_path)
-
-    console.print(
-        "[bold red]Destroying everything (containers + volumes) using Podman Compose...[/bold red]"
-    )
-    try:
+    if (install_path / "podman-compose.yml").exists():
+        console.print(
+            "[bold red]Destroying everything (containers + volumes) using Podman Compose...[/bold red]"
+        )
         with console.status(
             "[bold red]Destroying containers, networks, and volumes..."
         ):
-            subprocess.run(
-                compose_command("down", "--volumes"),
+            result = _run(
+                compose_command("down", "--volumes", "--remove-orphans"),
                 cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
+                timeout=TIMEOUT_STOP,
             )
+        if result is None or result.returncode != 0:
+            if result is not None:
+                _report_failure("destroy containers", result)
+            console.print(
+                "[red]Aborting: containers could not be removed, "
+                "so no files were deleted.[/red]"
+            )
+            return False
 
-        # 2. Clean up host directories
-        with console.status("[bold red]Cleaning up host directories..."):
-            # Remove media directory if it exists and is different from config_dir
-            if media_dir and media_dir.exists():
-                shutil.rmtree(media_dir, ignore_errors=True)
-                console.print(f"[dim]Removed media directory: {media_dir}[/dim]")
+    # Delete media before config; skip anything already covered by a
+    # parent target (e.g. media inside the install dir).
+    targets.sort(key=lambda t: len(t[1].parts), reverse=True)
+    failures: list[str] = []
+    deleted: list[Path] = []
+    for kind, path in targets:
+        if any(path == d or d in path.parents for d in deleted):
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as e:
+            failures.append(f"{path}: {e}")
+            continue
+        if path.exists() or path.is_symlink():
+            failures.append(f"{path}: still exists after deletion")
+        else:
+            deleted.append(path)
+            console.print(f"[dim]Removed {kind} directory: {escape(str(path))}[/dim]")
 
-            # Remove the entire installation/config directory (contains .env, podman-compose.yml, and config/ folder)
-            if config_dir.exists():
-                shutil.rmtree(config_dir, ignore_errors=True)
-                console.print(
-                    f"[dim]Removed configuration directory: {config_dir}[/dim]"
-                )
-
-            # Fallback for standard path if config_dir was custom
-            if install_path.exists() and install_path != config_dir:
-                shutil.rmtree(install_path, ignore_errors=True)
-                console.print(
-                    f"[dim]Removed standard configuration directory: {install_path}[/dim]"
-                )
-
-        console.print(
-            "[green]Everything destroyed and cleaned up successfully![/green]"
-        )
-    except subprocess.CalledProcessError as e:
-        console.print("[red]Failed to destroy containers:[/red]")
-        console.print(f"[dim]{e.stderr if e.stderr else e.stdout}[/dim]")
-    except Exception as e:
-        console.print(f"[red]Error during cleanup: {e}[/red]")
+    if failures:
+        for failure in failures:
+            console.print(f"[red]Failed to delete {escape(failure)}[/red]")
+        return False
+    console.print("[green]Everything destroyed and cleaned up successfully![/green]")
+    return True
 
 
-def recycle_containers(services: list[str] | None = None) -> None:
-    """Stop, remove, and restart containers."""
-    msg: str = (
+def recycle_containers(services: list[str] | None = None) -> bool:
+    """Stop, remove, and recreate containers.
+
+    Scoped to the named services when given; a full recycle downs the
+    whole project (with --remove-orphans) and brings it all back up.
+    """
+    install_path: Path = get_install_path()
+    if _compose_file() is None:
+        return False
+    if not valid_service_names(services):
+        return False
+    msg = (
         "Recycling all containers"
         if not services
         else f"Recycling services: {', '.join(services)}"
     )
-    console.print(f"[bold blue]{msg}...[/bold blue]")
+    console.print(f"[bold blue]{escape(msg)}...[/bold blue]")
 
-    # 1. Stop
-    stop_containers(services)
+    if not stop_containers(services):
+        console.print("[red]Recycle aborted: stop failed.[/red]")
+        return False
 
-    # 2. Remove project containers
-    install_path: Path = get_install_path()
-    try:
-        with console.status("[bold red]Removing containers..."):
-            # Compose down removes the project's containers and network.
-            subprocess.run(
-                compose_command("down"),
-                cwd=install_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=get_compose_env(),
-            )
-    except Exception:
-        pass
+    if services:
+        remove_cmd = compose_command("rm", "-f", *services)
+    else:
+        remove_cmd = compose_command("down", "--remove-orphans")
+    with console.status("[bold red]Removing containers..."):
+        result = _run(remove_cmd, cwd=install_path, timeout=TIMEOUT_STOP)
+    removed = result is not None and result.returncode == 0
+    if not removed:
+        if result is not None:
+            _report_failure("remove containers for recycle", result)
+        console.print("[yellow]Attempting to start services again anyway...[/yellow]")
 
-    # 3. Start (which will recreate)
-    start_containers(services)
+    started = start_containers(services)
+    return removed and started
 
 
-def show_logs(service: str, follow: bool = True) -> None:
+def show_logs(service: str, follow: bool = True) -> bool:
     """Show logs for a specific service."""
     install_path: Path = get_install_path()
+    if _compose_file() is None:
+        return False
+    if not valid_service_names([service]):
+        return False
 
     cmd: list[str] = compose_command("logs")
     if follow:
         cmd.append("-f")
     cmd.append(service)
 
-    console.print(f"[blue]Showing logs for {service}... (Press Ctrl+C to exit)[/blue]")
+    console.print(
+        f"[blue]Showing logs for {escape(service)}... (Press Ctrl+C to exit)[/blue]"
+    )
     try:
-        # We don't capture output here so the user sees the live stream
-        subprocess.run(cmd, cwd=install_path, env=get_compose_env())
+        result = subprocess.run(
+            cmd,
+            cwd=install_path,
+            env=get_compose_env(),
+            timeout=None if follow else TIMEOUT_PS,
+        )
     except KeyboardInterrupt:
-        pass
-    except subprocess.CalledProcessError:
-        console.print(f"[red]Failed to fetch logs for {service}[/red]")
+        return True
+    except FileNotFoundError:
+        console.print("[red]podman not found in PATH.[/red]")
+        return False
+    except subprocess.TimeoutExpired:
+        console.print("[red]Timed out fetching logs.[/red]")
+        return False
+    if result.returncode != 0:
+        console.print(
+            f"[red]Failed to fetch logs for {escape(service)} "
+            f"(exit {result.returncode})[/red]"
+        )
+        return False
+    return True
 
 
-def update_containers(services: list[str] | None = None) -> None:
+def update_containers(services: list[str] | None = None) -> bool:
     """Pull the latest images and restart containers."""
     install_path: Path = get_install_path()
+    if _compose_file() is None:
+        return False
+    if not valid_service_names(services):
+        return False
 
-    msg: str = (
+    msg = (
         "Updating all services"
         if not services
         else f"Updating services: {', '.join(services)}"
     )
-    console.print(f"[bold blue]{msg}...[/bold blue]")
+    console.print(f"[bold blue]{escape(msg)}...[/bold blue]")
 
-    cmd_pull: list[str] = compose_command("pull")
-    if services:
-        cmd_pull.extend(services)
+    cmd_pull: list[str] = compose_command("pull", *(services or []))
+    with console.status("[bold green]Pulling latest images..."):
+        result = _run(cmd_pull, cwd=install_path, timeout=TIMEOUT_COMPOSE)
+    if result is None:
+        return False
+    if result.returncode != 0:
+        _report_failure("update containers", result)
+        return False
 
-    try:
-        with console.status("[bold green]Pulling latest images..."):
-            subprocess.run(
-                cmd_pull,
-                cwd=install_path,
-                check=True,
-                capture_output=True,
-                env=get_compose_env(),
-            )
-
-        console.print(
-            "[green]Images pulled successfully. Restarting containers...[/green]"
-        )
-        start_containers(services)
-
-    except subprocess.CalledProcessError as e:
-        console.print("[red]Failed to update containers:[/red]")
-        console.print(f"[dim]{e.stderr if e.stderr else e.stdout}[/dim]")
+    console.print("[green]Images pulled successfully. Restarting containers...[/green]")
+    return start_containers(services)

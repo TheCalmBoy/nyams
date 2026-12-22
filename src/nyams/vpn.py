@@ -1,7 +1,10 @@
+import ipaddress
+import re
 import subprocess
+
 import requests
 from rich.console import Console
-import re
+from rich.markup import escape
 
 console: Console = Console()
 
@@ -14,52 +17,61 @@ IP_ENDPOINTS: list[str] = [
 ]
 
 
+def _valid_ipv4(text: str) -> str | None:
+    """Return the normalized IPv4 address, or None (rejects 999.999...)."""
+    try:
+        addr = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+    return str(addr) if isinstance(addr, ipaddress.IPv4Address) else None
+
+
 def get_ip_with_retries(context: str = "local") -> str | None:
-    """Get IP address with retries, either locally or from within a container."""
-    endpoint: str
+    """Get public IPv4 address, either locally or from within qBittorrent."""
     for endpoint in IP_ENDPOINTS:
         try:
             if context == "local":
-                response: requests.Response = requests.get(endpoint, timeout=5)
+                response = requests.get(endpoint, timeout=5)
                 if response.status_code == 200:
-                    ip: str = response.text.strip()
-                    if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", ip):
+                    ip = _valid_ipv4(response.text)
+                    if ip:
                         return ip
             else:
-                # Try qbittorrent container via podman exec
-                # Using both curl and wget as fallbacks
-                cmd: str
-                for cmd in ["curl -s --connect-timeout 5", "wget -qO- --timeout=5"]:
+                for cmd in (
+                    ["curl", "-s", "--connect-timeout", "5"],
+                    ["wget", "-qO-", "--timeout=5"],
+                ):
                     try:
-                        result: subprocess.CompletedProcess[str] = subprocess.run(
-                            ["podman", "exec", "qbittorrent", *cmd.split(), endpoint],
+                        result = subprocess.run(
+                            ["podman", "exec", "qbittorrent", *cmd, endpoint],
                             capture_output=True,
                             text=True,
                             timeout=7,
                         )
-                        if result.returncode == 0:
-                            ip_val: str = result.stdout.strip()
-                            if re.match(
-                                r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", ip_val
-                            ):
-                                return ip_val
-                    except Exception:
+                    except (OSError, subprocess.TimeoutExpired):
                         continue
-        except Exception:
+                    if result.returncode == 0:
+                        ip = _valid_ipv4(result.stdout)
+                        if ip:
+                            return ip
+        except requests.RequestException:
             continue
     return None
 
 
 def get_country(ip: str, context: str = "local") -> str:
-    """Get country for an IP address."""
-    url: str = f"https://ipinfo.io/{ip}/country"
+    """Get country code for an IP address (best effort)."""
+    if _valid_ipv4(ip) is None:
+        return "Unknown"
+    url = f"https://ipinfo.io/{ip}/country"
     try:
         if context == "local":
-            response: requests.Response = requests.get(url, timeout=5)
+            response = requests.get(url, timeout=5)
             if response.status_code == 200:
-                return response.text.strip()
+                country = response.text.strip()
+                return country if re.fullmatch(r"[A-Z]{2}", country) else "Unknown"
         else:
-            result: subprocess.CompletedProcess[str] = subprocess.run(
+            result = subprocess.run(
                 [
                     "podman",
                     "exec",
@@ -75,58 +87,116 @@ def get_country(ip: str, context: str = "local") -> str:
                 timeout=7,
             )
             if result.returncode == 0:
-                return result.stdout.strip()
-    except Exception:
+                country = result.stdout.strip()
+                return country if re.fullmatch(r"[A-Z]{2}", country) else "Unknown"
+    except (requests.RequestException, OSError, subprocess.TimeoutExpired):
         pass
     return "Unknown"
 
 
-def check_vpn() -> None:
-    """Check if the VPN is working correctly by comparing local and qbittorrent IPs."""
+def _container_state(name: str) -> str | None:
+    """Exact-name container state, or None if podman cannot be queried."""
+    try:
+        result = subprocess.run(
+            [
+                "podman",
+                "ps",
+                "-a",
+                "--filter",
+                f"name=^{name}$",
+                "--format",
+                "{{.State}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except FileNotFoundError:
+        console.print("[red]podman not found in PATH.[/red]")
+        return None
+    except (OSError, subprocess.TimeoutExpired) as e:
+        console.print(f"[red]Could not query podman: {escape(str(e))}[/red]")
+        return None
+    if result.returncode != 0:
+        console.print(
+            f"[red]podman ps failed (exit {result.returncode}): "
+            f"{escape((result.stderr or '').strip())}[/red]"
+        )
+        return None
+    return result.stdout.strip().lower()
+
+
+def check_vpn() -> bool:
+    """Compare local vs qBittorrent public IPv4.
+
+    Honest limits: this checks IPv4 only (IPv6/DNS leaks are NOT
+    checked), different IPs are consistent with masking but not proof
+    of a VPN (a proxy/CGNAT would also differ), and both IPs are sent
+    to public IP-echo services and ipinfo.io. Returns False on a leak
+    or when the check cannot be completed.
+    """
+    console.print(
+        "[dim]Note: this sends your local and qBittorrent public IPv4 "
+        "addresses to public IP-echo services and ipinfo.io. It checks "
+        "IPv4 only — IPv6 and DNS leaks are not checked.[/dim]"
+    )
     console.print("[bold blue]Getting your local IP...[/bold blue]")
-    local_ip: str | None = get_ip_with_retries("local")
+    local_ip = get_ip_with_retries("local")
     if not local_ip:
         console.print(
             "[bold red]Failed to get your local IP address from any endpoint.[/bold red]"
         )
-        return
+        return False
 
-    local_country: str = get_country(local_ip, "local")
-    console.print(f"Your Local IP: [cyan]{local_ip}[/cyan] ({local_country})")
+    local_country = get_country(local_ip, "local")
+    console.print(
+        f"Your Local IP: [cyan]{escape(local_ip)}[/cyan] ({escape(local_country)})"
+    )
 
     console.print("\n[bold blue]Getting your qBittorrent IP...[/bold blue]")
-    # First check if container is running
-    try:
-        check_container: subprocess.CompletedProcess[str] = subprocess.run(
-            ["podman", "ps", "--filter", "name=qbittorrent", "--format", "{{.State}}"],
-            capture_output=True,
-            text=True,
+    state = _container_state("qbittorrent")
+    if state is None:
+        return False
+    if state != "running":
+        gluetun_state = _container_state("gluetun")
+        console.print(
+            "[bold yellow]qBittorrent container is not running"
+            f"{f' (state: {escape(state)})' if state else ' (not found)'}. "
+            "Cannot verify VPN masking.[/bold yellow]"
         )
-        if "running" not in check_container.stdout.lower():
+        if gluetun_state == "running":
             console.print(
-                "[bold yellow]qBittorrent container is not running. Please start it first.[/bold yellow]"
+                "[dim]Gluetun is running while qBittorrent is down; that "
+                "can be the killswitch working as intended, not a leak.[/dim]"
             )
-            return
-    except Exception:
-        pass
+        return False
 
-    qbit_ip: str | None = get_ip_with_retries("qbittorrent")
+    qbit_ip = get_ip_with_retries("qbittorrent")
     if not qbit_ip:
         console.print(
-            "[bold red]Failed to get qBittorrent IP from any endpoint.[/bold red]"
+            "[bold red]Failed to get qBittorrent IP from any endpoint. "
+            "If the VPN tunnel is down this may be the killswitch "
+            "blocking traffic — check Gluetun logs.[/bold red]"
         )
-        return
+        return False
 
-    qbit_country: str = get_country(qbit_ip, "qbittorrent")
-    console.print(f"qBittorrent IP: [cyan]{qbit_ip}[/cyan] ({qbit_country})")
+    qbit_country = get_country(qbit_ip, "qbittorrent")
+    console.print(
+        f"qBittorrent IP: [cyan]{escape(qbit_ip)}[/cyan] ({escape(qbit_country)})"
+    )
 
     console.print("\n" + "=" * 40)
     if local_ip == qbit_ip:
         console.print(
-            "[bold red]⚠️  WARNING: Your IPs are the same! qBittorrent is exposing your IP![/bold red]"
+            "[bold red]WARNING: Your IPv4 addresses are the same! "
+            "qBittorrent is exposing your IP![/bold red]"
         )
-    else:
-        console.print(
-            "[bold green]✅ Success: Your IPs are different. qBittorrent is masking your IP![/bold green]"
-        )
+        console.print("=" * 40 + "\n")
+        return False
+    console.print(
+        "[bold green]IPv4 addresses differ — consistent with VPN "
+        "masking, but not proof (IPv6/DNS not checked; a proxy would "
+        "also differ).[/bold green]"
+    )
     console.print("=" * 40 + "\n")
+    return True

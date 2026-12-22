@@ -15,7 +15,7 @@ from .containers import (
     update_containers,
 )
 from .vpn import check_vpn as vpn_check
-from .utils import backup_data, restore_data
+from .utils import backup_data, restore_data, list_backups, verify_backup
 from .doctor import run_doctor
 from .integrations import register_external_prowlarr
 from .management import serve_dashboard
@@ -24,6 +24,12 @@ app: typer.Typer = typer.Typer(
     help="NYAMS - Python Yet Another Media Server CLI",
     no_args_is_help=False,
 )
+
+
+def _exit_if_failed(ok: bool) -> None:
+    """Propagate a command failure as a nonzero process exit code."""
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 def version_callback(value: bool) -> None:
@@ -39,8 +45,8 @@ def get_service_names(ctx: typer.Context, incomplete: str) -> list[str]:
         return []
     try:
         with open(compose_file, "r") as f:
-            data: dict[str, Any] = yaml.safe_load(f)
-        services: list[str] = list(data.get("services", {}).keys())
+            data: dict[str, Any] = yaml.safe_load(f) or {}
+        services: list[str] = list((data.get("services") or {}).keys())
         return [s for s in services if s.startswith(incomplete)]
     except Exception:
         return []
@@ -62,7 +68,8 @@ def common(
 
     compose_file = INSTALL_PATH / "podman-compose.yml"
     if compose_file.exists():
-        start_containers()
+        if not start_containers():
+            typer.echo("Warning: containers failed to start; opening dashboard anyway.")
     else:
         INSTALL_PATH.mkdir(parents=True, exist_ok=True)
 
@@ -75,7 +82,8 @@ def common(
 def install() -> None:
     compose_file = INSTALL_PATH / "podman-compose.yml"
     if compose_file.exists():
-        start_containers()
+        if not start_containers():
+            typer.echo("Warning: containers failed to start; opening dashboard anyway.")
     else:
         INSTALL_PATH.mkdir(parents=True, exist_ok=True)
     typer.echo("Opening the NYAMS setup and management dashboard. Press Ctrl+C to close it.")
@@ -104,7 +112,7 @@ def start(
         None, help="Specific services to start", autocompletion=get_service_names
     ),
 ) -> None:
-    start_containers(services)
+    _exit_if_failed(start_containers(services))
 
 
 @app.command(help="Stop the media server containers.")
@@ -113,7 +121,7 @@ def stop(
         None, help="Specific services to stop", autocompletion=get_service_names
     ),
 ) -> None:
-    stop_containers(services)
+    _exit_if_failed(stop_containers(services))
 
 
 @app.command(help="Restart the media server containers.")
@@ -122,17 +130,17 @@ def restart(
         None, help="Specific services to restart", autocompletion=get_service_names
     ),
 ) -> None:
-    restart_containers(services)
+    _exit_if_failed(restart_containers(services))
 
 
 @app.command(help="Remove all containers and networks (data is preserved).")
 def remove() -> None:
-    remove_containers()
+    _exit_if_failed(remove_containers())
 
 
 @app.command(help="Destroy all containers, networks, AND VOLUMES (DATA LOSS!).")
 def destroy() -> None:
-    destroy_containers()
+    _exit_if_failed(destroy_containers())
 
 
 @app.command(help="Show the current status of all services.")
@@ -141,7 +149,7 @@ def status(
         None, help="Specific services to check", autocompletion=get_service_names
     ),
 ) -> None:
-    show_status(services)
+    _exit_if_failed(show_status(services))
 
 
 @app.command(help="Stop, destroy, and recreate containers.")
@@ -150,12 +158,12 @@ def recycle(
         None, help="Specific services to recycle", autocompletion=get_service_names
     ),
 ) -> None:
-    recycle_containers(services)
+    _exit_if_failed(recycle_containers(services))
 
 
 @app.command(name="check-vpn", help="Verify if the VPN is correctly masking your IP.")
 def check_vpn() -> None:
-    vpn_check()
+    _exit_if_failed(vpn_check())
 
 
 @app.command(help="Create a compressed backup of your configuration and data.")
@@ -164,15 +172,26 @@ def backup(
     media: bool = typer.Option(
         False, "--media", help="Include media directory in backup"
     ),
+    list_only: bool = typer.Option(
+        False, "--list", help="List existing backups instead of creating one"
+    ),
+    verify: str | None = typer.Option(
+        None, "--verify", help="Verify a backup file (checksum + archive safety)"
+    ),
 ) -> None:
-    backup_data(destination, media)
+    if verify is not None:
+        _exit_if_failed(verify_backup(verify))
+    elif list_only:
+        _exit_if_failed(list_backups(destination))
+    else:
+        _exit_if_failed(backup_data(destination, media))
 
 
 @app.command(help="Restore your configuration and data from a backup archive.")
 def restore(
     backup_file: str = typer.Argument(..., help="Path to the backup file to restore"),
 ) -> None:
-    restore_data(backup_file)
+    _exit_if_failed(restore_data(backup_file))
 
 
 @app.command(help="Pull the latest images and restart containers.")
@@ -181,7 +200,7 @@ def update(
         None, help="Specific services to update", autocompletion=get_service_names
     ),
 ) -> None:
-    update_containers(services)
+    _exit_if_failed(update_containers(services))
 
 
 @app.command(help="Show logs for a specific service.")
@@ -192,12 +211,12 @@ def logs(
         autocompletion=get_service_names,
     ),
 ) -> None:
-    show_logs(service)
+    _exit_if_failed(show_logs(service))
 
 
 @app.command(help="Run a system health check to diagnose setup issues.")
 def doctor() -> None:
-    run_doctor()
+    _exit_if_failed(run_doctor())
 
 
 if __name__ == "__main__":
