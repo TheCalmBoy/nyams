@@ -163,7 +163,7 @@ function Machine({ d }) {
 function Feed({ d }) {
   return html`<section class="panel" aria-label="Recent activity"><h2>Recent activity</h2>
         ${d.jobs.length ? html`<ul class="feed">${d.jobs.map(j => html`<li key=${j.id}><span class="dot ${j.status === "succeeded" ? "running" : "stopped"}" style="margin-top:7px"></span>
-          <div><strong>${j.label}</strong><p>${j.detail}</p></div><span class="when">${j.when}</span></li>`)}</ul>`
+          <div><strong>${j.label}</strong><p>${trunc(j.detail, 160)}</p></div><span class="when">${j.when}</span></li>`)}</ul>`
         : html`<p class="desc">No operations yet. Actions you run will appear here with their real result.</p>`}
         <p style="margin:14px 0 0"><a href="#/activity">All activity →</a></p></section>`;
 }
@@ -190,12 +190,19 @@ function Services({ d, act }) {
     : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
 }
 
+const trunc = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; };
 function Activity({ d }) {
   return html`<h1 tabindex="-1">Activity</h1>
   <p class="sub">Every operation Nyams ran, with the actual error and the fix — never a bare “HTTPError”.</p>
-  ${d.jobs.length ? html`<table><thead><tr><th>When</th><th>Operation</th><th>Result</th><th>Detail</th></tr></thead>
-  <tbody>${d.jobs.map(j => html`<tr key=${j.id}><td>${j.when}</td><td>${j.label}</td>
-    <td><span class="sev ${j.status === "succeeded" ? "ok" : "bad"}">${j.status}</span></td><td>${j.detail}</td></tr>`)}</tbody></table>`
+  ${d.jobs.length ? html`<div class="panel activity"><div class="act-head" aria-hidden="true"><span>When</span><span>Operation</span><span>Result</span><span>Detail</span></div>
+  ${d.jobs.map(j => html`<article class="act-row" key=${j.id}>
+    <span class="act-when">${j.when}</span>
+    <strong class="act-op">${j.label}</strong>
+    <span><span class="sev ${j.status === "succeeded" ? "ok" : "bad"}">${j.status}</span></span>
+    <div class="act-detail">${String(j.detail || "").length > 280
+      ? html`<p>${trunc(j.detail, 280)}</p><details><summary>Full detail</summary><pre>${j.detail}</pre></details>`
+      : html`<p>${j.detail}</p>`}</div>
+  </article>`)}</div>`
   : html`<p class="empty">No operations yet.</p>`}`;
 }
 
@@ -270,8 +277,8 @@ function Settings({ d, act, say, reload }) {
         <dt>Updates</dt><dd>Manual — “Update stack” pulls and recreates; nothing auto-updates in the background</dd>
         <dt>Version</dt><dd>Nyams ${d.version}</dd>
       </dl>
-      ${(cfg._warnings || []).length > 0 && html`<ul class="queue" style="margin-top:12px">
-        ${cfg._warnings.map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
+      ${[...new Set(cfg._warnings || [])].length > 0 && html`<ul class="queue doctor-list" style="margin-top:12px">
+        ${[...new Set(cfg._warnings || [])].map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
       <div class="form-grid">
         <div class="field"><label for="cfg-media">Media folder</label>
           <input id="cfg-media" type="text" value=${form.MEDIA_DIRECTORY} onInput=${e => set("MEDIA_DIRECTORY", e.target.value)}/></div>
@@ -304,7 +311,7 @@ function Settings({ d, act, say, reload }) {
     </div>`}
   </div>
   <h2 style="margin-top:26px">Health checks (doctor)</h2>
-  ${d.doctor.length ? html`<ul class="queue">${d.doctor.map(c => html`<li key=${c.label}>
+  ${d.doctor.length ? html`<ul class="queue doctor-list">${[...new Map(d.doctor.map(c => [c.id + c.label, c])).values()].map(c => html`<li key=${c.label}>
     <span class="sev ${c.sev}">${c.sev === "ok" ? "Pass" : c.sev === "bad" ? "Fail" : c.sev === "skip" ? "Skip" : "Check"}</span><div class="what"><strong>${c.label}</strong></div></li>`)}</ul>`
   : html`<p class="desc">No health checks reported.</p>`}
   <h2 style="margin-top:26px">Danger zone</h2>

@@ -68,6 +68,17 @@ fn legacy_user_shape_loads() {
         cfg.warnings
     );
     assert!(cfg.warnings.iter().any(|w| w.contains("shorter than 12")));
+    // validate() runs twice on load path: warning exactly once.
+    assert_eq!(
+        cfg.warnings.iter().filter(|w| w.contains("shorter than 12")).count(),
+        1,
+        "duplicate warnings: {:?}",
+        cfg.warnings
+    );
+    let mut deduped = cfg.warnings.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(deduped.len(), cfg.warnings.len(), "no duplicate warnings at all");
 }
 
 #[test]

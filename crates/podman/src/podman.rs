@@ -180,7 +180,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 // ---------------------------------------------------------------- output
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Output {
     pub code: Option<i32>,
     pub stdout: String,

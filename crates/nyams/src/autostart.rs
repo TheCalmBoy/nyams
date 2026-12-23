@@ -4,7 +4,10 @@
 //! as `NYAMS_DASHBOARD_AUTOSTART` (not a config-schema key, so it rides
 //! along in `Config::unknown` and survives `Config::save`). The unit runs
 //! this same binary: `<current_exe> dashboard --no-browser`, capped at
-//! MemoryMax=64M, Restart=on-failure. Where there is no usable systemd
+//! MemoryHigh=256M/MemoryMax=2G (dashboard RSS is a few MB, but it
+//! spawns podman/podman-compose children in the same cgroup — the
+//! old MemoryMax=64M got the dashboard OOM-killed when a compose
+//! recreate's children blew the cap), Restart=on-failure. Where there is no usable systemd
 //! user manager, the dashboard is spawned detached instead — it then
 //! starts on `nyams start` but not at login/boot.
 //!
@@ -332,7 +335,9 @@ fn render_unit(app: &App, exe: &str) -> Result<String, String> {
          Environment=NYAMS_INSTALL_DIR={}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
-         MemoryMax=64M\n\
+         MemoryHigh=256M\n\
+         MemoryMax=2G\n\
+         MemorySwapMax=512M\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -897,6 +902,26 @@ pub fn status_with_code(app: &App) -> (String, bool) {
 
 /// Best-effort bring-up for `nyams start`/`restart`: always leaves a
 /// dashboard running (see the module docs for the flag rules).
+/// Rewrite the user unit when its content differs from what this
+/// binary renders (limits/ExecStart/install pin drift after an
+/// upgrade). Returns true when rewritten (caller restarts unit).
+fn refresh_unit_if_stale(app: &App) -> bool {
+    let unit = unit_path();
+    if fs::symlink_metadata(&unit).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(exe) = current_exe() else { return false };
+    let Ok(content) = render_unit(app, &exe.to_string_lossy()) else { return false };
+    if fs::read_to_string(&unit).map(|old| old == content).unwrap_or(false) {
+        return false;
+    }
+    if write_unit(&unit, &content).is_err() {
+        return false;
+    }
+    let _ = systemctl(&["daemon-reload"]);
+    true
+}
+
 /// Already-running probe first where the plan allows it, then the
 /// systemd unit, then a detached spawn. Never fails the caller.
 pub fn ensure_dashboard(app: &App) -> String {
@@ -955,6 +980,13 @@ fn ensure_running(app: &App, state: FlagState) -> String {
     // detached dashboard is still restarted detached, so an upgrade
     // never leaves the old version serving for the session.
     let mode = if state == FlagState::Enabled && unit_is_ours(app) && have_systemctl() {
+        // Heal a stale unit file (e.g. old MemoryMax=64M that OOM-
+        // killed the dashboard when compose children blew the cap):
+        // rewrite + daemon-reload, and restart so new limits apply
+        // even when the running dashboard version is current.
+        if refresh_unit_if_stale(app) {
+            let _ = systemctl(&["restart", UNIT_NAME]);
+        }
         DashboardMode::Systemd
     } else {
         DashboardMode::Detached
@@ -1339,5 +1371,23 @@ mod tests {
         // is still ensured for the session (ensure_running).
         assert_eq!(ensure_plan(FlagState::Disabled, false), EnsurePlan::EnsureRunningOnly);
         assert_eq!(ensure_plan(FlagState::Disabled, true), EnsurePlan::EnsureRunningOnly);
+    }
+
+    #[test]
+    fn unit_memory_caps_fit_compose_children() {
+        // Regression: MemoryMax=64M OOM-killed dashboard when its
+        // podman-compose children blew the cgroup cap.
+        let dir = std::env::temp_dir().join(format!("nyams-unit-test-{}", std::process::id()));
+        let ctx = nyams_config::DefaultsCtx { home: dir.clone(), uid: 1000, gid: 1000, tz: "UTC".into() };
+        let app = App {
+            cfg: nyams_config::Config::defaults(&ctx),
+            install_dir: dir.clone(),
+            env_path: dir.join(".env"),
+            podman: nyams_podman::Podman::new(dir),
+        };
+        let unit = render_unit(&app, "/usr/bin/nyams").unwrap();
+        assert!(unit.contains("MemoryHigh=256M"), "{unit}");
+        assert!(unit.contains("MemoryMax=2G"), "{unit}");
+        assert!(!unit.contains("MemoryMax=64M"), "{unit}");
     }
 }

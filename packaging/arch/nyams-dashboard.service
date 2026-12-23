@@ -16,10 +16,16 @@ ConfigurationDirectory=nyams
 ConfigurationDirectoryMode=0700
 NoNewPrivileges=true
 PrivateTmp=true
-# Deliberately NOT ProtectSystem=strict / MemoryMax: the dashboard
-# spawns podman/podman-compose, which write under $HOME and
-# /run/user/$UID and would blow a tight cgroup cap as children.
-# ProtectSystem=full still makes /usr, /boot and /etc read-only.
+# Memory caps: dashboard RSS is a few MB, but it spawns
+# podman/podman-compose children in this cgroup, so the cap must
+# fit a compose recreate/pull (a tight 64M cap OOM-killed the
+# dashboard). 2G still stops a runaway from eating the machine.
+MemoryHigh=256M
+MemoryMax=2G
+MemorySwapMax=512M
+# Deliberately NOT ProtectSystem=strict: podman children write
+# under $HOME and /run/user/$UID. ProtectSystem=full still makes
+# /usr, /boot and /etc read-only.
 ProtectSystem=full
 
 [Install]

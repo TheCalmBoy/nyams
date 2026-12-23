@@ -110,3 +110,22 @@ pre.logs{max-height:55vh;overflow:auto;background:var(--bg2);border:1px solid va
 @media (max-width:700px){.svc{grid-template-columns:minmax(0,1fr) auto}.svc-actions{grid-column:1/-1;justify-content:flex-start;flex-wrap:wrap}.hero-actions{min-width:0;width:100%}}
 @media (max-width:420px){main{padding:18px 12px 40px}.hero{padding:18px}.ring{width:96px;height:96px}.ring-in{width:76px;height:76px}nav a{padding:8px 9px}}
 @media (min-width:1181px){.cols{grid-template-columns:minmax(0,1.72fr) minmax(330px,1fr)}.svc-head,.svc{grid-template-columns:minmax(150px,1.25fr) 102px 56px 92px auto;gap:8px}.svc-id{gap:9px}.mono{width:36px;height:36px}}
+
+/* ---- 0.2.6 layout fixes: activity rows, doctor/warn labels, no crop ---- */
+html,body{overflow-x:clip;max-width:100%}
+.shell{width:100%}aside.side{min-width:0;overflow:hidden}main{overflow-x:clip}
+.activity{padding:6px 18px}
+.act-head,.act-row{display:grid;grid-template-columns:150px minmax(140px,220px) 92px minmax(0,1fr);gap:14px;align-items:start;padding:11px 4px}
+.act-head{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em;border-bottom:1px solid var(--rule)}
+.act-row{border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
+.act-row:last-child{border-bottom:0}
+.act-when{color:var(--muted);font-size:13px;white-space:nowrap}
+.act-op{overflow-wrap:anywhere}
+.act-detail{min-width:0}.act-detail p{margin:0;color:var(--muted);font-size:13.5px;overflow-wrap:anywhere;white-space:pre-wrap}
+.act-detail details{margin-top:6px}.act-detail summary{cursor:pointer;color:var(--accent);font-size:13px}
+.act-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg2);border:1px solid var(--rule);border-radius:10px;padding:10px;font-size:12.5px;max-height:40vh;overflow:auto}
+.queue.doctor-list li{grid-template-columns:64px minmax(0,1fr);align-items:start}
+.queue.doctor-list .sev{display:inline-block;text-align:center;border:1px solid currentColor;border-radius:99px;padding:2px 6px;white-space:nowrap}
+.queue.doctor-list .what{min-width:0}.queue.doctor-list .what strong{overflow-wrap:anywhere;font-weight:550}
+.feed p{overflow-wrap:anywhere}
+@media (max-width:900px){.act-head{display:none}.act-row{grid-template-columns:minmax(0,1fr) auto}.act-when{grid-column:1}.act-op{grid-column:1}.act-detail{grid-column:1/-1}}

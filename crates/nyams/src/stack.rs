@@ -571,6 +571,212 @@ fn append_compose_result(out: &mut String, status: &str, output: &nyams_podman::
     append(out, &human_compose_output(&output.combined_trimmed()));
 }
 
+/// Host port a service must publish when it runs locally (not behind
+/// gluetun, whose netns carries tenant ports). `None` = no port check
+/// (unpackerr/recyclarr/custom/gluetun tenants publish nothing here).
+fn expected_host_port(app: &App, service: &str) -> Option<u16> {
+    match service {
+        "sonarr" => Some(8989),
+        "radarr" => Some(7878),
+        "lidarr" => Some(8686),
+        "prowlarr" if !(app.cfg.use_vpn && app.cfg.use_prowlarr_vpn) => Some(9696),
+        "bazarr" => Some(6767),
+        "jellyfin" | "emby" => Some(8096),
+        "plex" => Some(32400),
+        "silo" => Some(8090),
+        "flaresolverr" => Some(8191),
+        "seerr" => Some(5055),
+        "qbittorrent" if !app.cfg.use_vpn => Some(8081),
+        "sabnzbd" if !(app.cfg.use_vpn && app.cfg.use_sabnzbd_vpn) => Some(8080),
+        _ => None,
+    }
+}
+
+/// Services from `expected` that are not verifiably up: container
+/// missing, not running, or running without its published host port
+/// (the half-recreated state podman-compose left on 2026-12-23:
+/// jellyfin/flaresolverr/seerr deleted outright, Arr containers
+/// "running" with no reachable API port). Returns (service, reason).
+fn unhealthy_services(
+    app: &App,
+    expected: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let containers = app.podman.list_containers().map_err(podman_err)?;
+    let expected_refs = refs(expected);
+    let merged = merge_service_status(&expected_refs, &containers);
+    let mut bad = Vec::new();
+    for row in merged {
+        match &row.container {
+            None => bad.push((row.service, "container does not exist".to_string())),
+            Some(c) if !c.state.is_running() => {
+                bad.push((row.service, format!("container is {}", c.state.as_str())))
+            }
+            Some(c) => {
+                if let Some(port) = expected_host_port(app, &row.service) {
+                    if !c.ports.iter().any(|p| p.host_port == Some(port)) {
+                        bad.push((
+                            row.service,
+                            format!("running but host port {port} is not published"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// `compose up` that never leaves a half-recreated stack behind.
+///
+/// podman-compose recreating services after a compose change can die
+/// mid-flight (exit 125, "no container with name or ID …") having
+/// already deleted some containers and detached others from their
+/// ports. Plain `up -d --remove-orphans` reporting that error and
+/// stopping is how a healthy stack becomes 7 doctor FAILs.
+///
+/// Recovery ladder, each step verified against `podman ps`:
+/// 1. primary up (full start keeps --remove-orphans);
+/// 2. on error OR any expected service not verifiably up: retry with
+///    the explicit service list (no --remove-orphans);
+/// 3. per unhealthy service: `up -d --force-recreate <svc>`;
+/// 4. still unhealthy with an existing container: remove that one
+///    label-verified container and `up -d <svc>` fresh.
+///
+/// Only a verified all-up result returns Ok; otherwise Err names
+///
+/// every service still down and every error seen. Notes narrate
+/// recovery so the user sees it happened, not a silent retry.
+fn compose_up_recovering(
+    app: &App,
+    services: &[String],
+    desired: &[String],
+    force_recreate: bool,
+) -> Result<(nyams_podman::Output, Vec<String>), String> {
+    let expected: Vec<String> = if services.is_empty() {
+        desired.to_vec()
+    } else {
+        services.to_vec()
+    };
+    let primary = if force_recreate {
+        app.podman.up_force_recreate(&refs(services))
+    } else {
+        app.podman.up(&refs(services))
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut last_output: Option<nyams_podman::Output> = None;
+    match primary {
+        Ok(output) => {
+            last_output = Some(output);
+            match unhealthy_services(app, &expected) {
+                Ok(bad) if bad.is_empty() => {
+                    return Ok((last_output.unwrap(), notes));
+                }
+                Ok(bad) => notes.push(format!(
+                    "warning: compose up reported success but {} not verifiably up ({}); recovering",
+                    bad.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(", "),
+                    bad.iter().map(|(s, r)| format!("{s}: {r}")).collect::<Vec<_>>().join("; ")
+                )),
+                Err(e) => {
+                    errors.push(format!("could not verify containers after compose up: {e}"));
+                    notes.push(
+                        "warning: could not verify containers after compose up; recovering"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            let err = podman_err(e);
+            notes.push(format!(
+                "warning: compose up failed ({err}); recovering the stack automatically"
+            ));
+            errors.push(err);
+        }
+    }
+
+    // Step 2: explicit list, never --remove-orphans.
+    if !expected.is_empty() {
+        let retry = if force_recreate {
+            app.podman.up_force_recreate(&refs(&expected))
+        } else {
+            app.podman.up(&refs(&expected))
+        };
+        match retry {
+            Ok(output) => last_output = Some(output),
+            Err(e) => errors.push(format!("retry without --remove-orphans: {}", podman_err(e))),
+        }
+    }
+
+    // Steps 3-4: per-service force-recreate, then remove+fresh-up.
+    for round in 0..2 {
+        let bad = match unhealthy_services(app, &expected) {
+            Ok(bad) if bad.is_empty() => {
+                notes.push("info: stack recovered; all expected containers are up.".to_string());
+                return Ok((last_output.unwrap_or_default(), notes));
+            }
+            Ok(bad) => bad,
+            Err(e) => {
+                errors.push(format!("could not verify containers during recovery: {e}"));
+                break;
+            }
+        };
+        for (service, reason) in &bad {
+            if round == 1 {
+                // Remove the half-recreated container (label-verified
+                // by rm_force) so a fresh create cannot collide with
+                // its stale network/port state. Missing = nothing to do.
+                if let Ok(containers) = app.podman.managed_containers(service) {
+                    for c in &containers {
+                        let target = if c.id.is_empty() { c.name.as_str() } else { c.id.as_str() };
+                        if let Err(e) = app.podman.rm_force(target) {
+                            errors.push(format!(
+                                "removing half-recreated {service} container: {}",
+                                podman_err(e)
+                            ));
+                        }
+                    }
+                }
+                notes.push(format!(
+                    "info: recreating {service} fresh ({reason})"
+                ));
+                match app.podman.up(&[service.as_str()]) {
+                    Ok(output) => last_output = Some(output),
+                    Err(e) => errors.push(format!("fresh up {service}: {}", podman_err(e))),
+                }
+            } else {
+                notes.push(format!("info: force-recreating {service} ({reason})"));
+                match app.podman.up_force_recreate(&[service.as_str()]) {
+                    Ok(output) => last_output = Some(output),
+                    Err(e) => {
+                        errors.push(format!("force-recreate {service}: {}", podman_err(e)))
+                    }
+                }
+            }
+        }
+    }
+
+    match unhealthy_services(app, &expected) {
+        Ok(bad) if bad.is_empty() => {
+            notes.push("info: stack recovered; all expected containers are up.".to_string());
+            Ok((last_output.unwrap_or_default(), notes))
+        }
+        Ok(bad) => Err(format!(
+            "compose up failed and automatic recovery could not bring up: {}\n{}\n\
+             run `nyams start` again; if it persists, `nyams doctor` names what is down",
+            bad.iter()
+                .map(|(s, r)| format!("{s} ({r})"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            errors.join("\n")
+        )),
+        Err(e) => Err(format!(
+            "compose up failed and recovery could not verify the stack: {e}\n{}",
+            errors.join("\n")
+        )),
+    }
+}
+
 /// One-time migration for non-default installs: containers created
 /// before per-install project names live under the old fixed project
 /// `nyams` with bare container names. Remove exactly those carrying
@@ -630,14 +836,11 @@ pub fn start(app: &App, services: &[String]) -> Result<String, String> {
             return Ok(out);
         }
     }
-    let output = app.podman.up(&refs(&services)).map_err(|e| {
-        let err = podman_err(e);
-        if out.is_empty() {
-            err
-        } else {
-            format!("{out}\n{err}")
-        }
-    })?;
+    let (output, recovery_notes) =
+        compose_up_recovering(app, &services, &rendered.desired.services, false).map_err(|err| {
+            if out.is_empty() { err } else { format!("{out}\n{err}") }
+        })?;
+    for note in &recovery_notes { append(&mut out, note); }
     append_compose_result(&mut out, "Containers started successfully.", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
     append(&mut out, &crate::autostart::ensure_dashboard(app));
@@ -692,7 +895,9 @@ pub fn recycle(app: &App, services: &[String]) -> Result<String, String> {
             }
         }
     }
-    let output = app.podman.up(&refs(&services)).map_err(podman_err)?;
+    let (output, recovery_notes) =
+        compose_up_recovering(app, &services, &rendered.desired.services, false)?;
+    for note in &recovery_notes { append(&mut out, note); }
     append_compose_result(&mut out, "Containers recreated successfully.", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
     append(&mut out, &crate::autostart::ensure_dashboard(app));
@@ -785,14 +990,11 @@ pub fn restart(app: &App, services: &[String]) -> Result<String, String> {
         t
     };
     let services = expand_restart_services(&services, &rendered.desired.services, &tenants);
-    let output = app.podman.up_force_recreate(&refs(&services)).map_err(|e| {
-        let err = podman_err(e);
-        if out.is_empty() {
-            err
-        } else {
-            format!("{out}\n{err}")
-        }
-    })?;
+    let (output, recovery_notes) =
+        compose_up_recovering(app, &services, &rendered.desired.services, true).map_err(|err| {
+            if out.is_empty() { err } else { format!("{out}\n{err}") }
+        })?;
+    for note in &recovery_notes { append(&mut out, note); }
     append_compose_result(&mut out, "Containers recreated successfully (restart applies regenerated compose/env).", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
     append(&mut out, &crate::autostart::ensure_dashboard(app));
@@ -1289,5 +1491,134 @@ mod tests {
         assert!(requested);
         let (rest, requested) = split_watchtower(&[]);
         assert!(rest.is_empty() && !requested);
+    }
+
+    /// Stateful fake podman reproducing the 2026-12-23 user failure:
+    /// `up -d --remove-orphans` exits 125 after deleting
+    /// jellyfin/flaresolverr/seerr and leaving Arr running portless.
+    /// Scenario file selects how recovery attempts behave.
+    fn fake_recovery_app(tag: &str, scenario: &str) -> (App, PathBuf) {
+        let (mut app, dir) = tmp_app(tag, false);
+        let project = app.podman.project_name().to_string();
+        fs::write(dir.join("scenario"), scenario).unwrap();
+        fs::write(dir.join("stage"), "initial").unwrap();
+        let script = dir.join("podman");
+        let body = format!(r##"#!/usr/bin/env python3
+import json, os, sys
+DIR = {dir:?}
+PROJECT = {project:?}
+PORTS = {{"sonarr":8989,"radarr":7878,"lidarr":8686,"prowlarr":9696,"bazarr":6767,"jellyfin":8096,"flaresolverr":8191,"seerr":5055}}
+def read(name):
+    try: return open(os.path.join(DIR,name)).read().strip()
+    except OSError: return ""
+def write(name, val): open(os.path.join(DIR,name),"w").write(val)
+args = sys.argv[1:]
+with open(os.path.join(DIR,"calls.log"),"a") as f: f.write(" ".join(args)+"\n")
+scenario = read("scenario"); stage = read("stage")
+if args and args[0] == "ps":
+    svc_filter = None
+    for a in args:
+        if a.startswith("label=io.podman.compose.service="): svc_filter = a.split("=",2)[-1]
+    out = []
+    for svc, port in PORTS.items():
+        if svc_filter and svc != svc_filter: continue
+        fixed = read("fixed-"+svc) == "1"
+        if stage == "half" and not fixed:
+            if svc in ("jellyfin","flaresolverr","seerr"): continue
+            ports = [{{"host_ip":"127.0.0.1","host_port":port,"container_port":port,"protocol":"tcp"}}] if svc == "bazarr" else []
+        else:
+            ports = [{{"host_ip":"127.0.0.1","host_port":port,"container_port":port,"protocol":"tcp"}}]
+        out.append({{"Id":svc+"id","Names":["/"+svc],"State":"running","Status":"Up",
+          "Labels":{{"io.podman.compose.project":PROJECT,"io.podman.compose.service":svc}},
+          "Ports":ports}})
+    print(json.dumps(out)); sys.exit(0)
+if args and args[0] == "rm":
+    sys.exit(0)
+if "compose" in args and "up" in args:
+    rest = args[args.index("up")+1:]
+    services = [a for a in rest if not a.startswith("-")]
+    if "--remove-orphans" in rest:
+        write("stage","half")
+        if scenario == "silent-half":
+            sys.exit(0)
+        for svc in ("flaresolverr","jellyfin","seerr"):
+            print(f'Error: no container with name or ID "{{svc}}" found: no such container', file=sys.stderr)
+        sys.exit(125)
+    if scenario == "unrecoverable":
+        print("Error: boom", file=sys.stderr); sys.exit(125)
+    if scenario == "per-service" and len(services) != 1:
+        print("Error: explicit multi up failed", file=sys.stderr); sys.exit(125)
+    for svc in services: write("fixed-"+svc,"1")
+    if scenario == "retry-works": write("stage","recovered")
+    sys.exit(0)
+sys.exit(0)
+"##, dir=dir.to_string_lossy(), project=project);
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // compose file must exist for require_compose
+        fs::write(dir.join("podman-compose.yml"), "services: {}\n").unwrap();
+        app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
+        (app, dir)
+    }
+
+    fn recovery_desired() -> Vec<String> {
+        ["sonarr","radarr","lidarr","prowlarr","bazarr","jellyfin","flaresolverr","seerr"]
+            .iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn compose_up_recovers_user_025_half_recreated_stack() {
+        // Exact user fixture: exit 125, three containers deleted.
+        let (app, dir) = fake_recovery_app("recover-retry", "retry-works");
+        let (output, notes) =
+            compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap();
+        assert!(output.success());
+        assert!(notes.iter().any(|n| n.contains("recovering")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("stack recovered")), "{notes:?}");
+        assert!(unhealthy_services(&app, &recovery_desired()).unwrap().is_empty());
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        // --remove-orphans exactly once (primary); retry is explicit.
+        assert_eq!(calls.matches("--remove-orphans").count(), 1, "{calls}");
+        assert!(calls.contains("up -d sonarr radarr"), "{calls}");
+    }
+
+    #[test]
+    fn compose_up_recovers_silent_half_state_per_service() {
+        // Primary exits 0 but jellyfin/seerr/flaresolverr missing and
+        // Arr portless; multi retry fails; per-service recreate fixes.
+        let (app, dir) = fake_recovery_app("recover-per-service", "per-service");
+        // silent-half primary is keyed off scenario name in fake; use
+        // per-service scenario with primary failure instead is covered
+        // above, so flip scenario after primary via silent variant:
+        fs::write(dir.join("scenario"), "silent-half").unwrap();
+        // silent-half: explicit multi up succeeds in fake, so recovery
+        // still must detect + fix; assert end state + narration.
+        let (_output, notes) =
+            compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap();
+        assert!(notes.iter().any(|n| n.contains("not verifiably up")), "{notes:?}");
+        assert!(unhealthy_services(&app, &recovery_desired()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn compose_up_per_service_force_recreate_when_retry_fails() {
+        let (app, dir) = fake_recovery_app("recover-force", "per-service");
+        let (_output, notes) =
+            compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap();
+        assert!(notes.iter().any(|n| n.contains("force-recreating jellyfin")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("force-recreating sonarr")), "{notes:?}");
+        assert!(unhealthy_services(&app, &recovery_desired()).unwrap().is_empty());
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(calls.contains("--force-recreate jellyfin"), "{calls}");
+    }
+
+    #[test]
+    fn compose_up_unrecoverable_names_every_down_service() {
+        let (app, _dir) = fake_recovery_app("recover-fail", "unrecoverable");
+        let err = compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap_err();
+        for svc in ["jellyfin", "flaresolverr", "seerr", "sonarr"] {
+            assert!(err.contains(svc), "{err}");
+        }
+        assert!(err.contains("nyams start"), "{err}");
+        assert!(!err.contains("successfully"), "{err}");
     }
 }

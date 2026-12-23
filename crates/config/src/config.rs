@@ -598,6 +598,11 @@ impl Config {
     }
 
     fn validate(&mut self) {
+        // validate() runs in from_str AND again in load() after
+        // apply_env: without dedupe every warning (e.g. short
+        // NYAMS_ADMIN_PASSWORD) appeared twice in Settings.
+        let mut seen = std::collections::HashSet::new();
+        self.warnings.retain(|w| seen.insert(w.clone()));
         if self.puid == 0 {
             self.warnings
                 .push("PUID=0 runs containers as root; set your user id".into());
@@ -633,6 +638,8 @@ impl Config {
                     .push(format!("unknown key {key} (line {line}); preserved as-is")),
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        self.warnings.retain(|w| seen.insert(w.clone()));
     }
 
     /// Legacy Watchtower migration. The Python version defaulted

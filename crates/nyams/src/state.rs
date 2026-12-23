@@ -285,6 +285,25 @@ fn stale_mapping_hints(app: &App) -> Vec<String> {
 
 // ---------------------------------------------------------------- build
 
+static DOCTOR_CACHE: Mutex<Option<(String, Instant, Vec<nyams_doctor::doctor::Outcome>)>> =
+    Mutex::new(None);
+
+fn doctor_outcomes_cached(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
+    let key = app.install_dir.display().to_string();
+    {
+        let guard = DOCTOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, at, outcomes)) = guard.as_ref() {
+            if *k == key && at.elapsed() < Duration::from_secs(60) {
+                return outcomes.clone();
+            }
+        }
+    }
+    let outcomes = crate::doctor_ops::outcomes(app);
+    let mut guard = DOCTOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((key, Instant::now(), outcomes.clone()));
+    outcomes
+}
+
 fn build(app: &App) -> String {
     let cfg = &app.cfg;
     let configured = app.env_path.exists();
@@ -513,7 +532,11 @@ fn build(app: &App) -> String {
     }
 
     // ---- doctor + jobs
-    let doctor: Vec<Value> = crate::doctor_ops::outcomes(app)
+    // Doctor probes every API + podman; running it on every 10s
+    // dashboard poll is wasteful and churns allocations in the
+    // long-lived dashboard process. Cache outcomes 60s per install;
+    // `nyams doctor` CLI always runs fresh.
+    let doctor: Vec<Value> = doctor_outcomes_cached(app)
         .into_iter()
         .map(|o| {
             let (status, sev) = match o.status {

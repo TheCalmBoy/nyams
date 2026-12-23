@@ -121,6 +121,25 @@ pre.logs{max-height:55vh;overflow:auto;background:var(--bg2);border:1px solid va
 @media (max-width:700px){.svc{grid-template-columns:minmax(0,1fr) auto}.svc-actions{grid-column:1/-1;justify-content:flex-start;flex-wrap:wrap}.hero-actions{min-width:0;width:100%}}
 @media (max-width:420px){main{padding:18px 12px 40px}.hero{padding:18px}.ring{width:96px;height:96px}.ring-in{width:76px;height:76px}nav a{padding:8px 9px}}
 @media (min-width:1181px){.cols{grid-template-columns:minmax(0,1.72fr) minmax(330px,1fr)}.svc-head,.svc{grid-template-columns:minmax(150px,1.25fr) 102px 56px 92px auto;gap:8px}.svc-id{gap:9px}.mono{width:36px;height:36px}}
+
+/* ---- 0.2.6 layout fixes: activity rows, doctor/warn labels, no crop ---- */
+html,body{overflow-x:clip;max-width:100%}
+.shell{width:100%}aside.side{min-width:0;overflow:hidden}main{overflow-x:clip}
+.activity{padding:6px 18px}
+.act-head,.act-row{display:grid;grid-template-columns:150px minmax(140px,220px) 92px minmax(0,1fr);gap:14px;align-items:start;padding:11px 4px}
+.act-head{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em;border-bottom:1px solid var(--rule)}
+.act-row{border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
+.act-row:last-child{border-bottom:0}
+.act-when{color:var(--muted);font-size:13px;white-space:nowrap}
+.act-op{overflow-wrap:anywhere}
+.act-detail{min-width:0}.act-detail p{margin:0;color:var(--muted);font-size:13.5px;overflow-wrap:anywhere;white-space:pre-wrap}
+.act-detail details{margin-top:6px}.act-detail summary{cursor:pointer;color:var(--accent);font-size:13px}
+.act-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg2);border:1px solid var(--rule);border-radius:10px;padding:10px;font-size:12.5px;max-height:40vh;overflow:auto}
+.queue.doctor-list li{grid-template-columns:64px minmax(0,1fr);align-items:start}
+.queue.doctor-list .sev{display:inline-block;text-align:center;border:1px solid currentColor;border-radius:99px;padding:2px 6px;white-space:nowrap}
+.queue.doctor-list .what{min-width:0}.queue.doctor-list .what strong{overflow-wrap:anywhere;font-weight:550}
+.feed p{overflow-wrap:anywhere}
+@media (max-width:900px){.act-head{display:none}.act-row{grid-template-columns:minmax(0,1fr) auto}.act-when{grid-column:1}.act-op{grid-column:1}.act-detail{grid-column:1/-1}}
 </style>
 </head>
 <body>
@@ -306,7 +325,7 @@ function Machine({ d }) {
 function Feed({ d }) {
   return html`<section class="panel" aria-label="Recent activity"><h2>Recent activity</h2>
         ${d.jobs.length ? html`<ul class="feed">${d.jobs.map(j => html`<li key=${j.id}><span class="dot ${j.status === "succeeded" ? "running" : "stopped"}" style="margin-top:7px"></span>
-          <div><strong>${j.label}</strong><p>${j.detail}</p></div><span class="when">${j.when}</span></li>`)}</ul>`
+          <div><strong>${j.label}</strong><p>${trunc(j.detail, 160)}</p></div><span class="when">${j.when}</span></li>`)}</ul>`
         : html`<p class="desc">No operations yet. Actions you run will appear here with their real result.</p>`}
         <p style="margin:14px 0 0"><a href="#/activity">All activity →</a></p></section>`;
 }
@@ -333,12 +352,19 @@ function Services({ d, act }) {
     : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
 }
 
+const trunc = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; };
 function Activity({ d }) {
   return html`<h1 tabindex="-1">Activity</h1>
   <p class="sub">Every operation Nyams ran, with the actual error and the fix — never a bare “HTTPError”.</p>
-  ${d.jobs.length ? html`<table><thead><tr><th>When</th><th>Operation</th><th>Result</th><th>Detail</th></tr></thead>
-  <tbody>${d.jobs.map(j => html`<tr key=${j.id}><td>${j.when}</td><td>${j.label}</td>
-    <td><span class="sev ${j.status === "succeeded" ? "ok" : "bad"}">${j.status}</span></td><td>${j.detail}</td></tr>`)}</tbody></table>`
+  ${d.jobs.length ? html`<div class="panel activity"><div class="act-head" aria-hidden="true"><span>When</span><span>Operation</span><span>Result</span><span>Detail</span></div>
+  ${d.jobs.map(j => html`<article class="act-row" key=${j.id}>
+    <span class="act-when">${j.when}</span>
+    <strong class="act-op">${j.label}</strong>
+    <span><span class="sev ${j.status === "succeeded" ? "ok" : "bad"}">${j.status}</span></span>
+    <div class="act-detail">${String(j.detail || "").length > 280
+      ? html`<p>${trunc(j.detail, 280)}</p><details><summary>Full detail</summary><pre>${j.detail}</pre></details>`
+      : html`<p>${j.detail}</p>`}</div>
+  </article>`)}</div>`
   : html`<p class="empty">No operations yet.</p>`}`;
 }
 
@@ -413,8 +439,8 @@ function Settings({ d, act, say, reload }) {
         <dt>Updates</dt><dd>Manual — “Update stack” pulls and recreates; nothing auto-updates in the background</dd>
         <dt>Version</dt><dd>Nyams ${d.version}</dd>
       </dl>
-      ${(cfg._warnings || []).length > 0 && html`<ul class="queue" style="margin-top:12px">
-        ${cfg._warnings.map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
+      ${[...new Set(cfg._warnings || [])].length > 0 && html`<ul class="queue doctor-list" style="margin-top:12px">
+        ${[...new Set(cfg._warnings || [])].map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
       <div class="form-grid">
         <div class="field"><label for="cfg-media">Media folder</label>
           <input id="cfg-media" type="text" value=${form.MEDIA_DIRECTORY} onInput=${e => set("MEDIA_DIRECTORY", e.target.value)}/></div>
@@ -447,7 +473,7 @@ function Settings({ d, act, say, reload }) {
     </div>`}
   </div>
   <h2 style="margin-top:26px">Health checks (doctor)</h2>
-  ${d.doctor.length ? html`<ul class="queue">${d.doctor.map(c => html`<li key=${c.label}>
+  ${d.doctor.length ? html`<ul class="queue doctor-list">${[...new Map(d.doctor.map(c => [c.id + c.label, c])).values()].map(c => html`<li key=${c.label}>
     <span class="sev ${c.sev}">${c.sev === "ok" ? "Pass" : c.sev === "bad" ? "Fail" : c.sev === "skip" ? "Skip" : "Check"}</span><div class="what"><strong>${c.label}</strong></div></li>`)}</ul>`
   : html`<p class="desc">No health checks reported.</p>`}
   <h2 style="margin-top:26px">Danger zone</h2>
