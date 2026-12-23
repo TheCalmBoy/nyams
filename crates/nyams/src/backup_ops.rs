@@ -24,6 +24,14 @@ const EXCLUDE_ALWAYS: &[&str] = &[
     "transcoding-temp",
     "config/jellyfin/cache",
     "config/ferrofin/cache",
+    "config/emby/cache",
+    "config/plex/cache",
+    "config/silo/cache",
+    "config/holyarrs/cache",
+    "config/scryer/cache",
+    "config/unarr/cache",
+    "config/jellyfin/transcodes",
+    "config/ferrofin/transcodes",
     "jellyfin/cache",
 ];
 
@@ -1572,5 +1580,47 @@ mod tests {
         assert!(install.join("media/new.mkv").exists(), "source untouched");
         assert!(swap_media(&a, &install).is_err());
         assert!(install.join("media/new.mkv").exists());
+    }
+    #[test]
+    fn backup_covers_every_catalog_service_config_and_restores() {
+        let root = tmp("allservices");
+        let install = root.join("nyams");
+        let services = ["jellyfin","ferrofin","emby","plex","silo","sonarr","radarr",
+            "lidarr","prowlarr","bazarr","seerr","qbittorrent","sabnzbd","flaresolverr",
+            "holyarrs","unarr","scryer","gluetun","recyclarr","unpackerr"];
+        for svc in services {
+            let dir = install.join("config").join(svc);
+            fs::create_dir_all(dir.join("secrets")).unwrap();
+            fs::write(dir.join("config.xml"), format!("<{svc}/>")).unwrap();
+            fs::write(dir.join("secrets/key"), "secret-canary").unwrap();
+            fs::create_dir_all(dir.join("cache")).unwrap();
+            fs::write(dir.join("cache/junk"), "junk").unwrap();
+        }
+        fs::write(install.join(".env"), "SECRET=canary").unwrap();
+        let dest = root.join("backups");
+        fs::create_dir_all(&dest).unwrap();
+        let created = nyams_backup::create_backup(&nyams_backup::BackupOptions {
+            install_dir: install.clone(), dest_dir: dest, media_dir: String::new(),
+            includes_media: false, running_services: vec![],
+            nyams_version: "test".into(), epoch: 42,
+            exclude: EXCLUDE_ALWAYS.iter().map(|s| s.to_string()).collect(),
+            media_root: None,
+        }).unwrap();
+        for svc in services {
+            assert!(created.manifest.files.iter().any(|f| f.path == format!("config/{svc}/config.xml")), "{svc} config missing");
+            assert!(created.manifest.files.iter().any(|f| f.path == format!("config/{svc}/secrets/key")), "{svc} secret missing");
+        }
+        assert!(!created.manifest.files.iter().any(|f| f.path.contains("/cache/") && ["jellyfin","ferrofin","emby","plex","silo","holyarrs","scryer","unarr"].iter().any(|s| f.path.starts_with(&format!("config/{s}/cache")))));
+        let restored = root.join("restored"); fs::create_dir_all(&restored).unwrap();
+        nyams_backup::verify_or_extract(&created.archive, Some(&restored)).unwrap();
+        for svc in services {
+            assert_eq!(fs::read_to_string(restored.join(format!("config/{svc}/config.xml"))).unwrap(), format!("<{svc}/>"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&created.archive).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "archive contains secrets");
+        }
     }
 }

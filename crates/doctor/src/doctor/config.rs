@@ -745,3 +745,51 @@ fn hardlink_sample(media: &str, dl: &str) -> Outcome {
 fn hardlink_sample(_media: &str, _dl: &str) -> Outcome {
     Outcome::skip("paths.hardlink.sample", S, "unix only")
 }
+
+/// Backup coverage: every enabled catalog service config dir present
+/// under install (backup archives whole install minus caches), and a
+/// backup archive exists. Secrets inside stay in archive (0600).
+pub fn backup_coverage(ctx: &Ctx) -> Vec<Outcome> {
+    const SERVICES: &[(&str, &str)] = &[
+        ("jellyfin", "MEDIA_SERVERS_ENABLED"), ("ferrofin", "MEDIA_SERVERS_ENABLED"),
+        ("emby", "MEDIA_SERVERS_ENABLED"), ("plex", "MEDIA_SERVERS_ENABLED"),
+        ("silo", "MEDIA_SERVERS_ENABLED"),
+        ("sonarr", ""), ("radarr", ""), ("lidarr", ""), ("prowlarr", ""),
+        ("bazarr", ""), ("seerr", ""), ("qbittorrent", ""), ("sabnzbd", ""),
+        ("flaresolverr", ""), ("holyarrs", "HOLYARRS_ENABLED"),
+        ("unarr", "UNARR_ENABLED"), ("scryer", "SCRYER_ENABLED"),
+        ("gluetun", ""), ("recyclarr", ""), ("unpackerr", ""),
+    ];
+    let media = ctx.get("MEDIA_SERVERS_ENABLED").unwrap_or("jellyfin");
+    let mut present = Vec::new();
+    let mut missing_enabled = Vec::new();
+    for (svc, gate) in SERVICES {
+        let dir = ctx.install_dir.join("config").join(svc);
+        let enabled = match *gate {
+            "MEDIA_SERVERS_ENABLED" => media.split(',').any(|s| s.trim() == *svc),
+            "" => dir.exists(),
+            key => ctx.enabled(key, false),
+        };
+        if dir.exists() { present.push(*svc); }
+        else if enabled { missing_enabled.push(*svc); }
+    }
+    let mut out = Vec::new();
+    if missing_enabled.is_empty() {
+        out.push(Outcome::pass("backup.coverage", S,
+            format!("backup covers config of: {}", present.join(", "))));
+    } else {
+        out.push(Outcome::warn("backup.coverage", S,
+            format!("enabled services without config dir yet (nothing to back up): {}", missing_enabled.join(", ")),
+            "start the stack once, then nyams backup"));
+    }
+    let backups = ctx.install_dir.join("backups");
+    let has_archive = std::fs::read_dir(&backups).is_ok_and(|rd| rd.flatten().any(|e| {
+        e.file_name().to_string_lossy().ends_with(".tar.gz")
+    }));
+    out.push(if has_archive {
+        Outcome::pass("backup.exists", S, "backup archive present (contains secrets: keep private)")
+    } else {
+        Outcome::warn("backup.exists", S, "no nyams backup archive yet", "run nyams backup")
+    });
+    out
+}

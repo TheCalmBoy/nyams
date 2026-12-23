@@ -82,6 +82,7 @@ pub fn registry() -> Vec<Check> {
         Check { id: "compose.drift", section: Section::Config, run: config::compose_drift },
         Check { id: "bind.lan", section: Section::Config, run: config::lan_bind },
         Check { id: "proxy", section: Section::Config, run: config::proxy },
+        Check { id: "backup.coverage", section: Section::Config, run: config::backup_coverage },
         Check { id: "arr.primary", section: Section::Config, run: config::arr_alternatives },
         Check { id: "media.ferrofin", section: Section::Config, run: config::ferrofin },
         Check { id: "media.vaapi", section: Section::Config, run: config::vaapi },
