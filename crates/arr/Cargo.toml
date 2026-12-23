@@ -11,8 +11,11 @@ ureq = { version = "3", default-features = false, optional = true }
 
 [features]
 default = ["http"]
-http = ["dep:ureq"]
-# TLS for external https Arr/Prowlarr/qBit: add `tls = ["http",
-# "ureq/rustls"]` in release packaging. Not declared here so offline
-# resolution never pulls rustls/aws-lc into loopback/LAN builds.
-
+# TLS is part of http, not an opt-in: config accepts external
+# https:// Arr/Prowlarr/qBit URLs, so the shipped transport must
+# speak TLS. ureq/native-tls = system OpenSSL (small binary, system
+# CA store; PKGBUILD depends openssl). aws-lc/rustls measured +4MB.
+# NOTE: enabling this changes the dependency graph — Cargo.lock
+# must be regenerated (`cargo update -w` / generate-lockfile)
+# before any --locked build (CI/PKGBUILD) can pass.
+http = ["dep:ureq", "ureq/native-tls"]

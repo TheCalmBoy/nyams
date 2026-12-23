@@ -313,3 +313,89 @@ fn new_panics_on_empty_password() {
 fn new_panics_on_changeme_password() {
     let _ = Dashboard::new(Config::new("changeme"));
 }
+
+fn csp_nonce(resp: &str) -> String {
+    let marker = "script-src 'nonce-";
+    let i = resp.find(marker).expect("csp nonce") + marker.len();
+    resp[i..].split('\'').next().unwrap().to_string()
+}
+
+#[test]
+fn csp_nonce_is_per_response_and_matches_body() {
+    let port = start("hunter2", 32);
+    // Two unauthenticated login renders: different nonces, and each
+    // body's script nonce is the one its own CSP header authorizes.
+    let page1 = raw(port, &format!("GET /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+    let page2 = raw(port, &format!("GET /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+    let (n1, n2) = (csp_nonce(&page1), csp_nonce(&page2));
+    assert_eq!(n1.len(), 32);
+    assert_ne!(n1, n2, "login nonce reused across responses");
+    assert!(page1.contains(&format!("<script nonce=\"{n1}\">")), "body/CSP nonce mismatch");
+    assert!(!page1.contains("{{NONCE}}") && !page1.contains("{{CSRF}}"), "{page1:.200}");
+    // The login nonce must not authorize the authenticated dashboard:
+    // two dashboard renders also differ from each other and from login.
+    let sid = session_cookie(&login(port, "hunter2", ""));
+    let get_dash = || raw(port, &format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: nyams_session={sid}\r\n\r\n"));
+    let (dash1, dash2) = (get_dash(), get_dash());
+    let (d1, d2) = (csp_nonce(&dash1), csp_nonce(&dash2));
+    assert_ne!(d1, d2, "dashboard nonce reused across responses");
+    assert_ne!(d1, n1, "login-page nonce reusable on the dashboard");
+    assert_ne!(d1, n2, "login-page nonce reusable on the dashboard");
+    assert!(dash1.contains(&format!("nonce=\"{d1}\"")), "dashboard body/CSP nonce mismatch");
+    assert!(!dash1.contains("{{NONCE}}") && !dash1.contains("{{CSRF}}"), "raw placeholders shipped");
+    // Inline theme script is nonced too (it was CSP-blocked before).
+    assert!(dash1.contains(&format!("<script nonce=\"{d1}\">try{{var t=localStorage")),
+        "theme script missing this response's nonce");
+}
+
+#[test]
+fn configure_html_gets_nonce_and_csrf_substituted() {
+    // Integrator returns the raw SPA file for /configure, exactly as
+    // dashboard_api does; the server must substitute like `/`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = Config::new("hunter2");
+    cfg.api_handler = std::sync::Arc::new(|method, path, _| {
+        if method == "GET" && path == "/configure" {
+            (200, "text/html; charset=utf-8",
+             "<script nonce=\"{{NONCE}}\">const CSRF = '{{CSRF}}';</script>".to_string())
+        } else {
+            (404, "application/json", "{\"error\":\"not found\"}".to_string())
+        }
+    });
+    let dash = Dashboard::new(cfg);
+    std::thread::spawn(move || { let _ = dash.serve_listener(listener); });
+
+    let sid = session_cookie(&login(port, "hunter2", ""));
+    // Session CSRF as rendered on `/`.
+    let dash_page = raw(port, &format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: nyams_session={sid}\r\n\r\n"));
+    let i = dash_page.find("const CSRF = '").expect("csrf") + 14;
+    let token = dash_page[i..].split('\'').next().unwrap().to_string();
+
+    let r = raw(port, &format!(
+        "GET /configure HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: nyams_session={sid}\r\n\r\n"));
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(!r.contains("{{NONCE}}") && !r.contains("{{CSRF}}"), "raw placeholders: {r}");
+    let nonce = csp_nonce(&r);
+    assert!(r.contains(&format!("<script nonce=\"{nonce}\">")), "configure body/CSP mismatch: {r}");
+    assert!(r.contains(&format!("const CSRF = '{token}';")), "configure CSRF != session CSRF: {r}");
+    assert_ne!(nonce, csp_nonce(&dash_page), "configure reused the dashboard nonce");
+}
+
+#[test]
+fn parse_errors_are_html_not_plain_text() {
+    let port = start("x", 32);
+    for (req, want) in [
+        ("POST /login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999\r\n\r\n", "413"),
+        ("DELETE / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "405"),
+        ("GET / HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n", "505"),
+    ] {
+        let r = raw(port, req);
+        assert!(r.starts_with(&format!("HTTP/1.1 {want}")), "{r:.120}");
+        assert!(r.contains("Content-Type: text/html"), "parse error not HTML: {r:.200}");
+        assert!(r.contains("<!doctype html>"), "parse error body not HTML: {r:.200}");
+        assert!(!r.ends_with(&format!("\r\n\r\n{want}\n")), "bare status text body: {r:.200}");
+    }
+}

@@ -1,6 +1,7 @@
 # nyams doctor (Rust, squad G)
 
-Std-only, zero dependencies. 1,175 lines incl. tests.
+Std-only; sole dependency is nyams-config (itself zero-dep), for the
+schema key list — doctor keeps no copy of known .env keys. 1,175 lines incl. tests.
 Build: `CARGO_TARGET_DIR=~/.cache/nyams-impl-g-target cargo test --offline`
 (/tmp is a 512M tmpfs, full of swarm targets — keep target dir in $HOME.)
 
@@ -18,8 +19,10 @@ Implemented from nyams-rust-doctor-design.md:
 - APIs: Arr identity via appName (wrong app on port FAILs), 401
   fail-fast API-key mismatch, X-Api-Key header only, no redirects;
   qBit version probe, 403 ban reported never retried; dashboard probe.
-- Wiring: Arr->qBit from inside container, host derived from network
-  mode (host=127.0.0.1, bridge=host.containers.internal).
+- Wiring: Arr->qBit from inside container; target derived from config
+  like reconcile (local container 8081, external URL as entered —
+  this-machine external on 8080 resolves host=127.0.0.1 /
+  bridge=host.containers.internal at that port, other machine as-is).
 
 Verified: 12 tests pass, clippy pedantic clean, release binary 503K,
 smoke run against empty install exits 1 with grouped FAIL/WARN/fix rows.

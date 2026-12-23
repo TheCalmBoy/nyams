@@ -14,8 +14,9 @@
 //! - One request per connection, `Connection: close` always. Kills
 //!   smuggling/pipelining/keep-alive state confusion by construction.
 //! - Strict parser, reject-by-default: request line <=2KB, <=64 headers,
-//!   header block <=16KB, 5s header / 10s body read timeouts
-//!   (slowloris), Content-Length required on POST and capped per route,
+//!   header block <=16KB, 5s total header / 10s total body deadlines
+//!   (slowloris: trickling bytes does not extend either deadline),
+//!   Content-Length required on POST and capped per route,
 //!   any Transfer-Encoding -> 400, duplicate Content-Length -> 400,
 //!   HTTP/1.0|1.1 only, no Expect support.
 //! - Password-only login (single-admin tool; a username field adds no
@@ -43,7 +44,13 @@
 //!   Python "sign-in request was rejected" dead-end. Sec-Fetch-Site
 //!   absent = allow (old browsers), present non-same-origin = reject.
 //! - Browser-route errors are HTML pages, never raw JSON; JSON errors
-//!   only under /api/.
+//!   only under /api/. Parse errors are HTML too.
+//! - CSP script nonce is generated fresh for every response and the
+//!   page body rendered for that response carries the same nonce;
+//!   a nonce scraped from the unauthenticated login page is useless
+//!   for any other response. HTML returned by `api_handler` (the
+//!   `/configure` SPA) gets `{{NONCE}}`/`{{CSRF}}` substituted here,
+//!   exactly like `/`, so placeholders can never reach a browser.
 
 pub mod sha256;
 
@@ -120,7 +127,6 @@ struct Inner {
     session_seq: Mutex<u64>,
     /// ip -> timestamps of failed/reserved login attempts in window.
     failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
-    nonce: String,
     cfg: Config,
     active: AtomicUsize,
 }
@@ -162,7 +168,6 @@ impl Dashboard {
                 sessions: Mutex::new(HashMap::new()),
                 session_seq: Mutex::new(0),
                 failures: Mutex::new(HashMap::new()),
-                nonce: hex(&random_bytes(16)),
                 cfg,
                 active: AtomicUsize::new(0),
             }),
@@ -201,10 +206,25 @@ impl Dashboard {
 
     pub fn serve_listener(&self, listener: TcpListener) -> io::Result<()> {
         validate_password(&self.inner.cfg.password)?;
+        let mut accept_errors: u32 = 0;
         for stream in listener.incoming() {
             let stream = match stream {
-                Ok(s) => s,
-                Err(_) => continue, // transient accept error; keep serving
+                Ok(s) => {
+                    accept_errors = 0;
+                    s
+                }
+                Err(e) => {
+                    // EMFILE/ENFILE and friends persist until a
+                    // handler closes its socket; retrying instantly
+                    // busy-spins a core and starves the very handlers
+                    // that would free a descriptor. Back off
+                    // exponentially (capped); EINTR retries at once.
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        accept_errors = accept_errors.saturating_add(1);
+                        std::thread::sleep(accept_backoff(accept_errors));
+                    }
+                    continue;
+                }
             };
             // Bounded thread-per-connection: claim a slot *before*
             // spawning. fetch_add-then-check with rollback keeps the
@@ -263,9 +283,44 @@ enum ParseError {
     Silent,
 }
 
-fn read_until(stream: &mut TcpStream, buf: &mut Vec<u8>, needle: &[u8], cap: usize)
-    -> Result<usize, ParseError>
-{
+/// Time left until `deadline`, or `None` once it has (effectively)
+/// passed. Sub-millisecond remainders count as expired: a socket
+/// timeout that truncates to a zero `timeval` means "wait forever"
+/// on Unix, which would silently resurrect the slowloris hole.
+fn remaining(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|d| *d >= Duration::from_millis(1))
+}
+
+/// Arm the socket read timeout to the *total* time left until
+/// `deadline`. Re-armed before every read, so a client trickling
+/// one byte just inside each per-read timeout still hits the same
+/// absolute deadline as a client that sends nothing.
+fn arm_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), ParseError> {
+    match remaining(deadline, Instant::now()) {
+        Some(left) => {
+            let _ = stream.set_read_timeout(Some(left));
+            Ok(())
+        }
+        None => Err(ParseError::Silent), // deadline passed: just close
+    }
+}
+
+/// Accept-error backoff: 10ms doubling to a 1s cap. Pure so the
+/// growth/cap is unit-testable without exhausting real descriptors.
+fn accept_backoff(consecutive_errors: u32) -> Duration {
+    let shift = consecutive_errors.saturating_sub(1).min(7);
+    Duration::from_millis((10u64 << shift).min(1_000))
+}
+
+fn read_until(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    needle: &[u8],
+    cap: usize,
+    deadline: Instant,
+) -> Result<usize, ParseError> {
     let mut tmp = [0u8; 4096];
     loop {
         if let Some(pos) = find(buf, needle) {
@@ -274,6 +329,7 @@ fn read_until(stream: &mut TcpStream, buf: &mut Vec<u8>, needle: &[u8], cap: usi
         if buf.len() > cap {
             return Err(ParseError::Status(431));
         }
+        arm_deadline(stream, deadline)?;
         match stream.read(&mut tmp) {
             Ok(0) => return Err(ParseError::Silent),
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
@@ -287,12 +343,15 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_request(stream: &mut TcpStream, peer: SocketAddr) -> Result<Request, ParseError> {
-    let _ = stream.set_read_timeout(Some(HEADER_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_nodelay(true);
 
+    // Absolute deadlines, not per-read timeouts: the whole header
+    // block must arrive within HEADER_TIMEOUT of connect, the whole
+    // body within BODY_TIMEOUT of the headers completing.
+    let header_deadline = Instant::now() + HEADER_TIMEOUT;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let head_end = read_until(stream, &mut buf, b"\r\n\r\n", MAX_HEADER_BLOCK)?;
+    let head_end = read_until(stream, &mut buf, b"\r\n\r\n", MAX_HEADER_BLOCK, header_deadline)?;
     if head_end > MAX_HEADER_BLOCK {
         return Err(ParseError::Status(431));
     }
@@ -384,9 +443,10 @@ fn parse_request(stream: &mut TcpStream, peer: SocketAddr) -> Result<Request, Pa
     if body.len() > body_len {
         body.truncate(body_len); // pipelined junk: ignore, we close anyway
     }
-    let _ = stream.set_read_timeout(Some(BODY_TIMEOUT));
+    let body_deadline = Instant::now() + BODY_TIMEOUT;
     let mut tmp = [0u8; 8192];
     while body.len() < body_len {
+        arm_deadline(stream, body_deadline)?;
         let want = (body_len - body.len()).min(tmp.len());
         match stream.read(&mut tmp[..want]) {
             Ok(0) => return Err(ParseError::Silent),
@@ -411,6 +471,14 @@ fn random_bytes(n: usize) -> Vec<u8> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Fresh CSP script nonce for one response. Generated per page
+/// render, never stored on the process: a nonce read off the
+/// unauthenticated login page must not authorize scripts in any
+/// other response (the old per-process nonce was a public constant).
+fn fresh_nonce() -> String {
+    hex(&random_bytes(16))
 }
 
 fn b64url(bytes: &[u8]) -> String {
@@ -660,10 +728,8 @@ fn origin_allowed(inner: &Inner, req: &Request) -> bool {
 
 // ---------- responses ----------
 
-fn respond(stream: &mut TcpStream, inner: &Inner, status: u16, ctype: &str,
-           body: &[u8], extra: &[(&str, String)], head_only: bool)
-{
-    let reason = match status {
+fn reason(status: u16) -> &'static str {
+    match status {
         200 => "OK", 303 => "See Other", 400 => "Bad Request",
         401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
         405 => "Method Not Allowed", 411 => "Length Required",
@@ -672,7 +738,29 @@ fn respond(stream: &mut TcpStream, inner: &Inner, status: u16, ctype: &str,
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable", 505 => "HTTP Version Not Supported",
         _ => "Error",
-    };
+    }
+}
+
+/// HTML error page for parse failures: the crate's invariant is
+/// browser errors are HTML, and a request that failed to parse has
+/// no trustworthy path to classify as /api/ JSON.
+fn error_page(status: u16) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>{status} {}</title></head><body><main>\
+         <h1>{status} {}</h1><p>The request could not be read. \
+         <a href=\"/\">Open the dashboard</a>.</p></main></body></html>",
+        reason(status),
+        reason(status)
+    )
+}
+
+/// `nonce` is this response's fresh CSP nonce; any page body sent
+/// with it must have been rendered with the same value.
+fn respond(stream: &mut TcpStream, nonce: &str, status: u16, ctype: &str,
+           body: &[u8], extra: &[(&str, String)], head_only: bool)
+{
+    let reason = reason(status);
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {ctype}\r\n\
@@ -685,7 +773,7 @@ fn respond(stream: &mut TcpStream, inner: &Inner, status: u16, ctype: &str,
          Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; \
          script-src 'nonce-{}'; connect-src 'self'; form-action 'self'; \
          frame-ancestors 'none'; base-uri 'none'\r\n",
-        body.len(), inner.nonce);
+        body.len(), nonce);
     for (n, v) in extra {
         // Defence in depth: no caller-supplied name/value may split
         // the response, whatever a future route passes in. Names keep
@@ -741,32 +829,35 @@ fn render(tpl: &str, vars: &[(&str, String)]) -> String {
     out.push_str(rest);
     out
 }
-fn login_page(inner: &Inner, error: Option<&str>, next: &str) -> String {
+fn login_page(inner: &Inner, nonce: &str, error: Option<&str>, next: &str) -> String {
     let err = error.map(|e| format!("<p class=\"error\" role=\"alert\">{}</p>", esc(e)))
         .unwrap_or_default();
     render(LOGIN_HTML, &[
-        ("NONCE", inner.nonce.clone()),
+        ("NONCE", nonce.to_string()),
         ("CSRF", login_csrf(inner)),
         ("ERROR", err),
         ("NEXT", esc(next)),
     ])
 }
-fn dashboard_page(inner: &Inner, sid: &str) -> String {
+fn dashboard_page(inner: &Inner, nonce: &str, sid: &str) -> String {
     render(DASHBOARD_HTML, &[
-        ("NONCE", inner.nonce.clone()),
+        ("NONCE", nonce.to_string()),
         ("CSRF", csrf_for(inner, sid)),
     ])
 }
 
 fn handle(inner: &Inner, mut stream: TcpStream) {
+    // One request per connection, so one nonce per handle() call is
+    // one nonce per response. Minted before parsing so even parse
+    // errors carry a fresh, unreused CSP nonce.
+    let nonce = fresh_nonce();
     let peer = stream.peer_addr().unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
     let req = match parse_request(&mut stream, peer) {
         Ok(r) => r,
         Err(ParseError::Silent) => return,
         Err(ParseError::Status(code)) => {
-            let body = format!("{code}\n");
-            respond(&mut stream, inner, code, "text/plain; charset=utf-8",
-                    body.as_bytes(), &[], false);
+            respond(&mut stream, &nonce, code, "text/html; charset=utf-8",
+                    error_page(code).as_bytes(), &[], false);
             return;
         }
     };
@@ -775,22 +866,22 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
 
     if !host_allowed(inner, &req) {
         if api {
-            respond(&mut stream, inner, 403, "application/json",
+            respond(&mut stream, &nonce, 403, "application/json",
                     br#"{"error":"host not allowed"}"#, &[], head_only);
         } else {
-            respond(&mut stream, inner, 403, "text/html; charset=utf-8",
-                    login_page(inner, Some("This address is not allowed. Open the dashboard via 127.0.0.1 or localhost."), "/").as_bytes(),
+            respond(&mut stream, &nonce, 403, "text/html; charset=utf-8",
+                    login_page(inner, &nonce, Some("This address is not allowed. Open the dashboard via 127.0.0.1 or localhost."), "/").as_bytes(),
                     &[], head_only);
         }
         return;
     }
     if req.method == "POST" && !origin_allowed(inner, &req) {
         if api {
-            respond(&mut stream, inner, 403, "application/json",
+            respond(&mut stream, &nonce, 403, "application/json",
                     br#"{"error":"origin not allowed"}"#, &[], head_only);
         } else {
-            respond(&mut stream, inner, 403, "text/html; charset=utf-8",
-                    login_page(inner, Some("Sign-in request was rejected (origin mismatch). Reload the page and try again."), "/").as_bytes(),
+            respond(&mut stream, &nonce, 403, "text/html; charset=utf-8",
+                    login_page(inner, &nonce, Some("Sign-in request was rejected (origin mismatch). Reload the page and try again."), "/").as_bytes(),
                     &[], head_only);
         }
         return;
@@ -800,24 +891,24 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
         ("GET" | "HEAD", "/login") => {
             let next = safe_next(&form_field(req.query.as_bytes(), "next").unwrap_or_default());
             if session_valid(inner, &req) {
-                respond(&mut stream, inner, 303, "text/html; charset=utf-8", b"",
+                respond(&mut stream, &nonce, 303, "text/html; charset=utf-8", b"",
                         &[("Location", next)], head_only);
             } else {
-                respond(&mut stream, inner, 200, "text/html; charset=utf-8",
-                        login_page(inner, None, &next).as_bytes(), &[], head_only);
+                respond(&mut stream, &nonce, 200, "text/html; charset=utf-8",
+                        login_page(inner, &nonce, None, &next).as_bytes(), &[], head_only);
             }
         }
         ("POST", "/login") => {
             let supplied_csrf = form_field(&req.body, "csrf").unwrap_or_default();
             if !login_csrf_ok(inner, &supplied_csrf) {
-                respond(&mut stream, inner, 403, "text/html; charset=utf-8",
-                        login_page(inner, Some("Sign-in form expired. Reload and try again."), "/").as_bytes(),
+                respond(&mut stream, &nonce, 403, "text/html; charset=utf-8",
+                        login_page(inner, &nonce, Some("Sign-in form expired. Reload and try again."), "/").as_bytes(),
                         &[], false);
                 return;
             }
             if !rate_reserve(inner, peer.ip()) {
-                respond(&mut stream, inner, 429, "text/html; charset=utf-8",
-                        login_page(inner, Some("Too many failed attempts. Wait 5 minutes and try again."), "/").as_bytes(),
+                respond(&mut stream, &nonce, 429, "text/html; charset=utf-8",
+                        login_page(inner, &nonce, Some("Too many failed attempts. Wait 5 minutes and try again."), "/").as_bytes(),
                         &[("Retry-After", "300".into())], false);
                 return;
             }
@@ -832,18 +923,18 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
                     "{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
                     inner.cfg.session_ttl.as_secs());
                 let next = safe_next(&form_field(&req.body, "next").unwrap_or_default());
-                respond(&mut stream, inner, 303, "text/html; charset=utf-8", b"",
+                respond(&mut stream, &nonce, 303, "text/html; charset=utf-8", b"",
                         &[("Location", next), ("Set-Cookie", cookie)], false);
             } else {
                 // Reservation stands as the recorded failure.
-                respond(&mut stream, inner, 401, "text/html; charset=utf-8",
-                        login_page(inner, Some("Wrong password."), "/").as_bytes(), &[], false);
+                respond(&mut stream, &nonce, 401, "text/html; charset=utf-8",
+                        login_page(inner, &nonce, Some("Wrong password."), "/").as_bytes(), &[], false);
             }
         }
         ("POST", "/logout") => {
             if let Some(sid) = session_sid(inner, &req) {
                 if !csrf_ok(inner, &req, &sid) {
-                    respond(&mut stream, inner, 403, "application/json",
+                    respond(&mut stream, &nonce, 403, "application/json",
                             br#"{\"error\":\"csrf token missing or invalid\"}"#, &[], false);
                     return;
                 }
@@ -851,46 +942,46 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
             if let Some(sid) = cookie(&req, SESSION_COOKIE) {
                 inner.sessions.lock().unwrap().remove(&sha256(sid.as_bytes()));
             }
-            respond(&mut stream, inner, 303, "text/html; charset=utf-8", b"",
+            respond(&mut stream, &nonce, 303, "text/html; charset=utf-8", b"",
                     &[("Location", "/login".into()),
                       ("Set-Cookie", format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"))],
                     false);
         }
         ("GET" | "HEAD", "/") => {
             if let Some(sid) = session_sid(inner, &req) {
-                respond(&mut stream, inner, 200, "text/html; charset=utf-8",
-                        dashboard_page(inner, &sid).as_bytes(), &[], head_only);
+                respond(&mut stream, &nonce, 200, "text/html; charset=utf-8",
+                        dashboard_page(inner, &nonce, &sid).as_bytes(), &[], head_only);
             } else {
-                respond(&mut stream, inner, 303, "text/html; charset=utf-8", b"",
+                respond(&mut stream, &nonce, 303, "text/html; charset=utf-8", b"",
                         &[("Location", "/login".into())], head_only);
             }
         }
         ("GET" | "HEAD", "/api/state") => {
             if session_valid(inner, &req) {
                 let body = (inner.cfg.state_json)();
-                respond(&mut stream, inner, 200, "application/json",
+                respond(&mut stream, &nonce, 200, "application/json",
                         body.as_bytes(), &[], head_only);
             } else {
-                respond(&mut stream, inner, 401, "application/json",
+                respond(&mut stream, &nonce, 401, "application/json",
                         br#"{"error":"not signed in"}"#, &[], head_only);
             }
         }
         ("GET" | "HEAD", "/healthz") => {
-            respond(&mut stream, inner, 200, "text/plain", b"ok\n", &[], head_only);
+            respond(&mut stream, &nonce, 200, "text/plain", b"ok\n", &[], head_only);
         }
         _ if api || req.path == "/configure" => {
             let Some(sid) = session_sid(inner, &req) else {
                 if api {
-                    respond(&mut stream, inner, 401, "application/json",
+                    respond(&mut stream, &nonce, 401, "application/json",
                             br#"{\"error\":\"not signed in\"}"#, &[], head_only);
                 } else {
-                    respond(&mut stream, inner, 303, "text/html; charset=utf-8", b"",
+                    respond(&mut stream, &nonce, 303, "text/html; charset=utf-8", b"",
                             &[("Location", "/login?next=/configure".into())], head_only);
                 }
                 return;
             };
             if req.method == "POST" && !csrf_ok(inner, &req, &sid) {
-                respond(&mut stream, inner, 403, "application/json",
+                respond(&mut stream, &nonce, 403, "application/json",
                         br#"{\"error\":\"csrf token missing or invalid\"}"#, &[], false);
                 return;
             }
@@ -902,16 +993,82 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
                 format!("{}?{}", req.path, req.query)
             };
             let (status, ctype, body) = (inner.cfg.api_handler)(&req.method, &target, &req.body);
-            respond(&mut stream, inner, status, ctype, body.as_bytes(), &[], head_only);
+            // HTML from the handler (the /configure SPA) is rendered
+            // exactly like `/`: this response's fresh nonce and the
+            // session CSRF replace the placeholders, so the raw
+            // {{NONCE}}/{{CSRF}} file can never reach a browser
+            // (CSP would block every script in it).
+            let body = if ctype.starts_with("text/html") {
+                render(&body, &[
+                    ("NONCE", nonce.clone()),
+                    ("CSRF", csrf_for(inner, &sid)),
+                ])
+            } else {
+                body
+            };
+            respond(&mut stream, &nonce, status, ctype, body.as_bytes(), &[], head_only);
         }
         _ => {
             if api {
-                respond(&mut stream, inner, 404, "application/json",
+                respond(&mut stream, &nonce, 404, "application/json",
                         br#"{"error":"not found"}"#, &[], head_only);
             } else {
-                respond(&mut stream, inner, 404, "text/html; charset=utf-8",
-                        login_page(inner, Some("Page not found."), "/").as_bytes(), &[], head_only);
+                respond(&mut stream, &nonce, 404, "text/html; charset=utf-8",
+                        login_page(inner, &nonce, Some("Page not found."), "/").as_bytes(), &[], head_only);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_remaining_shrinks_and_expires() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(5);
+        // Full window at the start, less as time passes: trickling
+        // bytes (each read re-arming from `remaining`) cannot push
+        // the deadline out.
+        assert_eq!(remaining(deadline, start), Some(Duration::from_secs(5)));
+        assert_eq!(
+            remaining(deadline, start + Duration::from_millis(4_900)),
+            Some(Duration::from_millis(100))
+        );
+        // At/past the deadline, and in the sub-millisecond tail
+        // (zero-timeval = wait forever), the read is refused.
+        assert_eq!(remaining(deadline, deadline), None);
+        assert_eq!(remaining(deadline, deadline + Duration::from_secs(60)), None);
+        assert_eq!(
+            remaining(deadline, deadline - Duration::from_micros(500)),
+            None
+        );
+    }
+
+    #[test]
+    fn accept_backoff_grows_and_caps() {
+        assert_eq!(accept_backoff(1), Duration::from_millis(10));
+        assert_eq!(accept_backoff(2), Duration::from_millis(20));
+        assert_eq!(accept_backoff(3), Duration::from_millis(40));
+        assert!(accept_backoff(7) > accept_backoff(6));
+        assert_eq!(accept_backoff(8), Duration::from_millis(1_000));
+        assert_eq!(accept_backoff(10_000), Duration::from_millis(1_000));
+        assert_eq!(accept_backoff(0), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn fresh_nonces_differ() {
+        let (a, b) = (fresh_nonce(), fresh_nonce());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b, "CSP nonce must be per-response, not per-process");
+    }
+
+    #[test]
+    fn parse_error_page_is_html() {
+        let page = error_page(413);
+        assert!(page.starts_with("<!doctype html>"), "{page}");
+        assert!(page.contains("413 Payload Too Large"), "{page}");
     }
 }

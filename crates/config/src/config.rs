@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::envfile::{atomic_write, parse_env, quote_value};
+use crate::envfile::{atomic_write, parse_env, quote_value, MAX_FILE_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -149,25 +149,33 @@ fn cast_path(v: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(v))
 }
 fn cast_mode(v: &str) -> Result<Mode, String> {
-    match v.trim() {
+    // Case-insensitive: legacy `Local`/`EXTERNAL` must not brick load.
+    match v.trim().to_ascii_lowercase().as_str() {
         "local" => Ok(Mode::Local),
         "external" => Ok(Mode::External),
-        other => Err(format!("expected \"local\" or \"external\", got {other:?}")),
+        _ => Err(format!(
+            "expected \"local\" or \"external\", got {:?}",
+            v.trim()
+        )),
     }
 }
 fn cast_media_service(v: &str) -> Result<String, String> {
-    match v.trim() {
-        s @ ("jellyfin" | "silo" | "plex") => Ok(s.to_string()),
-        other => Err(format!(
-            "expected \"jellyfin\", \"silo\" or \"plex\", got {other:?}"
+    // Case-insensitive, and emby is a real compose service: accepting
+    // it here matches compose/toggle instead of bricking the load.
+    match v.trim().to_ascii_lowercase().as_str() {
+        s @ ("jellyfin" | "silo" | "plex" | "emby") => Ok(s.to_string()),
+        _ => Err(format!(
+            "expected \"jellyfin\", \"silo\", \"plex\" or \"emby\", got {:?}",
+            v.trim()
         )),
     }
 }
 fn cast_vpn_type(v: &str) -> Result<String, String> {
-    match v.trim() {
+    match v.trim().to_ascii_lowercase().as_str() {
         s @ ("openvpn" | "wireguard") => Ok(s.to_string()),
-        other => Err(format!(
-            "expected \"openvpn\" or \"wireguard\", got {other:?}"
+        _ => Err(format!(
+            "expected \"openvpn\" or \"wireguard\", got {:?}",
+            v.trim()
         )),
     }
 }
@@ -227,6 +235,13 @@ macro_rules! schema {
             pub comments: Vec<String>,
             /// Non-fatal problems (weak password, unknown-key typo, ...).
             pub warnings: Vec<String>,
+            /// Process-env overrides applied at load:
+            /// (key, rendered env value, rendered file value if any).
+            /// Runtime sees the env value; `render` writes the file
+            /// value back, so a one-off shell export is never silently
+            /// persisted into `.env` by an unrelated save. An explicit
+            /// change after load (value != env value) does persist.
+            pub env_overrides: Vec<(String, Option<String>, Option<String>)>,
         }
 
         impl Config {
@@ -236,11 +251,17 @@ macro_rules! schema {
                     unknown: Vec::new(),
                     comments: Vec::new(),
                     warnings: Vec::new(),
+                    env_overrides: Vec::new(),
                 }
             }
 
+            /// Every schema key, generated from the same table that drives
+            /// parse/render — the single source other crates (doctor) must
+            /// use instead of keeping their own stale copy.
+            pub const KNOWN_KEYS: &'static [&'static str] = &[ $( $key, )* ];
+
             pub fn known_keys() -> &'static [&'static str] {
-                &[ $( $key, )* ]
+                Self::KNOWN_KEYS
             }
 
             fn set(&mut self, key: &str, value: &str) -> Result<bool, String> {
@@ -304,6 +325,7 @@ schema! {
     qbittorrent_external_password, "QBITTORRENT_EXTERNAL_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     qbittorrent_external_remote_path, "QBITTORRENT_EXTERNAL_REMOTE_PATH", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     qbittorrent_external_local_path, "QBITTORRENT_EXTERNAL_LOCAL_PATH", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
+    qbittorrent_password, "QBITTORRENT_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     sabnzbd_mode, "SABNZBD_MODE", Mode, |_: &DefaultsCtx| Mode::Local, cast_mode, some(r_mode), false;
     sabnzbd_enabled, "SABNZBD_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     sabnzbd_external_url, "SABNZBD_EXTERNAL_URL", String, |_: &DefaultsCtx| String::new(), cast_url, some(r_str), false;
@@ -312,11 +334,13 @@ schema! {
     flaresolverr_enabled, "FLARESOLVERR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     flaresolverr_external_url, "FLARESOLVERR_EXTERNAL_URL", String, |_: &DefaultsCtx| String::new(), cast_url, some(r_str), false;
     watchtower_enabled, "WATCHTOWER_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
+    watchtower_opt_in, "WATCHTOWER_OPT_IN", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     seerr_enabled, "SEERR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     unpackerr_enabled, "UNPACKERR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     recyclarr_enabled, "RECYCLARR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     recyclarr_api_key, "RECYCLARR_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     custom_services_disabled, "CUSTOM_SERVICES_DISABLED", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
+    lan_services, "LAN_SERVICES", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     image_overrides, "NYAMS_IMAGE_OVERRIDES", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     vpn_service, "VPN_SERVICE", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     vpn_type, "VPN_TYPE", String, |_: &DefaultsCtx| "openvpn".into(), cast_vpn_type, some(r_str), false;
@@ -328,6 +352,7 @@ schema! {
     vpn_port_forwarding_provider, "VPN_PORT_FORWARDING_PROVIDER", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     use_vpn, "USE_VPN", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     use_prowlarr_vpn, "USE_PROWLARR_VPN", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
+    use_sabnzbd_vpn, "USE_SABNZBD_VPN", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     podman_sock, "PODMAN_SOCK", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     sonarr_api_key, "SONARR_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     radarr_api_key, "RADARR_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
@@ -339,6 +364,20 @@ schema! {
     dashboard_port, "NYAMS_DASHBOARD_PORT", u16, |_: &DefaultsCtx| 8765, cast_port, some(r_port), false;
     dashboard_session_ttl_hours, "NYAMS_DASHBOARD_SESSION_TTL_HOURS", Option<u32>, |_: &DefaultsCtx| None, cast_ttl, r_opt_u32, false;
     dashboard_token_ttl_hours, "NYAMS_DASHBOARD_TOKEN_TTL_HOURS", u32, |_: &DefaultsCtx| 24, cast_ttl_req, some(r_u32), false
+}
+
+/// Known `.env` keys that are deliberately not schema fields:
+/// `NYAMS_ADMIN_USERNAME` is legacy/ignored (password-only login) and
+/// `NYAMS_DASHBOARD_AUTOSTART` is owned by the autostart module, which
+/// reads/writes it through `Config::unknown` — making it a schema field
+/// would duplicate it on save. Both are known, not typos, so neither
+/// config nor doctor may warn "unknown key" for them.
+pub const EXTRA_KNOWN_KEYS: &[&str] = &["NYAMS_ADMIN_USERNAME", "NYAMS_DASHBOARD_AUTOSTART"];
+
+/// Is `key` a known `.env` key (schema field or extra known key)?
+/// The one check doctor's env lint uses; no suffix heuristics.
+pub fn is_known_key(key: &str) -> bool {
+    Config::KNOWN_KEYS.contains(&key) || EXTRA_KNOWN_KEYS.contains(&key)
 }
 
 impl fmt::Debug for Config {
@@ -365,22 +404,25 @@ impl Config {
     /// Process-env overrides: schema keys starting with `NYAMS_`.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let ctx = DefaultsCtx::detect();
-        if !path.exists() {
-            let mut cfg = Config::defaults(&ctx);
-            cfg.apply_env(std::env::vars())?;
-            cfg.validate();
-            return Ok(cfg);
+        // Missing file = fresh install defaults. A dangling symlink is
+        // NOT missing: it is a broken install, and treating it as
+        // defaults then refusing on save is a trap. Say so up front.
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut cfg = Config::defaults(&ctx);
+                cfg.apply_env(std::env::vars())?;
+                cfg.validate();
+                return Ok(cfg);
+            }
+            Err(e) => {
+                return Err(ConfigError(vec![format!(
+                    "{}: cannot stat: {e}",
+                    path.display()
+                )]));
+            }
+            Ok(_) => {}
         }
-        let bytes = fs::read(path).map_err(|e| {
-            ConfigError(vec![format!("{}: cannot read: {e}", path.display())])
-        })?;
-        let text = String::from_utf8(bytes).map_err(|e| {
-            ConfigError(vec![format!(
-                "{}: invalid UTF-8 at byte {}",
-                path.display(),
-                e.utf8_error().valid_up_to()
-            )])
-        })?;
+        let text = read_env_file(path)?;
         let mut cfg = Self::from_str(&text, &path.display().to_string(), &ctx)?;
         cfg.apply_env(std::env::vars())?;
         cfg.validate();
@@ -396,6 +438,7 @@ impl Config {
         let mut errors = outcome.errors;
         let mut cfg = Config::defaults(ctx);
         cfg.comments = outcome.preserved;
+        cfg.warnings = outcome.warnings;
         for entry in outcome.entries {
             // Legacy username: parsed, ignored, noted. Password-only login.
             if entry.key == "NYAMS_ADMIN_USERNAME" {
@@ -412,6 +455,7 @@ impl Config {
             }
         }
         if errors.is_empty() {
+            cfg.migrate_legacy_watchtower();
             cfg.validate();
             Ok(cfg)
         } else {
@@ -426,8 +470,26 @@ impl Config {
         let mut errors = Vec::new();
         for (key, value) in vars {
             if key.starts_with("NYAMS_") && Self::known_keys().contains(&key.as_str()) {
-                if let Err(msg) = self.set(&key, &value) {
-                    errors.push(format!("environment:{key}: {msg}"));
+                // Snapshot the file value before overriding so render
+                // can write it back (see `env_overrides`).
+                let file_value = self
+                    .entries()
+                    .into_iter()
+                    .find(|(k, _, _)| *k == key)
+                    .and_then(|(_, v, _)| v);
+                match self.set(&key, &value) {
+                    Ok(_) => {
+                        let env_value = self
+                            .entries()
+                            .into_iter()
+                            .find(|(k, _, _)| *k == key)
+                            .and_then(|(_, v, _)| v);
+                        self.env_overrides.push((key.clone(), env_value, file_value));
+                        self.warnings.push(format!(
+                            "{key} overridden by process environment (not saved to .env)"
+                        ));
+                    }
+                    Err(msg) => errors.push(format!("environment:{key}: {msg}")),
                 }
             }
         }
@@ -462,6 +524,9 @@ impl Config {
             ));
         }
         for (key, _, line) in &self.unknown {
+            if EXTRA_KNOWN_KEYS.contains(&key.as_str()) {
+                continue; // known, owned elsewhere; not a typo
+            }
             match did_you_mean(key) {
                 Some(suggestion) => self.warnings.push(format!(
                     "unknown key {key} (line {line}) — did you mean {suggestion}?"
@@ -473,10 +538,42 @@ impl Config {
         }
     }
 
+    /// Legacy Watchtower migration. The Python version defaulted
+    /// Watchtower on, so `WATCHTOWER_ENABLED=true` in an old `.env` is
+    /// not evidence the user chose it — and it holds the podman socket.
+    /// Unless the explicit opt-in marker is also set, force it off and
+    /// say so. Runs on load (`from_str`); stack code may also call it
+    /// on start — it is idempotent and returns true only when it
+    /// actually migrated. A deliberate enable after load is preserved:
+    /// `render` stamps `WATCHTOWER_OPT_IN=true` whenever Watchtower is
+    /// enabled in memory, so the next load keeps it.
+    pub fn migrate_legacy_watchtower(&mut self) -> bool {
+        if self.watchtower_enabled && !self.watchtower_opt_in {
+            self.watchtower_enabled = false;
+            self.warnings.push(
+                "WATCHTOWER_ENABLED=true migrated to false: legacy Watchtower \
+                 (podman socket + auto-updates) is off unless deliberately \
+                 opted in (WATCHTOWER_OPT_IN=true)"
+                    .into(),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     /// Effective session TTL: explicit new key wins, legacy key is fallback.
     pub fn session_ttl_hours(&self) -> u32 {
         self.dashboard_session_ttl_hours
             .unwrap_or(self.dashboard_token_ttl_hours)
+    }
+
+    /// Existing custom layout under `MEDIA_DIRECTORY`, if any
+    /// (see [`detect_layout`]). Stack code maps this onto the compose
+    /// generator's custom layout instead of forcing the TRaSH tree
+    /// onto a library that already has Series/Movies/downloads.
+    pub fn detected_layout(&self) -> Option<DetectedLayout> {
+        detect_layout(&self.media_directory)
     }
 
     /// Generate the per-install admin password once. Call on save/start with
@@ -485,9 +582,7 @@ impl Config {
         if !self.admin_password.is_empty() && self.admin_password != "changeme" {
             return Ok(false);
         }
-        let mut bytes = [0u8; 24];
-        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        self.admin_password = base64url(&bytes);
+        self.admin_password = generate_password()?;
         Ok(true)
     }
 
@@ -497,6 +592,26 @@ impl Config {
         let mut lines = Vec::new();
         let mut errors = Vec::new();
         for (key, value, _secret) in self.entries() {
+            // Stamp the Watchtower opt-in marker on save: enabled in
+            // memory after load means deliberately enabled (legacy
+            // true was already migrated off), so persist the marker
+            // that keeps it enabled across the next load. An existing
+            // marker is preserved even while disabled.
+            let value = if key == "WATCHTOWER_OPT_IN" {
+                Some(r_bool(&(self.watchtower_enabled || self.watchtower_opt_in)))
+            } else if let Some((_, env_value, file_value)) =
+                self.env_overrides.iter().find(|(k, _, _)| k == key)
+            {
+                // Still exactly the env override: write the file value
+                // back. Changed since load = explicit edit: persist it.
+                if &value == env_value {
+                    file_value.clone()
+                } else {
+                    value
+                }
+            } else {
+                value
+            };
             let Some(value) = value else { continue };
             match quote_value(&value) {
                 Ok(quoted) => lines.push(format!("{key}={quoted}")),
@@ -508,16 +623,15 @@ impl Config {
         }
         lines.extend(self.comments.iter().cloned());
         for (key, value, _) in &self.unknown {
-            // Unknown values were parsed literally; re-quote safely, falling
-            // back to single quotes if they contain '${'.
-            if value.contains("${") && !value.contains('\'') {
-                lines.push(format!("{key}='{value}'"));
-            } else {
-                match quote_value(value) {
-                    Ok(quoted) => lines.push(format!("{key}={quoted}")),
-                    Err(_) => lines.push(format!("{key}='{value}'")),
-                }
+            // Unknown values were parsed literally; quote_value
+            // round-trips them (single-quotes a literal `${`).
+            match quote_value(value) {
+                Ok(quoted) => lines.push(format!("{key}={quoted}")),
+                Err(msg) => errors.push(format!("{key}: {msg}")),
             }
+        }
+        if !errors.is_empty() {
+            return Err(ConfigError(errors));
         }
         Ok(lines.join("\n") + "\n")
     }
@@ -533,9 +647,18 @@ impl Config {
             let mut backup = path.as_os_str().to_os_string();
             backup.push(".pre-rust");
             let backup = PathBuf::from(backup);
-            let current = fs::read_to_string(path).unwrap_or_default();
+            // Bounded read: never slurp an oversized/FIFO .env just to
+            // snapshot it, and never overwrite the original when the
+            // one-time pre-rust copy could not be made.
+            let current = read_env_file(path)?;
             if current != content && !backup.exists() {
-                let _ = atomic_write(&backup, &current);
+                atomic_write(&backup, &current).map_err(|e| {
+                    ConfigError(vec![format!(
+                        "{}: cannot write pre-rust backup {}: {e}; original left untouched",
+                        path.display(),
+                        backup.display()
+                    )])
+                })?;
             }
         }
         atomic_write(path, &content)
@@ -543,7 +666,169 @@ impl Config {
     }
 }
 
+/// Read a `.env` file with the size cap enforced *before* reading and
+/// non-regular files refused: a FIFO would block forever, a huge file
+/// would OOM before the parser's cap ever ran. Symlinks to a regular
+/// file are followed for reading (writes still refuse symlinks).
+fn read_env_file(path: &Path) -> Result<String, ConfigError> {
+    use std::io::Read as _;
+    let meta = fs::metadata(path).map_err(|e| {
+        ConfigError(vec![format!(
+            "{}: cannot stat (dangling symlink?): {e}",
+            path.display()
+        )])
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError(vec![format!(
+            "{}: not a regular file (FIFO/device/directory?); refusing to read",
+            path.display()
+        )]));
+    }
+    if meta.len() > MAX_FILE_BYTES as u64 {
+        return Err(ConfigError(vec![format!(
+            "{}: file exceeds {MAX_FILE_BYTES} bytes; refusing to read",
+            path.display()
+        )]));
+    }
+    let mut file = fs::File::open(path).map_err(|e| {
+        ConfigError(vec![format!("{}: cannot read: {e}", path.display())])
+    })?;
+    // Re-check on the open handle (the path could have been swapped),
+    // then read at most cap+1 so growth during read is caught too.
+    let opened = file.metadata().map_err(|e| {
+        ConfigError(vec![format!("{}: cannot stat: {e}", path.display())])
+    })?;
+    if !opened.is_file() || opened.len() > MAX_FILE_BYTES as u64 {
+        return Err(ConfigError(vec![format!(
+            "{}: not a regular file within {MAX_FILE_BYTES} bytes; refusing to read",
+            path.display()
+        )]));
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.by_ref()
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ConfigError(vec![format!("{}: cannot read: {e}", path.display())]))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(ConfigError(vec![format!(
+            "{}: file exceeds {MAX_FILE_BYTES} bytes; refusing to read",
+            path.display()
+        )]));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        ConfigError(vec![format!(
+            "{}: invalid UTF-8 at byte {}",
+            path.display(),
+            e.utf8_error().valid_up_to()
+        )])
+    })
+}
+
+/// An existing media tree detected under `MEDIA_DIRECTORY`: directory
+/// names as they exist on disk (case preserved), relative to the media
+/// directory. Field-for-field the compose generator's custom layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedLayout {
+    pub tv: String,
+    pub movies: String,
+    pub music: String,
+    pub downloads: String,
+}
+
+impl DetectedLayout {
+    /// Container roots under the `/data` mount:
+    /// (tv, movies, music, torrent save root).
+    pub fn container_roots(&self) -> (String, String, String, String) {
+        (
+            format!("/data/{}", self.tv),
+            format!("/data/{}", self.movies),
+            format!("/data/{}", self.music),
+            format!("/data/{}", self.downloads),
+        )
+    }
+
+    /// Host roots under `media_directory`:
+    /// (tv, movies, music, downloads).
+    pub fn host_roots(&self, media_directory: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        (
+            media_directory.join(&self.tv),
+            media_directory.join(&self.movies),
+            media_directory.join(&self.music),
+            media_directory.join(&self.downloads),
+        )
+    }
+}
+
+/// Detect a pre-existing custom layout: a TV directory (`Series`, `TV`,
+/// `Shows`, ...) AND a movies directory (`Movies`, `Films`, ...) directly
+/// under `media_directory`. Both are required — one alone is not a
+/// layout, and the TRaSH tree (`media/tv`, `media/movies`, `torrents`)
+/// deliberately does not match. `downloads`/`music` use the existing
+/// directory when present, else the conventional name. Matching is
+/// case-insensitive; the on-disk name is preserved. Never creates,
+/// moves, or renames anything.
+pub fn detect_layout(media_directory: &Path) -> Option<DetectedLayout> {
+    let mut names: Vec<String> = fs::read_dir(media_directory)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let tv = find_dir(&names, &["Series", "TV", "TV Shows", "Shows", "Television"])?;
+    let movies = find_dir(&names, &["Movies", "Movie", "Films", "Film"])?;
+    let music = find_dir(&names, &["Music", "Audio", "Albums"])
+        .unwrap_or_else(|| "music".to_string());
+    let downloads = find_dir(&names, &["downloads", "Downloads", "Torrents", "Torrent"])
+        .unwrap_or_else(|| "downloads".to_string());
+    Some(DetectedLayout {
+        tv,
+        movies,
+        music,
+        downloads,
+    })
+}
+
+/// First preferred name present, exact case before case-insensitive.
+fn find_dir(names: &[String], preferred: &[&str]) -> Option<String> {
+    for want in preferred {
+        if let Some(found) = names.iter().find(|n| n.as_str() == *want) {
+            return Some(found.clone());
+        }
+    }
+    for want in preferred {
+        if let Some(found) = names.iter().find(|n| n.eq_ignore_ascii_case(want)) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
 use std::io::Read as _;
+
+/// 32-hex-char API key (the shape Servarr itself generates), from
+/// /dev/urandom. Used by first-run provisioning for local Arr/Bazarr/
+/// SABnzbd keys that are empty in `.env`.
+pub fn generate_api_key() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 32-char base64url password (192 bits), from /dev/urandom. Used for
+/// the admin password and the distinct local qBittorrent password.
+pub fn generate_password() -> std::io::Result<String> {
+    let mut bytes = [0u8; 24];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(base64url(&bytes))
+}
+
+/// Raw random bytes (e.g. a PBKDF2 salt for qBittorrent.conf seeding).
+pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
 
 fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

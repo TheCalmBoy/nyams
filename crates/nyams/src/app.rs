@@ -88,7 +88,23 @@ fn dispatch(cmd: Command) -> i32 {
 
     let app = match App::load() {
         Ok(app) => app,
-        Err(e) => return fail(e),
+        Err(e) => {
+            // Doctor must diagnose a corrupt .env, not die on it:
+            // run it against the on-disk files with a fallback
+            // context, surface the load error, force exit 1, and
+            // never --fix from default config.
+            if let Command::Doctor { json, fix } = &cmd {
+                let (json, fix) = (*json, *fix);
+                eprintln!("error: config failed to load: {e}");
+                if fix {
+                    eprintln!("warning: doctor --fix skipped: config is corrupt, fix .env first");
+                }
+                let app = App::load_fallback();
+                let code = doctor_ops::doctor(&app, json, false);
+                return if code == exit::OK { exit::FAILURE } else { code };
+            }
+            return fail(e);
+        }
     };
 
     // Validate named services against the compose file on disk.
@@ -142,13 +158,9 @@ finish_unit(dashboard_api::serve(app, port, open_browser))
 
         Command::Restart { services } => finish(stack::restart(&app, &services)),
 
-        Command::Recycle { services } => {
-            // Scoped recycle unsupported by compose down: full remove+start only when no services named; named = restart.
-            if services.is_empty() {
-                if let Err(e) = stack::remove(&app) { return fail(e); }
-                finish(stack::start(&app, &services))
-            } else { finish(stack::restart(&app, &services)) }
-        }
+        // Recycle = destroy + recreate containers (named ones are
+        // removed and recreated, not merely restarted).
+        Command::Recycle { services } => finish(stack::recycle(&app, &services)),
 
         Command::Remove { yes } => {
             if !confirm_yes_no(
@@ -162,14 +174,22 @@ finish_unit(dashboard_api::serve(app, port, open_browser))
         }
 
         Command::Destroy { yes, media } => {
-            // Resolved targets first, always, even with --yes.
-            // stack::destroy_containers re-validates and refuses
-            // /, $HOME, ancestors, symlinks and unmarked dirs.
+            // Validate every target BEFORE prompting or touching
+            // containers/dashboard/files: a refusal (unmarked dir,
+            // media == install/home/system, symlink) is never
+            // partial destruction.
+            let plan = match crate::destroy::validate(&app, media) {
+                Ok(plan) => plan,
+                Err(e) => return fail(e),
+            };
             println!("Destroy will permanently delete:");
-            println!("  config/data: {}", app.install_dir.display());
-            if media {
-                println!("  media:       {}", app.cfg.media_directory.display());
+            for target in &plan.targets {
+                println!("  {}: {}", target.label, target.path.display());
             }
+            if plan.media_inside_install {
+                println!("  media:       (inside the install directory, deleted with it)");
+            }
+            println!("  containers and volumes, and the dashboard autostart unit");
             if !confirm_yes_no("Are you sure? This cannot be undone. [y/N] ", yes) {
                 println!("Cancelled.");
                 return exit::OK;
@@ -183,13 +203,18 @@ finish_unit(dashboard_api::serve(app, port, open_browser))
                     return exit::OK;
                 }
             }
-            match stack::destroy_containers(&app) {
-                Ok(msg) => { print_text(&msg); finish(destroy_files(&app, media)) }
-                Err(e) => fail(e),
-            }
+            finish(crate::destroy::execute(&app, &plan))
         }
 
-        Command::Status { services } => finish(stack::status_text(&app, &services)),
+        Command::Status { services } => match stack::status_text(&app, &services) {
+            // Table always goes to stdout; exit 1 when any
+            // desired/named service is down.
+            Ok((text, all_up)) => {
+                print_text(&text);
+                if all_up { exit::OK } else { exit::FAILURE }
+            }
+            Err(e) => fail(e),
+        },
 
         Command::Logs { service, follow, tail } => {
             finish(stack::logs(&app, &service, follow, tail.unwrap_or(200)))
@@ -199,22 +224,22 @@ finish_unit(dashboard_api::serve(app, port, open_browser))
 
         Command::SyncProwlarr => finish(reconcile::sync_prowlarr(&app)),
 
-        Command::CheckVpn => finish(vpn::check_vpn(&app)),
+        Command::CheckVpn => match vpn::check_vpn(&app) {
+            // Exit 0 only on PASS; FAIL and UNKNOWN exit 1.
+            Ok(text) => {
+                let ok = vpn::verdict_ok(&text);
+                print_text(&text);
+                if ok { exit::OK } else { exit::FAILURE }
+            }
+            Err(e) => fail(e),
+        },
 
         Command::Backup { destination, media, list, verify } => finish(backup_ops::backup(&app, destination, media, list, verify)),
 
         Command::Restore { file, yes } => {
-            if !confirm_yes_no(
-                &format!(
-                    "Restore from {}? This overwrites current configuration and data. [y/N] ",
-                    file.display()
-                ),
-                yes,
-            ) {
-                println!("Cancelled.");
-                return exit::OK;
-            }
-            finish(backup_ops::restore(&app, &file, true))
+            // backup_ops owns the confirmation (it carries the
+            // runnable-config warning); --yes still prints it.
+            finish(backup_ops::restore(&app, &file, yes))
         }
 
         Command::Doctor { json, fix } => doctor_ops::doctor(&app, json, fix),
@@ -222,7 +247,12 @@ finish_unit(dashboard_api::serve(app, port, open_browser))
         Command::Autostart { action } => finish(match action {
             AutostartAction::Enable => autostart::enable(&app),
             AutostartAction::Disable => autostart::disable(&app),
-            AutostartAction::Status => autostart::status(&app),
+            AutostartAction::Status => {
+                // Exit 0 only when autostart is actually enabled.
+                let (text, ok) = autostart::status_with_code(&app);
+                print_text(&text);
+                return if ok { exit::OK } else { exit::FAILURE };
+            }
         }),
     }
 }
@@ -251,7 +281,14 @@ fn complete_service_names() -> Vec<String> {
 
 fn ensure_install_dir(app: &App) -> Result<(), String> {
     std::fs::create_dir_all(&app.install_dir)
-        .map_err(|e| format!("cannot create {}: {e}", app.install_dir.display()))
+        .map_err(|e| format!("cannot create {}: {e}", app.install_dir.display()))?;
+    // Ownership marker so `destroy` can tell a nyams install dir from
+    // an arbitrary directory a stray NYAMS_INSTALL_DIR points at.
+    let marker = app.install_dir.join(".nyams-install");
+    if !marker.exists() {
+        let _ = std::fs::write(&marker, "nyams install directory\n");
+    }
+    Ok(())
 }
 
 fn finish(result: Result<String, String>) -> i32 {
@@ -263,26 +300,6 @@ fn finish(result: Result<String, String>) -> i32 {
 fn finish_unit(result: Result<(), String>) -> i32 {
     match result { Ok(()) => exit::OK, Err(e) => fail(e) }
 }
-/// Delete install dir (+media if asked) after containers/volumes gone.
-/// Refuses /, $HOME, ancestors of $HOME, and non-nyams-looking dirs.
-fn destroy_files(app: &App, media: bool) -> Result<String, String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut targets = vec![app.install_dir.clone()];
-    if media { targets.push(app.cfg.media_directory.clone()); }
-    let mut out = String::new();
-    for dir in targets {
-        let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        if canon == *"/" || canon == home || home.starts_with(&canon) {
-            return Err(format!("refusing to delete {}", canon.display()));
-        }
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
-            out.push_str(&format!("deleted {}\n", dir.display()));
-        }
-    }
-    Ok(out)
-}
-
 fn fail(message: String) -> i32 {
     eprintln!("error: {message}");
     exit::FAILURE

@@ -13,13 +13,13 @@
 //!   idempotent Arr/qBit/Prowlarr wiring for `app.cfg`.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nyams_backup::{BackupOptions, Manifest};
-use nyams_config::{Config, DefaultsCtx};
+use nyams_config::Config;
 use nyams_podman::Podman;
 
 use crate::App;
@@ -158,36 +158,58 @@ fn finish<T>(result: Result<T, String>, restart: Result<(), String>) -> Result<T
     }
 }
 
-/// Legacy archives get a clear refusal, not a corrupt-archive error.
-/// Python-era `.zip` backups (and manifest-less Python `.tar.gz`) are not
-/// readable by the v2 verifier; supporting zip needs a zip+inflate dep
-/// this crate deliberately does not carry.
-fn legacy_archive_error(path: &Path) -> Option<String> {
-    let mut magic = [0u8; 4];
-    let n = fs::File::open(path)
-        .and_then(|mut f| f.read(&mut magic))
-        .unwrap_or(0);
-    if n >= 4 && &magic == b"PK\x03\x04" {
-        return Some(format!(
-            "{} is a legacy Python-era .zip backup; this version only restores \
-             v2 .tar.gz backups (with nyams-manifest.toml). Restore it once with \
-             the Python nyams 0.1.x, then take a fresh `nyams backup`, or \
-             re-create the backup from the running stack.",
-            path.display()
-        ));
+/// RAII stack-restart guard: if the guarded operation panics (or
+/// returns early through a path that forgot the explicit restart),
+/// Drop restarts exactly the services that were stopped. The normal
+/// path restarts explicitly, merges errors via `finish`, then
+/// disarms. Belt and braces on top of catch_unwind + panic=unwind:
+/// a backup failure must never leave the stack stopped.
+struct RestartGuard<'a> {
+    app: &'a App,
+    services: Vec<String>,
+    armed: bool,
+}
+impl<'a> RestartGuard<'a> {
+    fn new(app: &'a App, services: Vec<String>) -> Self {
+        RestartGuard { app, services, armed: true }
     }
-    None
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for RestartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.services.is_empty() {
+            if let Err(e) = start(self.app, &self.services) {
+                eprintln!(
+                    "error: could not restart services after backup failure: {e}; \
+                     run `nyams start`"
+                );
+            }
+        }
+    }
 }
 
+/// Legacy manifest-less `.tar.gz` (Python PAX) is the one format we
+/// still cannot restore directly; legacy `.zip` is supported by the
+/// backup crate. Detect it and give exact manual instructions
+/// instead of claiming support or a bare corrupt-archive error.
 /// Map a verifier failure on a manifest-less gzip to the legacy message;
 /// anything else is genuine corruption and keeps its precise error.
 fn verify_error(path: &Path, err: nyams_backup::Error) -> String {
     let msg = err.to_string();
     if msg.contains("first member") || msg.contains("not a gzip file") {
         format!(
-            "{} is not a v2 nyams backup (no nyams-manifest.toml): {msg}. \
-             Legacy Python-era backups are not supported; restore once with \
-             the Python nyams 0.1.x, then take a fresh `nyams backup`.",
+            "{} is a legacy manifest-less tar.gz backup (no nyams-manifest.toml), \
+             which this version cannot restore directly: {msg}. \
+             To recover it manually: 1) verify the sidecar if present: \
+             `sha256sum -c {0}.sha256`; 2) inspect members: `tar -tzf {0}` \
+             (refuse absolute or `..` paths); 3) stop the stack: `nyams stop`; \
+             4) extract to a staging dir: `mkdir -p /tmp/nyams-legacy-restore && \
+             tar --no-same-owner --no-same-permissions -xzf {0} -C /tmp/nyams-legacy-restore`; \
+             5) check /tmp/nyams-legacy-restore/.env, copy its contents over your \
+             install dir, `chmod 600` the .env; 6) `nyams start`, then take a \
+             fresh `nyams backup`. Legacy .zip backups restore directly.",
             path.display()
         )
     } else {
@@ -243,9 +265,6 @@ fn backup_verify(path: &Path) -> Result<String, String> {
     if !path.is_file() {
         return Err(format!("backup file {} not found", path.display()));
     }
-    if let Some(e) = legacy_archive_error(path) {
-        return Err(e);
-    }
     let note = sidecar_note(path)?;
     let manifest =
         nyams_backup::verify_backup(path).map_err(|e| verify_error(path, e))?;
@@ -262,7 +281,9 @@ fn backup_list(app: &App, dest: &Path) -> Result<String, String> {
     if !dest.is_dir() {
         out.push_str(&format!("no backups found ({} does not exist)\n", dest.display()));
     } else {
-        let listed = nyams_backup::list_backups(dest, true).map_err(|e| e.to_string())?;
+        // Listing must not sha256 every archive in full; sidecars are
+        // checked by `backup --verify <file>`, not on every list.
+        let listed = nyams_backup::list_backups(dest, false).map_err(|e| e.to_string())?;
         if listed.is_empty() {
             out.push_str(&format!("no backups found in {}\n", dest.display()));
         }
@@ -270,7 +291,7 @@ fn backup_list(app: &App, dest: &Path) -> Result<String, String> {
             let sidecar = match item.sidecar {
                 Some(true) => "sidecar OK",
                 Some(false) => "SIDECAR MISMATCH",
-                None => "unchecked (no sidecar)",
+                None => "sidecar unchecked (use --verify)",
             };
             out.push_str(&format!(
                 "{}  {}  {}\n",
@@ -352,6 +373,11 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
 
     let media_dir = &app.cfg.media_directory;
     let media_rel = rel_inside(&app.install_dir, media_dir);
+    // External media tree (the default layout) is collected under the
+    // archive's `media/` prefix; media inside the install tree is
+    // already collected in place. Either way --media works in the
+    // default layout, and all of this is decided before stopping.
+    let mut media_root: Option<PathBuf> = None;
     if media {
         if !media_dir.is_dir() {
             return Err(format!(
@@ -359,19 +385,21 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
                 media_dir.display()
             ));
         }
+        if fs::symlink_metadata(media_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "--media: media directory {} is a symlink; refusing",
+                media_dir.display()
+            ));
+        }
         match media_rel.as_deref() {
-            // The backup crate walks the install tree only; media outside
-            // it cannot be included. Refuse loudly instead of shipping a
-            // "full" backup that silently omits the media.
             None => {
-                return Err(format!(
-                    "--media: media directory {} is outside the install dir {}; \
-                     full-media backup of an external media tree is not supported \
-                     yet. Back up the media directory with your usual file backup; \
-                     `nyams backup` without --media covers all config/state.",
-                    media_dir.display(),
-                    app.install_dir.display()
-                ));
+                media_root = Some(media_dir.clone());
+                // An install-local `media` dir would collide with the
+                // archive prefix; it is not the configured media tree.
+                exclude.push("media".to_string());
             }
             Some("") => {} // media == install root; already in the tree
             Some(_) => {}  // inside install: included by not excluding it
@@ -382,6 +410,14 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
                  the archive would contain itself",
                 dest.display(),
                 media_dir.display()
+            ));
+        }
+        if rel_inside(dest, media_dir).is_some() && media_root.is_some() {
+            return Err(format!(
+                "media directory {} is inside the backup destination {}; \
+                 choose a destination outside the media tree",
+                media_dir.display(),
+                dest.display()
             ));
         }
     } else {
@@ -397,23 +433,93 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
 
     let epoch = epoch_now()?;
     let running = running_services(app)?;
+    // Legacy-project containers (non-default install, pre-suffix
+    // project) would keep writing during the snapshot and are not
+    // stopped by compose stop on the new project. Refuse before
+    // stopping anything; `nyams start` migrates them.
+    match app.podman.legacy_project_containers() {
+        Ok(legacy) if !legacy.is_empty() => {
+            return Err(format!(
+                "{} legacy-project container(s) from before per-install project \
+                 names are still present; run `nyams start` once to migrate them, \
+                 then re-run backup. Nothing was stopped.",
+                legacy.len()
+            ));
+        }
+        _ => {}
+    }
 
-    // ---- stop, snapshot, restart exactly those — even on error ----
-    let stopped = stop(app, &running);
-    let result = stopped.and_then(|()| {
-        nyams_backup::create_backup(&BackupOptions {
-            install_dir: app.install_dir.clone(),
-            dest_dir: dest.to_path_buf(),
-            media_dir: media_dir.to_string_lossy().into_owned(),
-            includes_media: media,
-            running_services: running.clone(),
-            nyams_version: nyams_cli::VERSION.to_string(),
-            epoch,
-            exclude,
+    // ---- preflight: collect + size + free space, stack still up ----
+    let opts = BackupOptions {
+        install_dir: app.install_dir.clone(),
+        dest_dir: dest.to_path_buf(),
+        media_dir: media_dir.to_string_lossy().into_owned(),
+        includes_media: media,
+        running_services: running.clone(),
+        nyams_version: nyams_cli::VERSION.to_string(),
+        epoch,
+        exclude,
+        media_root,
+    };
+    let preflight = nyams_backup::preflight_backup(&opts)
+        .map_err(|e| format!("backup preflight failed (nothing stopped): {e}"))?;
+    // Worst case the archive is ~uncompressed size (incompressible
+    // media) plus tar/gzip overhead; require that plus a margin, so
+    // we never stop the stack, fill the disk, and fail the restart.
+    let required = preflight
+        .total_bytes
+        .saturating_add(preflight.total_bytes / 100)
+        .saturating_add(64 * 1024 * 1024);
+    match crate::update::free_bytes(dest) {
+        Some(free) if free < required => {
+            return Err(format!(
+                "not enough free space for backup: {} file(s), {} uncompressed, \
+                 need ~{} free on {} but only {} available. Nothing was stopped; \
+                 free space or choose another destination.",
+                preflight.file_count,
+                human_size(preflight.total_bytes),
+                human_size(required),
+                dest.display(),
+                human_size(free)
+            ));
+        }
+        Some(free) => {
+            eprintln!(
+                "backup preflight: {} file(s), {} uncompressed, {} free on {}",
+                preflight.file_count,
+                human_size(preflight.total_bytes),
+                human_size(free),
+                dest.display()
+            );
+        }
+        None => {
+            eprintln!(
+                "warning: could not measure free space on {}; backup needs ~{}",
+                dest.display(),
+                human_size(required)
+            );
+        }
+    }
+    // Secrets warning BEFORE creation, not after (Python parity).
+    eprintln!(
+        "warning: the backup contains your .env with plaintext secrets (API keys, \
+         passwords, VPN credentials) and runnable config, stored mode 0600 and \
+         NOT encrypted. Store it somewhere private."
+    );
+
+    // ---- stop, snapshot, restart exactly those — even on panic ----
+    let mut guard = RestartGuard::new(app, running.clone());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stop(app, &running).and_then(|()| {
+            nyams_backup::create_backup(&opts)
+                .map_err(|e| format!("backup failed: {e}"))
         })
-        .map_err(|e| format!("backup failed: {e}"))
+    }))
+    .unwrap_or_else(|_| {
+        Err("backup panicked (bug); partial archive discarded".to_string())
     });
     let restart = start(app, &running);
+    guard.disarm();
     let created = finish(result, restart)?;
 
     let mut out = format!(
@@ -454,6 +560,13 @@ fn sibling(app: &App, kind: &str) -> Result<PathBuf, String> {
 
 fn confirm_restore(app: &App, file: &Path, yes: bool) -> bool {
     if yes {
+        // --yes skips the prompt, never the warning.
+        eprintln!(
+            "warning: a backup is runnable configuration (.env, compose, scripts); \
+             only restore backups you created yourself. Restoring {} over {}.",
+            file.display(),
+            app.install_dir.display()
+        );
         return true;
     }
     eprint!(
@@ -487,9 +600,6 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             app.install_dir.display()
         ));
     }
-    if let Some(e) = legacy_archive_error(file) {
-        return Err(e);
-    }
     let sidecar = sidecar_note(file)?;
     let manifest =
         nyams_backup::verify_backup(file).map_err(|e| verify_error(file, e))?;
@@ -499,13 +609,24 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             file.display()
         ));
     }
-    if manifest.includes_media {
-        // Media members live under the install tree in v2 archives made by
-        // backup_create; they swap with the install. Nothing extra to do,
-        // but say so rather than letting it be a surprise.
+    if manifest.format == 1 {
+        eprintln!(
+            "note: legacy Python-era .zip backup; restoring it directly. \
+             Take a fresh `nyams backup` afterwards."
+        );
+    }
+    // Archive media came from an external tree iff it rides under the
+    // `media/` prefix and was not inside the backed-up install tree
+    // (legacy zips only ever used the prefix for external media).
+    let archive_external_media = manifest.includes_media
+        && manifest.files.iter().any(|f| f.path.starts_with("media/"))
+        && (manifest.format == 1
+            || rel_inside(Path::new(&manifest.install_dir), Path::new(&manifest.media_dir))
+                .is_none());
+    if manifest.includes_media && !archive_external_media {
         eprintln!(
             "note: backup includes media inside the install tree; it will be \
-             restored with the install. External media directory is untouched."
+             restored with the install."
         );
     }
 
@@ -541,7 +662,7 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
         cfg: staged_cfg,
         install_dir: staging.clone(),
         env_path: staging.join(".env"),
-        podman: Podman::new(staging.clone()),
+        podman: Podman::for_install(app.install_dir.clone()),
     };
     if let Err(e) = crate::stack::regenerate(&staging_app).map(|_| ()) {
         let _ = fs::remove_dir_all(&staging);
@@ -564,6 +685,27 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
                 .to_string(),
         );
     }
+
+    // External-media restore target: the staged config's media dir
+    // (already remapped to this machine's when an install exists).
+    // Validated now, before anything is stopped or moved.
+    let media_target: Option<PathBuf> = if archive_external_media
+        && staging.join("media").is_dir()
+    {
+        let target = staging_app.cfg.media_directory.clone();
+        if let Err(e) = validate_media_target(app, &target) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        eprintln!(
+            "note: backup includes the external media tree; it will be restored to {} \
+             (the current tree there is kept as a pre-restore snapshot)",
+            target.display()
+        );
+        Some(target)
+    } else {
+        None
+    };
 
     // ---- phase 3: stop, snapshot current install, swap by rename ----
     let previously_running = match running_services(app) {
@@ -625,6 +767,27 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
     }
     fsync_dir(&parent);
 
+    // Move the restored external media tree into place, keeping the
+    // current tree as a snapshot. Failure rolls back both swaps.
+    let mut media_snapshot: Option<PathBuf> = None;
+    if let Some(target) = &media_target {
+        match swap_media(app, target) {
+            Ok(snap) => media_snapshot = snap,
+            Err(e) => {
+                return rollback(
+                    app,
+                    snapshot.as_deref(),
+                    None,
+                    &previously_running,
+                    &format!("media restore failed: {e}"),
+                );
+            }
+        }
+    }
+    let media_rollback = media_target
+        .as_ref()
+        .map(|t| (t.as_path(), media_snapshot.as_deref()));
+
     // ---- phase 4: start + reconcile on the restored config ----
     // Load the restored .env from the exact dir we swapped into.
     // (App::load resolves via $NYAMS_INSTALL_DIR/default and could read a
@@ -634,12 +797,13 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             cfg,
             install_dir: app.install_dir.clone(),
             env_path: app.env_path.clone(),
-            podman: Podman::new(app.install_dir.clone()),
+            podman: Podman::for_install(app.install_dir.clone()),
         },
         Err(e) => {
             return rollback(
                 app,
                 snapshot.as_deref(),
+                media_rollback,
                 &previously_running,
                 &format!("restored .env failed to load after swap: {e}"),
             );
@@ -661,7 +825,7 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
         .cloned()
         .collect();
     if let Err(e) = start(&restored_app, &to_start) {
-        return rollback(app, snapshot.as_deref(), &previously_running, &e);
+        return rollback(app, snapshot.as_deref(), media_rollback, &previously_running, &e);
     }
 
     // Reconcile failure is not restore failure (design §2.5): the stack
@@ -687,6 +851,22 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             snap.display()
         ));
     }
+    if let (Some(target), Some(snap)) = (&media_target, &media_snapshot) {
+        out.push_str(&format!(
+            "\nmedia restored to {}; previous media tree kept at {}",
+            target.display(),
+            snap.display()
+        ));
+    } else if let Some(target) = &media_target {
+        out.push_str(&format!("\nmedia restored to {}", target.display()));
+    }
+    // Snapshot cleanup: keep the newest 2 pre-restore snapshots of
+    // each kind; older ones are deleted (they contain old secrets and
+    // unbounded disk). The just-created snapshots are newest, so a
+    // restore never deletes its own rollback copy here.
+    for pruned in prune_snapshots(app, media_target.as_deref()) {
+        out.push_str(&format!("\npruned old pre-restore snapshot: {}", pruned.display()));
+    }
     Ok(out)
 }
 
@@ -701,9 +881,11 @@ fn stage_and_validate(
         .map_err(|e| verify_error(file, e))?;
 
     let env_path = staging.join(".env");
-    let text = fs::read_to_string(&env_path)
-        .map_err(|e| format!("restored .env unreadable: {e}"))?;
-    let mut cfg = Config::from_str(&text, &env_path.display().to_string(), &DefaultsCtx::detect())
+    if !env_path.is_file() {
+        return Err("restored backup contains no .env; install untouched".to_string());
+    }
+    // Config::load enforces the size cap / FIFO refusal before reading.
+    let mut cfg = Config::load(&env_path)
         .map_err(|e| format!("restored .env is invalid, install untouched:\n{e}"))?;
 
     let mut notes = Vec::new();
@@ -753,6 +935,7 @@ fn stage_and_validate(
 fn rollback(
     app: &App,
     snapshot: Option<&Path>,
+    media: Option<(&Path, Option<&Path>)>,
     previously_running: &[String],
     cause: &str,
 ) -> Result<String, String> {
@@ -762,6 +945,31 @@ fn rollback(
     }
     let failed = sibling(app, "failed-restore")?;
     let mut msg = format!("restore failed after swap: {cause}");
+    // Media first: move the restored tree aside (kept, not deleted),
+    // put the previous media snapshot back.
+    if let Some((target, media_snapshot)) = media {
+        if target.exists() {
+            let aside = sibling_path(target, "failed-restore-media");
+            match aside.and_then(|a| fs::rename(target, &a).map(|()| a).map_err(|e| e.to_string())) {
+                Ok(a) => msg.push_str(&format!("; restored media kept at {}", a.display())),
+                Err(e) => msg.push_str(&format!(
+                    "; could not move restored media {} aside: {e}",
+                    target.display()
+                )),
+            }
+        }
+        if let Some(snap) = media_snapshot {
+            match fs::rename(snap, target) {
+                Ok(()) => msg.push_str("; previous media tree put back"),
+                Err(e) => msg.push_str(&format!(
+                    "; MEDIA ROLLBACK FAILED ({e}): previous media is at {} — \
+                     move it back to {} manually",
+                    snap.display(),
+                    target.display()
+                )),
+            }
+        }
+    }
     match fs::rename(&app.install_dir, &failed) {
         Ok(()) => {
             msg.push_str(&format!("; restored tree kept at {}", failed.display()));
@@ -790,4 +998,303 @@ fn rollback(
     }
     let restart = start(app, previously_running);
     finish(Err(msg), restart)
+}
+
+/// `<name>.nyams-<kind>-<epoch>-<pid>` next to `path` itself.
+fn sibling_path(path: &Path, kind: &str) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} has no name", path.display()))?
+        .to_string_lossy();
+    Ok(parent.join(format!(
+        "{name}.nyams-{kind}-{}-{}",
+        epoch_now().unwrap_or(0),
+        std::process::id()
+    )))
+}
+
+/// Guard the external-media restore target with the same rules as
+/// destroy: never a system dir, $HOME, the install dir, or an
+/// ancestor of the install dir; never through a symlink.
+fn validate_media_target(app: &App, target: &Path) -> Result<(), String> {
+    if !target.is_absolute() {
+        return Err(format!(
+            "media directory {} is not absolute; refusing to restore media there",
+            target.display()
+        ));
+    }
+    if fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "media directory {} is a symlink; refusing to restore media over it",
+            target.display()
+        ));
+    }
+    // Compare canonical forms where they exist; for a not-yet-created
+    // target, canonicalize the nearest existing ancestor.
+    let canon = target.canonicalize().unwrap_or_else(|_| {
+        let mut anc = target.to_path_buf();
+        let mut suffix = Vec::new();
+        while !anc.exists() {
+            match anc.file_name() {
+                Some(name) => {
+                    suffix.push(name.to_os_string());
+                    anc.pop();
+                }
+                None => break,
+            }
+        }
+        let mut out = anc.canonicalize().unwrap_or(anc);
+        for part in suffix.iter().rev() {
+            out.push(part);
+        }
+        out
+    });
+    let install_canon = app
+        .install_dir
+        .canonicalize()
+        .unwrap_or_else(|_| app.install_dir.clone());
+    if canon.parent().is_none()
+        || matches!(
+            canon.to_str(),
+            Some("/etc" | "/usr" | "/var" | "/home" | "/root" | "/boot" | "/sys" | "/proc" | "/dev")
+        )
+    {
+        return Err(format!(
+            "refusing to restore media over system directory {}",
+            target.display()
+        ));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        if let Ok(home_canon) = PathBuf::from(home).canonicalize() {
+            if canon == home_canon || home_canon.starts_with(&canon) {
+                return Err(format!(
+                    "refusing to restore media over {}: home directory or its ancestor",
+                    target.display()
+                ));
+            }
+        }
+    }
+    if canon == install_canon || install_canon.starts_with(&canon) {
+        return Err(format!(
+            "refusing to restore media over {}: it is or contains the install directory",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Recursive copy (cross-filesystem media move fallback). Symlinks in
+/// the restored tree cannot exist (verifier rejects them), but refuse
+/// them anyway rather than following.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read {}: {e}", src.display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let md = fs::symlink_metadata(&from)
+            .map_err(|e| format!("stat {}: {e}", from.display()))?;
+        if md.file_type().is_symlink() {
+            return Err(format!("refusing to copy symlink {}", from.display()));
+        } else if md.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if md.is_file() {
+            fs::copy(&from, &to)
+                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+            set_mode(&to, {
+                use std::os::unix::fs::MetadataExt;
+                md.mode() & 0o777
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Move `install/media` (the restored external tree) to `target`,
+/// renaming any existing target aside as a pre-restore snapshot.
+/// Returns the snapshot path, if there was an existing tree.
+fn swap_media(app: &App, target: &Path) -> Result<Option<PathBuf>, String> {
+    let src = app.install_dir.join("media");
+    if !src.is_dir() {
+        return Ok(None);
+    }
+    if target == src {
+        return Ok(None); // already exactly in place
+    }
+    let mut snapshot = None;
+    if target.exists() {
+        let snap = sibling_path(target, "pre-restore-media")?;
+        fs::rename(target, &snap).map_err(|e| {
+            format!(
+                "cannot snapshot current media {} -> {}: {e}",
+                target.display(),
+                snap.display()
+            )
+        })?;
+        snapshot = Some(snap);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let moved = fs::rename(&src, target).or_else(|rename_err| {
+        // Cross-filesystem: copy, then remove the source. On copy
+        // failure remove the partial target so rollback sees a clean
+        // slate (the snapshot rename-back then succeeds).
+        copy_tree(&src, target).map_err(|copy_err| {
+            let _ = fs::remove_dir_all(target);
+            format!("rename failed ({rename_err}); copy fallback failed: {copy_err}")
+        })?;
+        fs::remove_dir_all(&src)
+            .map_err(|e| format!("copied media to {} but cannot remove {}: {e}", target.display(), src.display()))
+    });
+    if let Err(e) = moved {
+        // Put the previous tree back before reporting failure.
+        if let Some(snap) = &snapshot {
+            let _ = fs::rename(snap, target);
+        }
+        return Err(e);
+    }
+    if let Some(parent) = target.parent() {
+        fsync_dir(parent);
+    }
+    Ok(snapshot)
+}
+
+/// Delete all but the newest 2 pre-restore snapshots (install and
+/// media kinds). Only real directories matching the exact prefix are
+/// removed; symlinks are left alone. Returns what was pruned.
+fn prune_snapshots(app: &App, media_target: Option<&Path>) -> Vec<PathBuf> {
+    const KEEP: usize = 2;
+    let mut pruned = Vec::new();
+    let mut groups: Vec<(PathBuf, String)> = Vec::new();
+    if let (Some(parent), Some(name)) = (app.install_dir.parent(), app.install_dir.file_name()) {
+        groups.push((
+            parent.to_path_buf(),
+            format!("{}.nyams-pre-restore-", name.to_string_lossy()),
+        ));
+    }
+    if let Some(target) = media_target {
+        if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+            groups.push((
+                parent.to_path_buf(),
+                format!("{}.nyams-pre-restore-media-", name.to_string_lossy()),
+            ));
+        }
+    }
+    for (parent, prefix) in groups {
+        let mut snaps: Vec<PathBuf> = fs::read_dir(&parent)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().starts_with(&prefix))
+                            .unwrap_or(false)
+                            && fs::symlink_metadata(p)
+                                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                                .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Names embed epoch-pid; sort by mtime then name, newest last.
+        snaps.sort_by_key(|p| {
+            (
+                fs::metadata(p).and_then(|m| m.modified()).ok(),
+                p.clone(),
+            )
+        });
+        while snaps.len() > KEEP {
+            let old = snaps.remove(0);
+            if fs::remove_dir_all(&old).is_ok() {
+                pruned.push(old);
+            } else {
+                break;
+            }
+        }
+    }
+    pruned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nyams-backup-ops-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn app(install: PathBuf, media: PathBuf) -> App {
+        let mut cfg = nyams_config::Config::defaults(&nyams_config::DefaultsCtx::detect());
+        cfg.media_directory = media;
+        cfg.install_directory = install.clone();
+        App {
+            env_path: install.join(".env"),
+            podman: Podman::for_install(install.clone()),
+            cfg,
+            install_dir: install,
+        }
+    }
+
+    #[test]
+    fn media_target_guards() {
+        let root = tmp("mediaguard");
+        let install = root.join("nyams");
+        fs::create_dir_all(&install).unwrap();
+        let a = app(install.clone(), root.join("media"));
+        assert!(validate_media_target(&a, &root.join("media")).is_ok());
+        assert!(validate_media_target(&a, &install).is_err(), "install itself");
+        assert!(validate_media_target(&a, &root).is_err(), "ancestor of install");
+        assert!(validate_media_target(&a, Path::new("/etc")).is_err(), "system");
+        assert!(validate_media_target(&a, Path::new("relative/media")).is_err());
+    }
+
+    #[test]
+    fn prune_snapshots_keeps_newest_two() {
+        let root = tmp("prune");
+        let install = root.join("nyams");
+        fs::create_dir_all(&install).unwrap();
+        let a = app(install, root.join("media"));
+        for i in 0..4 {
+            let snap = root.join(format!("nyams.nyams-pre-restore-{i}-1"));
+            fs::create_dir_all(&snap).unwrap();
+            fs::write(snap.join(".env"), "old secret").unwrap();
+            // Distinct mtimes, oldest first.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // A symlink with the prefix must never be pruned/followed.
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("nyams.nyams-pre-restore-9-9")).unwrap();
+        let pruned = prune_snapshots(&a, None);
+        assert_eq!(pruned.len(), 2, "{pruned:?}");
+        assert!(root.join("nyams.nyams-pre-restore-2-1").exists());
+        assert!(root.join("nyams.nyams-pre-restore-3-1").exists());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn swap_media_snapshots_existing_tree() {
+        let root = tmp("swapmedia");
+        let install = root.join("nyams");
+        fs::create_dir_all(install.join("media/movies")).unwrap();
+        fs::write(install.join("media/movies/new.mkv"), "new").unwrap();
+        let target = root.join("media");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.mkv"), "old").unwrap();
+        let a = app(install, target.clone());
+        let snap = swap_media(&a, &target).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(target.join("movies/new.mkv")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(snap.join("old.mkv")).unwrap(), "old");
+    }
 }

@@ -23,6 +23,9 @@
 //! is written. The `.env` write is `Config::save` (atomic, 0600,
 //! symlink-refusing, one-time `.env.pre-rust` backup), then compose is
 //! regenerated from the *new* config via `stack::regenerate`.
+//! Legacy Watchtower is force-migrated off on every save
+//! (`WATCHTOWER_ENABLED=false` persisted, compose without it, orphan
+//! container removed) even if the submission asks to enable it.
 //!
 //! Assumed signature from the stack squad: `stack::regenerate(&App) ->
 //! Result<_, String>`. It is handed a temporary `App` carrying the new
@@ -46,6 +49,7 @@ const SECRET_KEYS: &[&str] = &[
     "LIDARR_EXTERNAL_API_KEY",
     "BAZARR_EXTERNAL_API_KEY",
     "QBITTORRENT_EXTERNAL_PASSWORD",
+    "QBITTORRENT_PASSWORD",
     "SABNZBD_API_KEY",
     "RECYCLARR_API_KEY",
     "VPN_PASSWORD",
@@ -77,6 +81,7 @@ const BOOL_KEYS: &[&str] = &[
     "PORT_FORWARDING",
     "USE_VPN",
     "USE_PROWLARR_VPN",
+    "USE_SABNZBD_VPN",
 ];
 
 /// Schema integer fields (`u32`/`u16`/`Option<u32>`), emitted as JSON
@@ -92,8 +97,13 @@ const NUM_KEYS: &[&str] = &[
 const MAX_BODY_BYTES: usize = 256 << 10;
 
 /// Current configuration as JSON. Never contains a secret value.
+/// Watchtower is reported as disabled even if a legacy `.env` still
+/// says true: it is removed, and the next start/save persists
+/// `WATCHTOWER_ENABLED=false` — the form must not offer to keep it on.
 pub fn config_json(app: &App) -> String {
-    config_json_cfg(&app.cfg, None)
+    let mut cfg = app.cfg.clone();
+    cfg.watchtower_enabled = false;
+    config_json_cfg(&cfg, None)
 }
 
 fn config_json_cfg(cfg: &Config, note: Option<&str>) -> String {
@@ -273,8 +283,27 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
         }
     }
     let merged = lines.join("\n") + "\n";
-    let new_cfg = Config::from_str(&merged, "settings", &DefaultsCtx::detect())
+    let mut new_cfg = Config::from_str(&merged, "settings", &DefaultsCtx::detect())
         .map_err(|e| e.to_string().trim().to_string())?;
+    // Legacy Watchtower is removed, not a setting: force-migrate off
+    // on every save, even if the form (or a stale .env) says true.
+    // The orphan container is removed after compose regeneration.
+    let watchtower_was_enabled = app.cfg.watchtower_enabled
+        || new_cfg.watchtower_enabled
+        // Submitted true that load-migration already flipped off, or a
+        // legacy .env true that load migrated in memory: still a
+        // migration worth noting (the save persists false either way).
+        || updates.iter().any(|(k, v)| {
+            *k == "WATCHTOWER_ENABLED"
+                && matches!(v.to_ascii_lowercase().as_str(), "true" | "on" | "1" | "yes")
+        })
+        || app
+            .cfg
+            .warnings
+            .iter()
+            .chain(new_cfg.warnings.iter())
+            .any(|w| w.contains("WATCHTOWER_ENABLED=true migrated"));
+    new_cfg.watchtower_enabled = false;
 
     // ---- checks the schema only warns about (or cannot express) ----
     let mut errors: Vec<String> = Vec::new();
@@ -320,6 +349,17 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
         env_path: app.env_path.clone(),
         podman: app.podman.clone(),
     };
+    // First-run provisioning on configure too: a fresh install that
+    // saves setup before ever starting gets its Arr API keys + the
+    // distinct qBittorrent password generated into .env and service
+    // config files pre-seeded, so the first start wires itself.
+    let (new_app, provision_notes) = crate::provision::provision(&new_app).map_err(|e| {
+        format!(
+            "configuration saved to {} but first-run provisioning failed: {e}",
+            app.env_path.display()
+        )
+    })?;
+    let new_cfg = new_app.cfg.clone();
     crate::stack::regenerate(&new_app).map_err(|e| {
         format!(
             "configuration saved to {} but compose regeneration failed: {e}; \
@@ -328,11 +368,33 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
         )
     })?;
 
+    // Compose no longer contains Watchtower; remove its legacy
+    // container now (managed-label checked) instead of leaving a
+    // socket-holding auto-updater running until the next start.
+    // Best-effort: config + compose are already persisted, so a
+    // removal failure is a loud note, not a failed save.
+    let orphan_notes = crate::stack::remove_orphan_watchtower(&new_app);
+
     let mut note = String::from(
         "Configuration saved and compose regenerated. Restart the stack to apply; \
          Sonarr/Radarr/Lidarr wiring (download clients, path mappings, indexers) \
          reconciles automatically on start — no manual edits in those apps.",
     );
+    if watchtower_was_enabled {
+        note.push_str(
+            " Watchtower was enabled: it is removed, so WATCHTOWER_ENABLED was \
+             forced to false and compose regenerated without it; use `nyams update` \
+             for image updates.",
+        );
+    }
+    for orphan_note in &orphan_notes {
+        note.push(' ');
+        note.push_str(orphan_note);
+    }
+    for provision_note in &provision_notes {
+        note.push(' ');
+        note.push_str(provision_note);
+    }
     if new_cfg.dashboard_port != app.cfg.dashboard_port
         || new_cfg.dashboard_host != app.cfg.dashboard_host
         || new_cfg.admin_password != app.cfg.admin_password

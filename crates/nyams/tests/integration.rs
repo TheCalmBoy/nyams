@@ -184,7 +184,8 @@ fn config_legacy_user_shape_loads_unchanged() {
     assert_eq!(cfg.external_prowlarr_url, "http://127.0.0.1:9696");
     assert_eq!(cfg.qbittorrent_mode, Mode::External);
     assert_eq!(cfg.qbittorrent_external_username, "pedi");
-    assert!(cfg.seerr_enabled && cfg.flaresolverr_enabled && cfg.watchtower_enabled);
+    assert!(cfg.seerr_enabled && cfg.flaresolverr_enabled);
+    assert!(!cfg.watchtower_enabled, "legacy watchtower migrates off without opt-in");
     assert!(!cfg.lidarr_enabled && !cfg.bazarr_enabled);
     // Fixed dashboard port, loopback, never random/hash.
     assert_eq!(cfg.dashboard_port, 8765);
@@ -256,8 +257,11 @@ fn config_corrupt_env_fails_loudly_all_errors_at_once() {
         assert!(err.contains(needle), "missing {needle} in:\n{err}");
     }
     assert_eq!(err.lines().count(), 4, "{err}");
-    // Duplicate keys, interpolation, unterminated quotes, missing '='.
-    assert!(parse_cfg_err("PUID=1000\nPUID=1001\n").contains("duplicate"));
+    // Duplicate keys are last-wins with a warning (Python semantics),
+    // interpolation/unterminated/missing '=' are errors.
+    let dup = parse_cfg("PUID=1000\nPUID=1001\n");
+    assert_eq!(dup.puid, 1001);
+    assert!(dup.warnings.iter().any(|w| w.contains("duplicate")), "{:?}", dup.warnings);
     assert!(parse_cfg_err("TZ=${HOME}\n").contains("interpolation"));
     assert!(parse_cfg_err("TZ=\"unterminated\n").contains("unterminated"));
     assert!(parse_cfg_err("PUID 1000\n").contains(".env:1"));
@@ -372,8 +376,8 @@ fn cli_all_commands_parse_to_exact_variants() {
         (vec!["logs", "sonarr"], Command::Logs { service: "sonarr".into(), follow: true, tail: None }),
         (vec!["logs", "sonarr", "--no-follow", "--tail", "100"],
          Command::Logs { service: "sonarr".into(), follow: false, tail: Some(100) }),
-        (vec!["logs", "--tail=0", "-f", "sonarr"],
-         Command::Logs { service: "sonarr".into(), follow: true, tail: Some(0) }),
+        (vec!["logs", "--tail=1", "-f", "sonarr"],
+         Command::Logs { service: "sonarr".into(), follow: true, tail: Some(1) }),
         (vec!["doctor"], Command::Doctor { json: false, fix: false }),
         (vec!["doctor", "--json", "--fix"], Command::Doctor { json: true, fix: true }),
         (vec!["autostart"], Command::Autostart { action: AutostartAction::Status }),
@@ -1349,6 +1353,7 @@ fn backup_opts(install: &Path, dest: &Path) -> nyams_backup::BackupOptions {
         nyams_version: "0.2.0".into(),
         epoch: 1_700_000_000,
         exclude: vec!["backups".into()],
+        media_root: None,
     }
 }
 
@@ -1533,7 +1538,7 @@ fn doctor_legacy_host_net_stack_warns_per_service_incl_seerr() {
         assert!(row.detail.contains("host-networked"), "{}", row.detail);
         assert!(row.fix.as_deref().unwrap_or("").contains("restart"), "{row:?}");
     }
-    assert!(has(&out, "container.lidarr", Status::Fail));
+    assert!(!has(&out, "container.lidarr", Status::Fail), "disabled lidarr must not FAIL: {out:?}");
     assert!(has(&out, "container.watchtower", Status::Pass));
     // Legacy compose text: hostnet + LAN ports + watchtower all flagged.
     let legacy_compose = "services:\n  sonarr:\n    network_mode: host\n    ports:\n      - \"0.0.0.0:8989:8989\"\n  seerr:\n    network_mode: host\n";
@@ -1553,8 +1558,8 @@ fn doctor_legacy_host_net_stack_warns_per_service_incl_seerr() {
     assert!(has(&out, "compose.file", Status::Fail));
     let out = containers::states(&doctor_ctx("", "", ""));
     assert!(has(&out, "containers", Status::Skip));
-    let out = containers::states(&doctor_ctx("", "", "unrelated\trunning\tnyams\t\n"));
-    assert!(has(&out, "containers", Status::Fail));
+    let out = containers::states(&doctor_ctx(&legacy_env(), "", "unrelated\trunning\tnyams\t\n"));
+    assert!(has(&out, "container.sonarr", Status::Fail), "enabled local missing container FAILs: {out:?}");
 }
 
 #[test]
@@ -1631,7 +1636,7 @@ fn doctor_wiring_and_api_identity_outcomes() {
     assert_eq!(wiring::expected_qbit_host("nyams"), "host.containers.internal");
     assert_eq!(wiring::expected_qbit_host(""), "host.containers.internal");
     assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("200")).status, Status::Pass);
-    assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("403")).status, Status::Pass);
+    assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("403")).status, Status::Warn, "403 proves reachability, not qBit identity");
     assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("500")).status, Status::Fail);
     let o = wiring::wiring_outcome("sonarr", "host.containers.internal", None);
     assert_eq!(o.status, Status::Fail);

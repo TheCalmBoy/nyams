@@ -5,15 +5,22 @@
 //! `state_json` closure below). Everything else lands in `route` via
 //! `Config::api_handler`, already authenticated and CSRF-checked:
 //!
-//! - `POST /api/action` `{kind, service?, enabled?, confirm?}` —
-//!   start/stop/restart/toggle/backup/update/configure/destroy run as
-//!   background jobs (`crate::jobs`), `logs` answers synchronously.
-//!   `service` omitted = whole stack (where that makes sense).
-//!   `destroy` requires `confirm` typed exactly as the service name,
-//!   or `"nyams"` for the whole stack.
+//! - `POST /api/action` `{kind, service?, enabled?, confirm?, file?}` —
+//!   start/stop/restart/toggle/backup/restore/update/configure/destroy
+//!   run as background jobs (`crate::jobs`), `logs` answers
+//!   synchronously. `service` omitted = whole stack (where that
+//!   makes sense). `destroy` requires `confirm` typed exactly as the
+//!   service name, or `"nyams"` for the whole stack. `restore`
+//!   requires `confirm: "restore"` and `file`: a bare backup filename
+//!   (no path) resolved inside `<install>/backups/` — restoring an
+//!   archive from elsewhere stays a CLI operation, so the dashboard
+//!   never becomes an arbitrary-path restore oracle.
 //! - `GET /api/logs?service=<name>&tail=<n>` (also `/api/logs/<name>`)
 //! - `POST /api/config` — delegated to `crate::configure::save_json`.
-//! - `GET /configure` — the Preact SPA (same file as `/`).
+//! - `GET /configure` — the Preact SPA (same file as `/`, returned
+//!   with raw `{{NONCE}}`/`{{CSRF}}` placeholders; the dashboard
+//!   crate substitutes this response's fresh nonce + session CSRF
+//!   into handler HTML before sending, exactly like `/`).
 //! - anything else — 404 JSON (405 JSON for a known path, wrong method).
 //!
 //! Long actions run on a spawned thread; the outcome is recorded in
@@ -49,6 +56,8 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
         let _ = std::fs::set_permissions(&app.install_dir, std::fs::Permissions::from_mode(0o700));
     }
 
+    // Any .env save force-migrates legacy Watchtower off.
+    app.cfg.watchtower_enabled = false;
     let generated = app
         .cfg
         .ensure_admin_password()
@@ -79,13 +88,34 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
         format!("{host}:{port}")
     };
     // Bind before announcing/opening a browser: busy port is a clear
-    // error, never a silently randomized port.
-    let listener = std::net::TcpListener::bind(&bind).map_err(|e| {
-        format!(
-            "dashboard cannot bind {bind}: {e}. Is another nyams dashboard \
-             already running? Set NYAMS_DASHBOARD_PORT / --port to use a different port."
-        )
-    })?;
+    // error, never a silently randomized port — unless the busy port
+    // is our own dashboard already answering /healthz (e.g. bare
+    // `nyams` started the stack, which ensured the dashboard, then
+    // tried to serve it in the foreground). That is success: point
+    // the user at the running dashboard instead of erroring.
+    let listener = match std::net::TcpListener::bind(&bind) {
+        Ok(listener) => listener,
+        Err(_) if crate::autostart::dashboard_answering(port) => {
+            println!(
+                "NYAMS dashboard: http://127.0.0.1:{port}/ (already running; \
+                 sign in with your admin password)"
+            );
+            if open_browser {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(format!("http://127.0.0.1:{port}/"))
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!(
+                "dashboard cannot bind {bind}: {e}. Is another nyams dashboard \
+                 already running? Set NYAMS_DASHBOARD_PORT / --port to use a different port."
+            ));
+        }
+    };
 
     let ttl_hours = app.cfg.session_ttl_hours();
     let mut cfg = DashboardConfig::new(app.cfg.admin_password.clone());
@@ -229,6 +259,35 @@ fn action(body: &[u8]) -> Reply {
     if kind == "toggle" && service.is_none() {
         return err(400, "toggle needs a service");
     }
+    // Restore: typed confirmation + bare filename only, both checked
+    // before any job exists. The filename is resolved inside
+    // <install>/backups/ by the job; a path here is refused, never
+    // silently basename'd into a different archive than typed.
+    let restore_file = if kind == "restore" {
+        let confirm = payload.get("confirm").and_then(Value::as_str).unwrap_or("");
+        if confirm != "restore" {
+            return err(400, "Type restore to confirm restoring a backup over the current install. Media files are never deleted.");
+        }
+        let file = payload.get("file").and_then(Value::as_str).unwrap_or("").trim();
+        if file.is_empty()
+            || file.contains('/')
+            || file.contains('\\')
+            || file.contains('\0')
+            || file == "."
+            || file == ".."
+            || !file.ends_with(".tar.gz")
+        {
+            return err(400, format!(
+                "restore needs `file` as a bare backup filename \
+                 (e.g. nyams-backup-….tar.gz) from the backups folder; \
+                 got {file:?}. To restore an archive stored elsewhere, \
+                 use `nyams restore <path>` in a terminal."
+            ));
+        }
+        Some(file.to_string())
+    } else {
+        None
+    };
     if kind == "destroy" {
         // Typed confirmation, checked before any job exists: the
         // service name, or "nyams" for the whole stack.
@@ -258,6 +317,7 @@ fn action(body: &[u8]) -> Reply {
         "restart" => format!("Restart {target}"),
         "toggle" => format!("{} {}", if enabled == Some(false) { "Disable" } else { "Enable" }, target),
         "backup" => "Back up now".to_string(),
+        "restore" => format!("Restore {}", restore_file.as_deref().unwrap_or("backup")),
         "update" => format!("Update {target}"),
         "configure" => "Apply configuration".to_string(),
         "destroy" => format!("Destroy {target}"),
@@ -286,6 +346,16 @@ fn action(body: &[u8]) -> Reply {
             // enabled=None means flip the current setting.
             "toggle" => toggle(&app, job_service.as_deref().unwrap_or_default(), enabled),
             "backup" => crate::backup_ops::backup(&app, None, false, false, None),
+            // Bare filename (validated above) inside <install>/backups/;
+            // yes=true because the typed "restore" confirmation in the
+            // request is the confirmation — there is no terminal here.
+            "restore" => {
+                let file = app
+                    .install_dir
+                    .join("backups")
+                    .join(restore_file.as_deref().unwrap_or_default());
+                crate::backup_ops::restore(&app, &file, true)
+            }
             "update" => crate::update::update(&app, &services),
             // Apply saved configuration: regenerate + up + reconcile
             // (stack::start does all three).
@@ -315,6 +385,26 @@ fn action(body: &[u8]) -> Reply {
 /// start it or stop/remove its container. Wiring reconcile rides
 /// along with `stack::start`.
 fn toggle(app: &App, service: &str, enabled: Option<bool>) -> Result<String, String> {
+    if service == "watchtower" {
+        // Removed, not toggleable: saving forces WATCHTOWER_ENABLED=
+        // false, regenerates compose without it, and removes the
+        // legacy container. Never `stack::start` it (it is no longer
+        // in compose, so that would only error).
+        let saved = crate::configure::save_json(
+            app,
+            json!({"WATCHTOWER_ENABLED": false}).to_string().as_bytes(),
+        )?;
+        let note = serde_json::from_str::<Value>(&saved)
+            .ok()
+            .and_then(|v| v["_note"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        return Ok(format!(
+            "Watchtower is removed (it held the Podman socket) and stays disabled; \
+             use Update for image updates. {note}"
+        )
+        .trim()
+        .to_string());
+    }
     let config: Value = serde_json::from_str(&crate::configure::config_json(app))
         .map_err(|e| format!("cannot read current configuration: {e}"))?;
     let (key, current) = match service {
@@ -325,7 +415,7 @@ fn toggle(app: &App, service: &str, enabled: Option<bool>) -> Result<String, Str
         ),
         "gluetun" => ("USE_VPN", config["USE_VPN"].as_bool().unwrap_or(false)),
         "sonarr" | "radarr" | "lidarr" | "prowlarr" | "bazarr" | "qbittorrent" | "sabnzbd"
-        | "flaresolverr" | "watchtower" | "seerr" | "unpackerr" | "recyclarr" => {
+        | "flaresolverr" | "seerr" | "unpackerr" | "recyclarr" => {
             // Keys are <SERVICE>_ENABLED; leak-free lookup via config_json.
             let key = format!("{}_ENABLED", service.to_ascii_uppercase());
             let current = config.get(key.as_str()).and_then(Value::as_bool).ok_or_else(|| {
@@ -424,6 +514,10 @@ fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
             ))
         }
         None => {
+            // Same ownership guard as CLI destroy: never destroy
+            // containers for an install dir that does not look like
+            // a nyams install.
+            crate::destroy::validate(app, false)?;
             let summary = crate::stack::destroy_containers(app)?;
             for base in ["config", "data"] {
                 let dir = app.install_dir.join(base);

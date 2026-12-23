@@ -78,7 +78,49 @@ fn parse_public_ip(text: &str) -> Option<IpAddr> {
     text.trim().parse::<IpAddr>().ok()
 }
 
+/// Exit-code verdict: only PASS is success. FAIL and UNKNOWN are
+/// both nonzero (help promises "exit 0 only if masked").
+pub fn verdict_ok(text: &str) -> bool {
+    text.trim_start().starts_with("PASS")
+}
+
+/// SABnzbd routing warning, appended to every verdict: a PASS for
+/// qBittorrent must never imply Usenet traffic is masked when
+/// SABnzbd runs outside the tunnel.
+fn sabnzbd_warning(app: &App) -> Option<String> {
+    let cfg = &app.cfg;
+    if cfg.use_sabnzbd_vpn && !cfg.use_vpn {
+        return Some(
+            "warning: USE_SABNZBD_VPN is on but USE_VPN is off; SABnzbd is NOT \
+             routed through a tunnel (enable USE_VPN or turn USE_SABNZBD_VPN off)"
+                .to_string(),
+        );
+    }
+    if cfg.use_vpn
+        && cfg.sabnzbd_enabled
+        && cfg.sabnzbd_mode == nyams_config::Mode::Local
+        && !cfg.use_sabnzbd_vpn
+    {
+        return Some(
+            "warning: SABnzbd is local but NOT routed through the VPN \
+             (USE_SABNZBD_VPN=false): Usenet traffic leaves on the host \
+             connection even when this check PASSes. Set USE_SABNZBD_VPN=true \
+             and run nyams restart to route it through gluetun."
+                .to_string(),
+        );
+    }
+    None
+}
+
 pub fn check_vpn(app: &App) -> Result<String, String> {
+    let verdict = check_vpn_inner(app)?;
+    Ok(match sabnzbd_warning(app) {
+        Some(warning) => format!("{verdict}\n{warning}"),
+        None => verdict,
+    })
+}
+
+fn check_vpn_inner(app: &App) -> Result<String, String> {
     if !app.cfg.use_vpn && !app.cfg.use_prowlarr_vpn {
         return Ok(
             "UNKNOWN: VPN is off in config (USE_VPN=false) — nothing to check. \
@@ -197,6 +239,49 @@ mod tests {
         assert_eq!(parse_public_ip(r#"{"public_ip":"999.1.1.1"}"#), None);
         assert_eq!(parse_public_ip("not an ip"), None);
         assert_eq!(parse_public_ip(""), None);
+    }
+
+    #[test]
+    fn verdict_exit_semantics() {
+        assert!(verdict_ok("PASS: tunnel up"));
+        assert!(!verdict_ok("FAIL: tunnel stopped"));
+        assert!(!verdict_ok("UNKNOWN: cannot tell"));
+        assert!(!verdict_ok(""));
+    }
+
+    #[test]
+    fn sabnzbd_leak_warning() {
+        let dir = std::env::temp_dir().join(format!("nyams-vpn-test-{}", std::process::id()));
+        let ctx = nyams_config::DefaultsCtx {
+            home: dir.clone(),
+            uid: 1000,
+            gid: 1000,
+            tz: "UTC".into(),
+        };
+        let mut cfg = nyams_config::Config::defaults(&ctx);
+        cfg.use_vpn = true;
+        cfg.sabnzbd_enabled = true;
+        let app = App {
+            env_path: dir.join(".env"),
+            podman: nyams_podman::Podman::new(dir.clone()),
+            cfg,
+            install_dir: dir.clone(),
+        };
+        let warning = sabnzbd_warning(&app).expect("leak warning");
+        assert!(warning.contains("NOT routed"), "{warning}");
+        assert!(warning.contains("USE_SABNZBD_VPN=true"), "{warning}");
+        // Routed: no warning. Disabled: no warning.
+        let mut app2 = App {
+            cfg: app.cfg.clone(),
+            install_dir: dir.clone(),
+            env_path: dir.join(".env"),
+            podman: nyams_podman::Podman::new(dir.clone()),
+        };
+        app2.cfg.use_sabnzbd_vpn = true;
+        assert!(sabnzbd_warning(&app2).is_none());
+        app2.cfg.use_sabnzbd_vpn = false;
+        app2.cfg.sabnzbd_enabled = false;
+        assert!(sabnzbd_warning(&app2).is_none());
     }
 
     #[test]

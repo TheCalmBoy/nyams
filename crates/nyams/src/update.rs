@@ -50,7 +50,7 @@ fn err_string(e: &nyams_podman::Error) -> String {
 /// (std has no statvfs; same approach as the doctor disk check).
 /// `None` = could not measure; preflight then warns, never blocks on
 /// a measurement failure.
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     // df needs an existing path; walk up to the nearest ancestor.
     let mut probe = path;
     while !probe.exists() {

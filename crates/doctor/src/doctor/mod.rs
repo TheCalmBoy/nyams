@@ -81,7 +81,7 @@ pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
                                 c.id,
                                 c.section,
                                 "check panicked (bug in doctor)",
-                                "report this; run nyams doctor --verbose",
+                                "report this bug; re-run nyams doctor --json and include the output",
                             )]
                         })
                 })

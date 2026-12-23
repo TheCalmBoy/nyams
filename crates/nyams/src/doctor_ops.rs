@@ -4,11 +4,9 @@
 //! reads the files fresh instead of trusting `app.cfg` (which may be
 //! stale after `--fix` rewrites .env in the same process).
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
-use nyams_compose::{Config as ComposeConfig, Layout, MediaService, Mode as ComposeMode};
-use nyams_config::{atomic_write, Config, Mode};
+use nyams_config::atomic_write;
 use nyams_doctor::doctor::{self, Ctx};
 use nyams_podman::TIMEOUT_PS;
 
@@ -102,34 +100,29 @@ fn apply_fixes(app: &App) -> Vec<String> {
         match cfg.save(&app.env_path) {
             Ok(_) => notes.push(
                 "disabled Watchtower (WATCHTOWER_ENABLED=false) in .env; \
-                 takes effect on next nyams restart"
+                 run nyams restart to apply (recreates containers without it)"
                     .to_string(),
             ),
             Err(e) => notes.push(format!("could not save .env with Watchtower disabled: {e}")),
         }
     }
 
-    // Fix 2: regenerate compose from the (fixed) config. Custom
-    // services live in custom-services.yml, which this path does not
-    // parse; regenerating without them would silently drop them from
-    // the stack, so refuse and point at the dashboard re-save instead.
-    let custom = app.install_dir.join("custom-services.yml");
-    if std::fs::read_to_string(&custom).is_ok_and(|s| !s.trim().is_empty()) {
-        notes.push(
-            "compose not regenerated: custom-services.yml present and doctor --fix \
-             would drop custom services; re-save setup in dashboard instead"
-                .to_string(),
-        );
-        return notes;
-    }
-    match nyams_compose::render(&compose_config(app, &cfg)) {
+    // Fix 2: regenerate compose from the (fixed) config via the one
+    // shared mapping (stack::compose_config_for): detected layout,
+    // LAN opt-ins and custom-services.yml are wired exactly as on
+    // start, so regeneration cannot drop custom services. An invalid
+    // custom-services.yml is reported, not silently skipped.
+    let rendered = crate::stack::compose_config_for(app, &cfg)
+        .and_then(|c| nyams_compose::render(&c).map_err(|e| e.to_string()));
+    match rendered {
         Ok(rendered) => {
             for w in &rendered.warnings {
                 notes.push(format!("compose warning: {w}"));
             }
             match atomic_write(&app.compose_path(), &rendered.compose_yaml) {
                 Ok(true) => notes.push(format!(
-                    "regenerated {}; run nyams restart to apply",
+                    "regenerated {}; run nyams restart to apply (recreates \
+                     containers with the new compose/env)",
                     app.compose_path().display()
                 )),
                 Ok(false) => notes.push("compose already up to date".to_string()),
@@ -144,98 +137,3 @@ fn apply_fixes(app: &App) -> Vec<String> {
     notes
 }
 
-fn mode(enabled: bool, mode: Mode) -> ComposeMode {
-    match (enabled, mode) {
-        (false, _) => ComposeMode::Disabled,
-        (true, Mode::Local) => ComposeMode::Local,
-        (true, Mode::External) => ComposeMode::External,
-    }
-}
-
-/// Preserve the install-id label already in the compose file so a
-/// regeneration does not orphan the running containers' identity;
-/// otherwise derive a stable one from the install dir (FNV-1a).
-fn install_id(app: &App) -> String {
-    if let Ok(raw) = std::fs::read_to_string(app.compose_path()) {
-        for line in raw.lines() {
-            if let Some(v) = line.trim().strip_prefix("nyams.install-id:") {
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if !v.is_empty()
-                    && v.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-                {
-                    return v.to_string();
-                }
-            }
-        }
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in app.install_dir.to_string_lossy().bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("nyams-{hash:016x}")
-}
-
-/// Map typed config onto the compose generator's input. Fields with
-/// no .env key (layout, LAN opt-ins, custom services) take the only
-/// values config can express today; custom services are guarded in
-/// `apply_fixes` rather than silently dropped here.
-fn compose_config(app: &App, cfg: &Config) -> ComposeConfig {
-    let media_service =
-        if cfg.media_server_enabled && cfg.media_server_mode == Mode::Local {
-            match cfg.media_service.as_str() {
-                "silo" => MediaService::Silo,
-                "plex" => MediaService::Plex,
-                _ => MediaService::Jellyfin,
-            }
-        } else {
-            MediaService::None
-        };
-    ComposeConfig {
-        media_directory: cfg.media_directory.to_string_lossy().into_owned(),
-        install_directory: app.install_dir.to_string_lossy().into_owned(),
-        install_id: install_id(app),
-        puid: cfg.puid,
-        pgid: cfg.pgid,
-        tz: cfg.tz.clone(),
-        // Python semantics: podman not answering = not rootless.
-        rootless: app.podman.is_rootless().unwrap_or(false),
-        media_service,
-        sonarr: mode(cfg.sonarr_enabled, cfg.sonarr_mode),
-        radarr: mode(cfg.radarr_enabled, cfg.radarr_mode),
-        lidarr: mode(cfg.lidarr_enabled, cfg.lidarr_mode),
-        bazarr: mode(cfg.bazarr_enabled, cfg.bazarr_mode),
-        prowlarr: mode(cfg.prowlarr_enabled, cfg.prowlarr_mode),
-        qbittorrent: mode(cfg.qbittorrent_enabled, cfg.qbittorrent_mode),
-        sabnzbd: mode(cfg.sabnzbd_enabled, cfg.sabnzbd_mode),
-        flaresolverr: mode(cfg.flaresolverr_enabled, cfg.flaresolverr_mode),
-        seerr: cfg.seerr_enabled,
-        unpackerr: cfg.unpackerr_enabled,
-        recyclarr: cfg.recyclarr_enabled,
-        watchtower: cfg.watchtower_enabled,
-        use_vpn: cfg.use_vpn,
-        use_prowlarr_vpn: cfg.use_prowlarr_vpn,
-        vpn_has_credentials: (!cfg.vpn_user.is_empty() && !cfg.vpn_password.is_empty())
-            || !cfg.wireguard_private_key.is_empty(),
-        layout: Layout::Trash,
-        lan_services: BTreeSet::new(),
-        dashboard_port: cfg.dashboard_port,
-        image_overrides: cfg.image_overrides.clone(),
-        custom_services: Vec::new(),
-        disabled_custom_services: cfg
-            .custom_services_disabled
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-        external_qbit_save_path: if cfg.qbittorrent_mode == Mode::External
-            && !cfg.qbittorrent_external_remote_path.is_empty()
-        {
-            Some(cfg.qbittorrent_external_remote_path.clone())
-        } else {
-            None
-        },
-    }
-}

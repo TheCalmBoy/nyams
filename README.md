@@ -1,10 +1,10 @@
 # NYAMS (Yet Another Media Server)
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10--3.14-blue.svg)](https://www.python.org/downloads/)
+[![Rust](https://img.shields.io/badge/Rust-single%20binary-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Platform: Arch Linux / Linux / Windows](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#installation)
+[![Platform: Arch Linux / Linux](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Linux-lightgrey.svg)](#installation)
 
-NYAMS is a Python CLI for installing and managing a media server stack with Podman. Arch Linux and rootless Podman are the primary target; Windows is also supported.
+NYAMS is a single Rust binary for installing and managing a media server stack with Podman. Arch Linux and rootless Podman are the primary target. The dashboard login is password-only (`NYAMS_ADMIN_PASSWORD` in `~/.config/nyams/.env`; there is no username).
 
 NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams). It uses [rogsme/yams](https://github.com/rogsme/yams) as an upstream feature reference. The project is early in its development.
 
@@ -25,7 +25,6 @@ NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams).
 - Generate per-install API keys and configure service integrations.
 - Bring setup, service links, controls, logs, and resource readings into one browser dashboard.
 - Start, stop, restart, update, inspect, back up, and restore the stack.
-- Use the same CLI on Linux and Windows with OS-specific Compose files.
 
 ## Included services
 
@@ -62,19 +61,22 @@ If you want the user socket to start at boot when you are not logged in, enable 
 sudo loginctl enable-linger "$USER"
 ```
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the repository and install NYAMS:
+Install the Arch package (`nyams`; it replaces the old Python-era `nyams-bin` package):
+
+```bash
+sudo pacman -U nyams-<version>-1-x86_64.pkg.tar.zst
+```
+
+Or build from source with Cargo:
 
 ```bash
 git clone https://github.com/TheCalmBoy/nyams.git
 cd nyams
-uv tool install .
+cargo build --release --package nyams --bin nyams
+./target/release/nyams doctor [--json] [--fix]
 ```
 
 NYAMS does not install Podman for you: install Podman and a Compose provider (`podman-compose`) with your distribution's package manager first, then run `nyams doctor` to check the setup.
-
-### Windows
-
-Install Podman Desktop or Podman CLI, plus [uv](https://docs.astral.sh/uv/getting-started/installation/). Clone the repository and install from the checkout as shown above. Start the Podman machine yourself (Podman Desktop or `podman machine start`) before running NYAMS; NYAMS does not start it for you. NYAMS uses its Windows Compose template on Windows.
 
 ## Getting started
 
@@ -89,7 +91,7 @@ The setup page asks for your user and group IDs, timezone, media server, media d
 
 The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `~/.config/nyams/config` and `~/.config/nyams/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
 
-The control center listens on the dedicated port `8765` (override with `NYAMS_DASHBOARD_PORT` in `.env` or `nyams dashboard --port <port>`; if the port is taken it says so instead of silently moving). Open `http://127.0.0.1:8765/` and sign in with `NYAMS_ADMIN_USERNAME` / `NYAMS_ADMIN_PASSWORD` from `~/.config/nyams/.env` (generated on first launch if missing; failed sign-ins are rate-limited, sessions are HttpOnly cookies). There is no random token in the URL — old token bookmarks redirect to the sign-in page. Only expose it on your LAN (`NYAMS_DASHBOARD_HOST=0.0.0.0`) on a trusted home network: sign-in is plaintext HTTP. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again. Username defaults to `admin`. To autostart it at login (systemd user unit, ~25MB idle RAM): `nyams dashboard --install-autostart`; `nyams start` then also ensures it is running. Disable with `nyams dashboard --uninstall-autostart`. After upgrading nyams, restart a running dashboard (`systemctl --user restart nyams-dashboard` if autostart is on) so it picks up new code.
+The control center listens on the dedicated port `8765` (override with `NYAMS_DASHBOARD_PORT` in `.env` or `nyams dashboard --port <port>`; if the port is taken it says so instead of silently moving). Open `http://127.0.0.1:8765/` and sign in with the password only: `NYAMS_ADMIN_PASSWORD` from `~/.config/nyams/.env` (no username; a legacy `NYAMS_ADMIN_USERNAME` is ignored) (generated on first launch if missing; failed sign-ins are rate-limited, sessions are HttpOnly cookies). There is no random token in the URL — old token bookmarks redirect to the sign-in page. Only expose it on your LAN (`NYAMS_DASHBOARD_HOST=0.0.0.0`) on a trusted home network: sign-in is plaintext HTTP. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again. To autostart it at login (systemd user unit): `nyams autostart enable`; `nyams start` then also ensures it is running. Check with `nyams autostart status` (exit 0 only when enabled), disable with `nyams autostart disable`. After upgrading nyams, restart a running dashboard (`systemctl --user restart nyams-dashboard` if autostart is on) so it picks up new code.
 
 The dashboard layout takes visual inspiration from the [Tabler](https://github.com/tabler/tabler) open-source admin UI kit (MIT). NYAMS serves its own local HTML and CSS and does not fetch UI assets from a CDN.
 
@@ -151,15 +153,17 @@ NYAMS runs Silo's integrated container on port `8090`, using your media director
 ```text
 nyams
 nyams install
-nyams dashboard [--port 8765] [--no-browser] [--install-autostart|--uninstall-autostart]
+nyams dashboard [--port 8765] [--no-browser]
+nyams autostart [enable|disable|status]
+nyams completions <fish|bash|zsh>
 nyams start [service ...]
 nyams stop [service ...]
 nyams restart [service ...]
 nyams status [service ...]
-nyams logs <service>
+nyams logs <service> [--follow|--no-follow] [--tail <1-10000>]
 nyams update [service ...]
 nyams recycle [service ...]
-nyams doctor
+nyams doctor [--json] [--fix]
 nyams check-vpn
 nyams sync-prowlarr
 nyams backup [destination] [--media] [--list] [--verify <backup-file>]

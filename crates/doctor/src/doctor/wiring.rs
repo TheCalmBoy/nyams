@@ -1,13 +1,16 @@
-use super::api::QBIT_WEBUI_PORT;
+use super::api::{authority, qbit_target, QbitTarget, QBIT_WEBUI_PORT};
 use super::host::run_timeout;
 use super::{Ctx, Outcome, Section};
 use std::time::Duration;
 
 const S: Section = Section::Wiring;
 
-/// qBit host an Arr must use, derived from network mode every run.
-/// Host-net -> 127.0.0.1, bridge -> host.containers.internal.
-/// One value, no flip-flopping.
+/// qBit host an Arr must use for a this-machine qBit, derived from
+/// network mode every run. Host-net -> 127.0.0.1, bridge ->
+/// host.containers.internal. One value, no flip-flopping. For a
+/// configured target (external URL, other machine) use
+/// [`qbit_host_for_arr`], which applies this only when qBit is on
+/// this machine.
 pub fn expected_qbit_host(network_mode: &str) -> &'static str {
     if network_mode == "host" {
         "127.0.0.1"
@@ -16,52 +19,158 @@ pub fn expected_qbit_host(network_mode: &str) -> &'static str {
     }
 }
 
+/// Host an Arr container must use for `target`: this-machine qBit
+/// resolves by the Arr's network mode (external this-machine qBit on
+/// 8080 is `host.containers.internal:8080` from a bridge Arr, not the
+/// local container's 8081); another machine is used as entered.
+pub fn qbit_host_for_arr(target: &QbitTarget, network_mode: &str) -> String {
+    target.host_for_arr(network_mode)
+}
+
+/// Local-target wrapper kept for callers that have no config;
+/// config-aware code uses [`wiring_outcome_for`] with the derived
+/// target's port.
 pub fn wiring_outcome(app: &str, host: &str, http_code: Option<&str>) -> Outcome {
+    wiring_outcome_for(app, host, QBIT_WEBUI_PORT, http_code)
+}
+
+pub fn wiring_outcome_for(app: &str, host: &str, port: u16, http_code: Option<&str>) -> Outcome {
+    // Code-only callers cannot prove identity; 200 is taken at face
+    // value here, the real probe uses wiring_outcome_body.
+    let body = if http_code == Some("200") { Some("v0.0") } else { None };
+    wiring_outcome_body(app, host, port, http_code.map(|c| (c, body.unwrap_or(""))))
+}
+
+/// Identity, not any HTTP answer: PASS only when the version endpoint
+/// returns a qBittorrent version string. 403 proves reachability but
+/// not identity (ban or auth), so it WARNs instead of PASSing.
+pub fn wiring_outcome_body(
+    app: &str,
+    host: &str,
+    port: u16,
+    code_body: Option<(&str, &str)>,
+) -> Outcome {
     let id = format!("wiring.{app}_qbit");
-    match http_code {
-        Some("200") | Some("403") => Outcome::pass(
+    let target = authority(host, port);
+    match code_body {
+        Some(("200", body)) if is_version(body.trim()) => Outcome::pass(
             id,
             S,
-            format!("{app} reaches qBittorrent at {host}:{QBIT_WEBUI_PORT}"),
+            format!("{app} reaches qBittorrent {} at {target}", body.trim()),
         ),
-        Some(code) => Outcome::fail(
+        Some(("200", _)) => Outcome::fail(
             id,
             S,
-            format!("{app} -> qBittorrent {host}:{QBIT_WEBUI_PORT} answered HTTP {code}"),
-            "nyams reconcile (fixes download client host for network mode)",
+            format!("{app} -> {target} answered 200 but not a qBittorrent version; another service is there"),
+            "nyams start (auto-reconcile fixes the download client host); check port assignments",
+        ),
+        Some(("403", _)) => Outcome::warn(
+            id,
+            S,
+            format!("{app} reaches {target} but qBittorrent answered 403 (IP-banned or auth required); identity unproven"),
+            "restart qBittorrent to clear any ban, fix credentials in .env, then nyams start",
+        ),
+        Some((code, _)) => Outcome::fail(
+            id,
+            S,
+            format!("{app} -> qBittorrent {target} answered HTTP {code}"),
+            "nyams start (auto-reconcile fixes the download client host for the network mode)",
         ),
         None => Outcome::fail(
             id,
             S,
-            format!("{app} cannot reach qBittorrent at {host}:{QBIT_WEBUI_PORT} from inside container"),
-            "nyams reconcile; if host-net legacy, re-save setup then nyams restart",
+            format!("{app} cannot reach qBittorrent at {target} from inside container"),
+            "nyams start; if host-net legacy, re-save setup then nyams restart",
         ),
     }
 }
 
-/// Reachability from inside each Arr container — proves network mode
-/// + host value together, the original user bug class.
+fn is_version(body: &str) -> bool {
+    let v = body.strip_prefix('v').unwrap_or(body);
+    let mut parts = v.split('.');
+    matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Reachability from inside each Arr container: proves network mode
+/// and host value together, the original user bug class. The target
+/// (host, port, scheme, urlBase) comes from config via
+/// [`qbit_target`], same derivation as reconcile: external qBit is
+/// probed at its configured address, never assumed local 8081.
 pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
     let rows = super::containers::parse_ps(&ctx.ps_snapshot);
-    let mut out = Vec::new();
-    for app in ["sonarr", "radarr", "lidarr"] {
-        let Some(row) = rows.iter().find(|r| r.name == app) else {
-            continue;
-        };
-        if !row.state.eq_ignore_ascii_case("running") {
-            continue; // container check already FAILs it
+    let running: Vec<_> = [
+        ("sonarr", "SONARR_ENABLED", true, "SONARR_MODE"),
+        ("radarr", "RADARR_ENABLED", true, "RADARR_MODE"),
+        ("lidarr", "LIDARR_ENABLED", false, "LIDARR_MODE"),
+    ]
+    .iter()
+    .filter(|(_, enabled_env, default, mode_env)| {
+        ctx.enabled(enabled_env, *default)
+            && matches!(
+                ctx.get(mode_env).map(|m| m.trim().to_ascii_lowercase()).as_deref(),
+                None | Some("" | "local")
+            )
+    })
+    .map(|(app, ..)| app)
+        .filter_map(|app| {
+            rows.iter()
+                .find(|r| r.name.as_str() == *app && r.state.eq_ignore_ascii_case("running"))
+                .map(|row| (*app, row))
+        })
+        .collect();
+    if running.is_empty() {
+        return vec![Outcome::skip(
+            "wiring.arr_qbit",
+            S,
+            "no running Arr containers to probe from",
+        )];
+    }
+    let target = match qbit_target(ctx) {
+        Ok(None) => {
+            return vec![Outcome::skip(
+                "wiring.arr_qbit",
+                S,
+                "qBittorrent disabled (QBITTORRENT_ENABLED=false)",
+            )]
         }
-        let host = expected_qbit_host(&row.network);
-        let url = format!("http://{host}:{QBIT_WEBUI_PORT}/api/v2/app/version");
-        let code = run_timeout(
-            "podman",
-            &["exec", app, "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", &url],
-            Duration::from_secs(5),
-        );
-        out.push(wiring_outcome(app, host, code.as_deref().map(str::trim)));
-    }
-    if out.is_empty() {
-        out.push(Outcome::skip("wiring.arr_qbit", S, "no running Arr containers to probe from"));
-    }
-    out
+        Ok(Some(target)) => target,
+        Err(reason) => {
+            return vec![Outcome::fail(
+                "wiring.arr_qbit",
+                S,
+                reason,
+                "fix QBITTORRENT_MODE / QBITTORRENT_EXTERNAL_URL in dashboard Configuration",
+            )]
+        }
+    };
+    let scheme = if target.use_ssl { "https" } else { "http" };
+    running
+        .iter()
+        .map(|(app, row)| {
+            let host = qbit_host_for_arr(&target, &row.network);
+            let url = format!(
+                "{scheme}://{}{}",
+                authority(&host, target.port),
+                target.version_path()
+            );
+            let raw = run_timeout(
+                "podman",
+                &["exec", app, "curl", "-s", "-w", "\n%{http_code}", &url],
+                Duration::from_secs(5),
+            );
+            // Body, then the code on its own last line. curl prints
+            // 000 when it never got an HTTP answer.
+            let parsed = raw.as_deref().and_then(|text| {
+                let (body, code) = text.rsplit_once('\n')?;
+                let code = code.trim();
+                if code.is_empty() || code == "000" {
+                    None
+                } else {
+                    Some((code, body.trim()))
+                }
+            });
+            wiring_outcome_body(app, &host, target.port, parsed)
+        })
+        .collect()
 }

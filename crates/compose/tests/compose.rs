@@ -278,3 +278,331 @@ fn dashboard_admin_password_never_in_container_env() {
         assert!(e.0.contains("NYAMS_ADMIN_PASSWORD"), "{e}");
     }
 }
+
+// ------------------------------------------------------------ golden checks
+// Stronger than `contains`: parse the rendered YAML by service block
+// and pin the invariants the live install broke (LAN binds, host-net
+// Seerr, VPN tenants publishing directly, divergent /data mounts,
+// SIGKILLed databases).
+
+/// One service's block (keys at 4-space indent) from rendered YAML.
+fn service_block<'a>(yaml: &'a str, name: &str) -> &'a str {
+    let header = format!("\n  {name}:\n");
+    let start = yaml
+        .find(&header)
+        .unwrap_or_else(|| panic!("service {name} missing from compose:\n{yaml}"))
+        + header.len();
+    let rest = &yaml[start..];
+    let mut end = rest.len();
+    let mut offset = 0;
+    for line in rest.lines() {
+        // Next service (2-space indent) or next top-level key ends it.
+        if !line.is_empty() && !line.starts_with("    ") && !line.starts_with("      ") {
+            end = offset;
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    &rest[..end]
+}
+
+/// Everything on: the widest compose the generator can emit.
+fn all_on() -> Config {
+    let mut c = minimal();
+    c.lidarr = Mode::Local;
+    c.bazarr = Mode::Local;
+    c.sabnzbd = Mode::Local;
+    c.seerr = true;
+    c.unpackerr = true;
+    c.recyclarr = true;
+    c
+}
+
+#[test]
+fn stop_grace_period_30s_every_service() {
+    let mut c = all_on();
+    c.use_vpn = true;
+    c.vpn_has_credentials = true;
+    c.custom_services = vec![CustomService {
+        name: "mine".into(),
+        image: "docker.io/library/nginx:latest".into(),
+        ports: vec![PortSpec {
+            host_ip: Some("127.0.0.1".into()),
+            host: 18080,
+            container: 80,
+            udp: false,
+        }],
+        ..Default::default()
+    }];
+    let r = render(&c).unwrap();
+    assert_eq!(
+        r.compose_yaml.matches("stop_grace_period: 30s").count(),
+        r.desired.services.len(),
+        "every service gets the grace period:\n{}",
+        r.compose_yaml
+    );
+    // The ones that flush databases on SIGTERM, named explicitly.
+    for svc in ["jellyfin", "sonarr", "radarr", "lidarr", "prowlarr"] {
+        assert!(
+            service_block(&r.compose_yaml, svc).contains("stop_grace_period: 30s"),
+            "{svc} block:\n{}",
+            service_block(&r.compose_yaml, svc)
+        );
+    }
+}
+
+#[test]
+fn all_published_ports_loopback_except_qbit_peer_port() {
+    let mut c = all_on();
+    c.use_vpn = true;
+    c.vpn_has_credentials = true;
+    c.use_prowlarr_vpn = true;
+    let y = render(&c).unwrap().compose_yaml;
+    let mut published = 0;
+    for line in y.lines() {
+        let line = line.trim();
+        // Published ports render as `- "ip:host:container[/udp]"`.
+        if let Some(spec) = line.strip_prefix("- \"").and_then(|s| s.strip_suffix('"')) {
+            if spec.contains(':') && spec.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                published += 1;
+                assert!(
+                    spec.starts_with("127.0.0.1:")
+                        || spec == "0.0.0.0:6881:6881"
+                        || spec == "0.0.0.0:6881:6881/udp",
+                    "non-loopback publish {spec:?} in:\n{y}"
+                );
+            }
+        }
+    }
+    assert!(published >= 10, "expected the full port set, got {published}:\n{y}");
+    assert!(!y.contains("network_mode: host"), "no host-net anywhere:\n{y}");
+}
+
+#[test]
+fn seerr_block_bridge_loopback_no_data_mount() {
+    let y = render(&all_on()).unwrap().compose_yaml;
+    let seerr = service_block(&y, "seerr");
+    assert!(seerr.contains("\"127.0.0.1:5055:5055\""), "{seerr}");
+    assert!(seerr.contains("- nyams"), "bridge network:\n{seerr}");
+    assert!(!seerr.contains("network_mode"), "{seerr}");
+    assert!(!seerr.contains("/data"), "Seerr gets no media mount:\n{seerr}");
+}
+
+#[test]
+fn vpn_tenants_health_gated_ports_on_gluetun() {
+    let mut c = all_on();
+    c.use_vpn = true;
+    c.vpn_has_credentials = true;
+    c.use_prowlarr_vpn = true;
+    let y = render(&c).unwrap().compose_yaml;
+    for tenant in ["qbittorrent", "prowlarr"] {
+        let block = service_block(&y, tenant);
+        assert!(block.contains("network_mode: service:gluetun"), "{tenant}:\n{block}");
+        assert!(block.contains("depends_on:"), "{tenant}:\n{block}");
+        assert!(block.contains("gluetun:"), "{tenant}:\n{block}");
+        assert!(
+            block.contains("condition: service_healthy"),
+            "{tenant} must wait for gluetun health:\n{block}"
+        );
+        assert!(
+            !block.contains("\n    ports:"),
+            "{tenant} publishes nothing itself; gluetun does:\n{block}"
+        );
+    }
+    let gluetun = service_block(&y, "gluetun");
+    assert!(gluetun.contains("healthcheck:"), "{gluetun}");
+    assert!(gluetun.contains("NET_ADMIN"), "{gluetun}");
+    // Moved tenant ports, still loopback; peer port tcp+udp.
+    for spec in [
+        "\"127.0.0.1:8081:8081\"",
+        "\"127.0.0.1:9696:9696\"",
+        "\"0.0.0.0:6881:6881\"",
+        "\"0.0.0.0:6881:6881/udp\"",
+    ] {
+        assert!(gluetun.contains(spec), "gluetun missing {spec}:\n{gluetun}");
+    }
+    // Non-tenants stay on the bridge.
+    assert!(service_block(&y, "sonarr").contains("- nyams"));
+}
+
+#[test]
+fn identical_data_mount_media_services_only() {
+    let y = render(&all_on()).unwrap().compose_yaml;
+    // Layout invariant: MEDIA_DIRECTORY:/data, identical everywhere it
+    // appears (hardlinks/imports depend on the same path in every
+    // container), exactly once per media service.
+    let media = [
+        "jellyfin", "sonarr", "radarr", "lidarr", "bazarr", "qbittorrent", "sabnzbd",
+        "unpackerr",
+    ];
+    for svc in media {
+        assert_eq!(
+            service_block(&y, svc).matches("${MEDIA_DIRECTORY}:/data").count(),
+            1,
+            "{svc} must mount MEDIA_DIRECTORY:/data exactly once:\n{}",
+            service_block(&y, svc)
+        );
+    }
+    for svc in ["prowlarr", "seerr", "flaresolverr", "recyclarr"] {
+        assert!(
+            !service_block(&y, svc).contains("/data"),
+            "{svc} gets no media mount:\n{}",
+            service_block(&y, svc)
+        );
+    }
+    assert_eq!(y.matches("${MEDIA_DIRECTORY}:/data").count(), media.len());
+    assert!(!y.contains("/mnt/media") && !y.contains("/external-downloads"));
+    // Every media-server choice mounts it identically too.
+    for (service, name) in [
+        (MediaService::Silo, "silo"),
+        (MediaService::Plex, "plex"),
+        (MediaService::Emby, "emby"),
+    ] {
+        let mut c = minimal();
+        c.media_service = service;
+        let y = render(&c).unwrap().compose_yaml;
+        assert_eq!(
+            service_block(&y, name).matches("${MEDIA_DIRECTORY}:/data").count(),
+            1,
+            "{name}:\n{}",
+            service_block(&y, name)
+        );
+    }
+}
+
+#[test]
+fn custom_service_ipv6_loopback_bracketed() {
+    let mut c = minimal();
+    c.custom_services = vec![CustomService {
+        name: "mine".into(),
+        image: "docker.io/library/nginx:latest".into(),
+        ports: vec![PortSpec {
+            host_ip: Some("::1".into()),
+            host: 18080,
+            container: 80,
+            udp: false,
+        }],
+        ..Default::default()
+    }];
+    let y = render(&c).unwrap().compose_yaml;
+    assert!(y.contains("\"[::1]:18080:80\""), "{y}");
+}
+
+#[test]
+fn watchtower_absent_after_migration_render() {
+    // Migration renders with watchtower=false (stack/save force it):
+    // no service, no label, no socket mount anywhere in the file.
+    let mut c = all_on();
+    c.watchtower = false;
+    c.use_vpn = true;
+    c.vpn_has_credentials = true;
+    let r = render(&c).unwrap();
+    assert!(!r.compose_yaml.contains("watchtower"), "{}", r.compose_yaml);
+    assert!(!r.compose_yaml.contains("docker.sock"), "{}", r.compose_yaml);
+    assert!(!r.desired.services.contains(&"watchtower".to_string()));
+}
+
+#[test]
+fn vpn_gluetun_carries_tenant_dns_aliases() {
+    let mut c = minimal();
+    c.use_vpn = true;
+    c.vpn_has_credentials = true;
+    c.use_prowlarr_vpn = true;
+    c.sabnzbd = Mode::Local;
+    c.use_sabnzbd_vpn = true;
+    let y = render(&c).unwrap().compose_yaml;
+    // Tenants share gluetun's netns; gluetun registers their names as
+    // bridge aliases so sonarr -> qbittorrent:8081 / prowlarr:9696
+    // and Arr -> sabnzbd:8080 keep resolving under VPN.
+    let gluetun = service_block(&y, "gluetun");
+    assert!(gluetun.contains("aliases:"), "{gluetun}");
+    for alias in ["qbittorrent", "prowlarr", "sabnzbd"] {
+        assert!(gluetun.contains(&format!("- {alias}")), "{alias} alias:\n{gluetun}");
+    }
+    for tenant in ["qbittorrent", "prowlarr", "sabnzbd"] {
+        assert!(
+            service_block(&y, tenant).contains("network_mode: service:gluetun"),
+            "{tenant} must be a gluetun tenant:\n{y}"
+        );
+    }
+    // SABnzbd tenant ports move to gluetun.
+    assert!(gluetun.contains("\"127.0.0.1:8080:8080\""), "{gluetun}");
+    // USE_SABNZBD_VPN without USE_VPN is an error, like prowlarr's.
+    c.use_vpn = false;
+    c.use_prowlarr_vpn = false;
+    assert!(render(&c).unwrap_err().0.contains("USE_SABNZBD_VPN"));
+}
+
+#[test]
+fn custom_service_dangerous_volumes_and_secret_env_rejected() {
+    let base = |volumes: Vec<&str>, env: Vec<(&str, &str)>| {
+        let mut c = minimal();
+        let mut svc = CustomService {
+            name: "mine".into(),
+            image: "docker.io/library/nginx:latest".into(),
+            volumes: volumes.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        };
+        for (k, v) in env {
+            svc.environment.insert(k.into(), v.into());
+        }
+        c.custom_services = vec![svc];
+        c
+    };
+    // Host takeover / secret exfiltration volumes.
+    for volume in [
+        "/:/host",
+        "/etc:/host-etc",
+        "/run/user/1000/podman/podman.sock:/run/podman.sock",
+        "${INSTALL_DIRECTORY}/.env:/config/.env",
+        "${INSTALL_DIRECTORY}:/install",
+        "/home/test/.config/nyams/.env:/config/.env",
+        "/home/test:/home",
+        "${MEDIA_DIRECTORY}/../escape:/config",
+        "${NYAMS_ADMIN_PASSWORD}:/config",
+        "relative/path:/config",
+    ] {
+        let e = render(&base(vec![volume], vec![])).unwrap_err();
+        assert!(e.0.contains("mine"), "{volume}: {e}");
+    }
+    // Secret interpolation in environment, any nyams key.
+    for (key, value) in [
+        ("LEAK", "${SONARR_API_KEY}"),
+        ("LEAK", "$QBITTORRENT_PASSWORD"),
+        ("LEAK", "${VPN_PASSWORD:-}"),
+        ("SONARR_API_KEY", "literal"),
+    ] {
+        let e = render(&base(vec![], vec![(key, value)])).unwrap_err();
+        assert!(e.0.contains("mine"), "{key}={value}: {e}");
+    }
+    // Allowed: named volume, media/install subdirs, TZ/PUID/PGID.
+    let ok = base(
+        vec![
+            "mine-data:/data",
+            "${MEDIA_DIRECTORY}/mine:/media",
+            "${INSTALL_DIRECTORY}/config/mine:/config",
+        ],
+        vec![("TZ", "${TZ}"), ("PUID", "${PUID}")],
+    );
+    assert!(render(&ok).is_ok(), "{:?}", render(&ok).err());
+}
+
+#[test]
+fn suffixed_project_prefixes_containers_and_network() {
+    // Default project: bare container names, network `nyams`
+    // (existing installs see no change).
+    let y = render(&minimal()).unwrap().compose_yaml;
+    assert!(y.contains("container_name: sonarr"), "{y}");
+    assert!(y.contains("name: nyams\n"), "{y}");
+    // Non-default install: prefixed containers + renamed network so
+    // two installs cannot collide.
+    let mut c = minimal();
+    c.project_name = "nyams-deadbeef".into();
+    let y = render(&c).unwrap().compose_yaml;
+    assert!(y.contains("container_name: nyams-deadbeef-sonarr"), "{y}");
+    assert!(y.contains("name: nyams-deadbeef"), "{y}");
+    assert!(!y.contains("container_name: sonarr\n"), "{y}");
+    // Invalid project names are refused at render.
+    c.project_name = "Nyams Bad".into();
+    assert!(render(&c).is_err());
+}

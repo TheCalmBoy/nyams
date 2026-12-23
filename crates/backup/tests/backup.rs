@@ -23,7 +23,7 @@ fn opts(install: &Path, dest: &Path) -> BackupOptions {
     BackupOptions { install_dir: install.into(), dest_dir: dest.into(),
         media_dir: "/media".into(), includes_media: false,
         running_services: vec!["sonarr".into()], nyams_version: "0.2.0".into(),
-        epoch: 1_700_000_000, exclude: vec!["backups".into()] }
+        epoch: 1_700_000_000, exclude: vec!["backups".into()], media_root: None }
 }
 
 #[test]
@@ -135,4 +135,164 @@ fn planted_archive_symlink_and_same_epoch_rerun_refused() {
     assert!(create_backup(&opts(&install, &dest)).is_err());
     assert_eq!(fs::read(&first.archive).unwrap(), bytes);
     assert_eq!(sidecar_status(&first.archive).unwrap(), Some(true));
+}
+
+#[test]
+fn preflight_sparse_over_8gib_no_panic() {
+    // A sparse >8GiB file: preflight must size it without reading it
+    // (and the tar header encoding is unit-tested in the crate).
+    let root = tmp("sparse");
+    let (install, dest) = seed(&root);
+    let big = install.join("big.mkv");
+    let f = fs::File::create(&big).unwrap();
+    f.set_len(9 * 1024 * 1024 * 1024 + 7).unwrap();
+    drop(f);
+    let pre = preflight_backup(&opts(&install, &dest)).unwrap();
+    assert!(pre.total_bytes > 9 * 1024 * 1024 * 1024, "{}", pre.total_bytes);
+    assert_eq!(pre.file_count, 4);
+}
+
+#[test]
+fn external_media_tree_included_under_media_prefix() {
+    // Default layout: media outside the install dir.
+    let root = tmp("extmedia");
+    let (install, dest) = seed(&root);
+    let media = root.join("media");
+    fs::create_dir_all(media.join("movies")).unwrap();
+    fs::write(media.join("movies/film.mkv"), "film-bytes").unwrap();
+    // Install-local media/ is a different tree and must not collide.
+    fs::create_dir_all(install.join("media")).unwrap();
+    fs::write(install.join("media/stale.txt"), "stale").unwrap();
+    let mut o = opts(&install, &dest);
+    o.includes_media = true;
+    o.media_dir = media.to_string_lossy().into_owned();
+    o.media_root = Some(media.clone());
+    o.exclude.push("media".into());
+    let created = create_backup(&o).unwrap();
+    let m = verify_backup(&created.archive).unwrap();
+    assert!(m.includes_media);
+    assert!(m.files.iter().any(|f| f.path == "media/movies/film.mkv"));
+    assert!(!m.files.iter().any(|f| f.path == "media/stale.txt"));
+    let staging = root.join("staging");
+    fs::create_dir_all(&staging).unwrap();
+    verify_or_extract(&created.archive, Some(&staging)).unwrap();
+    assert_eq!(
+        fs::read_to_string(staging.join("media/movies/film.mkv")).unwrap(),
+        "film-bytes"
+    );
+}
+
+/// Minimal zip writer for legacy fixtures (stored + deflate).
+fn write_zip(path: &Path, members: &[(&str, &[u8], bool)]) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32).wrapping_sub(crc & 1));
+            }
+        }
+        crc ^ 0xffff_ffff
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data, deflate) in members {
+        let compressed: Vec<u8> = if *deflate {
+            use std::io::Write;
+            let mut enc = flate2::write::DeflateEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            );
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        } else {
+            data.to_vec()
+        };
+        let method: u16 = if *deflate { 8 } else { 0 };
+        let crc = crc32(data);
+        let offset = out.len() as u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&compressed);
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        central.extend_from_slice(&((0o100644u32) << 16).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn legacy_zip_verify_and_extract() {
+    let root = tmp("legacyzip");
+    let zip = root.join("nyams_backup_full_20260101.zip");
+    write_zip(
+        &zip,
+        &[
+            (".env", b"PUID=1000\nNYAMS_ADMIN_PASSWORD=legacy-secret\n", false),
+            ("podman-compose.yml", b"services:\n  sonarr: {}\n", true),
+            ("media/movies/film.mkv", b"film-bytes", true),
+        ],
+    );
+    let m = verify_backup(&zip).unwrap();
+    assert_eq!(m.format, 1);
+    assert!(m.includes_media);
+    assert_eq!(m.files.len(), 3);
+    let staging = root.join("staging");
+    fs::create_dir_all(&staging).unwrap();
+    verify_or_extract(&zip, Some(&staging)).unwrap();
+    assert_eq!(
+        fs::read_to_string(staging.join("media/movies/film.mkv")).unwrap(),
+        "film-bytes"
+    );
+    assert_eq!(
+        fs::metadata(staging.join(".env")).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Corrupted member data fails CRC verification.
+    let mut bytes = fs::read(&zip).unwrap();
+    let pos = bytes.windows(4).position(|w| w == b"PUID").unwrap();
+    bytes[pos] ^= 0xff;
+    let bad = root.join("bad.zip");
+    fs::write(&bad, &bytes).unwrap();
+    assert!(verify_backup(&bad).is_err());
+    // Unsafe member path refused.
+    let evil = root.join("evil.zip");
+    write_zip(&evil, &[(".env", b"x", false), ("../escape", b"x", false)]);
+    assert!(verify_backup(&evil).is_err());
 }

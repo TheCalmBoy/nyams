@@ -7,5 +7,9 @@
 mod config;
 mod envfile;
 
-pub use config::{detect_timezone, Config, ConfigError, DefaultsCtx, Mode};
+pub use config::{
+    detect_layout, detect_timezone, generate_api_key, generate_password, is_known_key,
+    random_bytes, Config, ConfigError, DefaultsCtx,
+    DetectedLayout, Mode, EXTRA_KNOWN_KEYS,
+};
 pub use envfile::{atomic_write, parse_env, Entry, ParseOutcome};

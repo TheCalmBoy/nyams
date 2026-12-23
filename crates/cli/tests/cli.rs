@@ -165,3 +165,82 @@ fn confirm_semantics() {
 fn exit_codes() {
     assert_eq!((exit::OK, exit::FAILURE, exit::USAGE), (0, 1, 2));
 }
+
+#[test]
+fn extras_bool_eq_and_duplicates_rejected() {
+    // Extras after help/version forms are never silently ignored.
+    for args in [
+        vec!["-h", "extra"],
+        vec!["--help", "start"],
+        vec!["help", "start", "extra"],
+        vec!["start", "--help", "x"],
+        vec!["__complete-services", "x"],
+    ] {
+        assert!(p(&args).is_err(), "{args:?}");
+    }
+    // Boolean flags take no =value, uniformly.
+    for args in [
+        vec!["dashboard", "--no-browser=x"],
+        vec!["dashboard", "--open-browser=true"],
+        vec!["backup", "--media=x"],
+        vec!["backup", "--list=x"],
+        vec!["destroy", "--yes=true"],
+        vec!["destroy", "--media=1"],
+        vec!["restore", "x.tgz", "--yes=true"],
+        vec!["logs", "sonarr", "--no-follow=x"],
+        vec!["doctor", "--json=x"],
+        vec!["doctor", "--fix=x"],
+    ] {
+        assert!(p(&args).is_err(), "{args:?}");
+    }
+    // Duplicate value options are errors, not last-wins.
+    assert!(p(&["dashboard", "--port", "1", "--port", "2"]).is_err());
+    assert!(p(&["dashboard", "--port=1", "--port=2"]).is_err());
+    assert!(p(&["logs", "sonarr", "--tail", "1", "--tail", "2"]).is_err());
+    assert!(p(&["backup", "--verify", "a", "--verify", "b"]).is_err());
+}
+
+#[test]
+fn double_dash_and_tail_bounds() {
+    // `--` makes dash-named positionals possible.
+    assert_eq!(
+        p(&["restore", "--", "-backup.tgz"]).unwrap(),
+        Command::Restore { file: "-backup.tgz".into(), yes: false }
+    );
+    assert_eq!(
+        p(&["restore", "--yes", "--", "-backup.tgz"]).unwrap(),
+        Command::Restore { file: "-backup.tgz".into(), yes: true }
+    );
+    assert_eq!(
+        p(&["start", "--", "-weird-service"]).unwrap(),
+        Command::Start { services: vec!["-weird-service".into()] }
+    );
+    assert_eq!(
+        p(&["logs", "--", "-weird"]).unwrap(),
+        Command::Logs { service: "-weird".into(), follow: true, tail: None }
+    );
+    assert!(p(&["restore", "--", "a", "b"]).is_err());
+    // Tail bounds: 1..=10000.
+    assert!(p(&["logs", "sonarr", "--tail", "0"]).is_err());
+    assert!(p(&["logs", "sonarr", "--tail", "10001"]).is_err());
+    assert!(p(&["logs", "sonarr", "--tail", "999999999"]).is_err());
+    assert_eq!(
+        p(&["logs", "sonarr", "--tail", "10000"]).unwrap(),
+        Command::Logs { service: "sonarr".into(), follow: true, tail: Some(10000) }
+    );
+    assert_eq!(MAX_LOG_TAIL, 10_000);
+}
+
+#[test]
+fn completions_cover_flags() {
+    let bash = completion_script(Shell::Bash);
+    // logs case must be reachable (not shadowed by the service case)
+    // and offer its flags.
+    assert!(bash.contains("--follow --no-follow --tail"), "{bash}");
+    assert!(bash.contains("--yes --media"), "{bash}");
+    let fish = completion_script(Shell::Fish);
+    assert!(fish.contains("destroy' -l media"), "{fish}");
+    let zsh = completion_script(Shell::Zsh);
+    assert!(zsh.contains("--json"), "{zsh}");
+    assert!(zsh.contains("--tail"), "{zsh}");
+}

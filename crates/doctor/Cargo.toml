@@ -7,6 +7,8 @@ description = "Nyams Rust doctor: std-only health checks, real API probes, fix p
 license = "MIT"
 
 [dependencies]
+# Single source for known .env keys (schema table); zero-dep itself.
+nyams-config = { path = "../config" }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

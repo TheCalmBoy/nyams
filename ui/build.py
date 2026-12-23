@@ -33,6 +33,18 @@ for placeholder in ["{{NONCE}}", "{{CSRF}}"]:
                  "the page is broken (CSP-blocked scripts / no CSRF token)")
 if "const CSRF = '{{CSRF}}';" not in html:
     sys.exit("build: CSRF token declaration missing from dist/index.html")
+# Every inline script must carry the nonce placeholder, including
+# the theme script in index.html: one un-nonced script is CSP-blocked
+# in the browser and silently never runs.
+import re
+for tag in re.findall(r"<script[^>]*>", html):
+    if tag != '<script nonce="{{NONCE}}">':
+        sys.exit(f"build: script tag without nonce placeholder: {tag!r}")
+# No demo/personal data in the shipped page, ever: a broken API must
+# render an honest error, not somebody's filesystem layout.
+for banned in ["/mnt/disk1", "pedram", "const DEMO"]:
+    if banned in html:
+        sys.exit(f"build: banned demo/personal string in dist/index.html: {banned!r}")
 
 (p / "dist").mkdir(exist_ok=True)
 (p / "dist/index.html").write_text(html)

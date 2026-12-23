@@ -6,10 +6,14 @@
 //! assign := ws* ("export" ws+)? KEY ws* '=' ws* value
 //! value  := '"' dq '"' | "'" sq "'" | unquoted
 //! ```
-//! Double-quoted: `\"` `\\` escapes, `$$` unescapes to `$` (compose compat).
-//! Single-quoted: fully literal (escape hatch for passwords containing `$$`).
-//! Unquoted: trimmed; ` #` starts an inline comment. `${...}` is an error
-//! everywhere — no interpolation, ever.
+//! Double-quoted: `\"` `\\` `\$` escapes, `$$` unescapes to `$`. This is
+//! the only form the writer emits (it doubles every `$`), so it is the
+//! only form where `$$` is an escape. Single-quoted and unquoted values
+//! are literal: a hand-written legacy `pa$$word` stays `pa$$word`
+//! (Python's loader collapsed it, silently changing the password).
+//! Single-quoted is also the escape hatch for a literal `${...}`.
+//! Unquoted: trimmed; ` #` starts an inline comment. Unescaped `${...}`
+//! outside single quotes is an error — no interpolation, ever.
 
 use std::fmt;
 use std::fs;
@@ -33,6 +37,8 @@ pub struct ParseOutcome {
     /// Filled by the config layer for unknown keys; parser fills comments.
     pub preserved: Vec<String>,
     pub errors: Vec<String>,
+    /// Non-fatal problems (duplicate key: last wins, as in Python).
+    pub warnings: Vec<String>,
 }
 
 fn valid_key(k: &str) -> bool {
@@ -67,10 +73,11 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
             out.preserved.push(line.to_string());
             continue;
         }
-        let body = trimmed
-            .strip_prefix("export ")
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
+        // `export KEY=...` and legacy `export<TAB>KEY=...`.
+        let body = match trimmed.strip_prefix("export") {
+            Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+            _ => trimmed,
+        };
         let Some(eq) = body.find('=') else {
             out.errors
                 .push(format!("{source}:{lineno}: expected KEY=value"));
@@ -82,18 +89,18 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
                 .push(format!("{source}:{lineno}: invalid key {key:?}"));
             continue;
         }
-        if let Some((_, first)) = seen.iter().find(|(k, _)| *k == key) {
-            out.errors.push(format!(
-                "{source}:{lineno}: duplicate key {key} (first set on line {first})"
-            ));
-            continue;
+        // Duplicate keys: last wins (Python dotenv semantics), with a
+        // warning — a legacy .env with a repeated key must not brick
+        // every command.
+        let duplicate_of = seen.iter().find(|(k, _)| *k == key).map(|(_, first)| *first);
+        if duplicate_of.is_none() {
+            seen.push((key, lineno));
         }
-        seen.push((key, lineno));
 
         let raw_value = body[eq + 1..].trim_start();
         match parse_value(raw_value) {
-            Ok(value) => {
-                if value.contains("${") {
+            Ok((value, literal_brace_ok)) => {
+                if !literal_brace_ok && value.contains("${") {
                     out.errors.push(format!(
                         "{source}:{lineno}:{key}: '${{...}}' interpolation is not supported; \
                          single-quote the value for a literal"
@@ -105,6 +112,17 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
                         "{source}:{lineno}:{key}: control characters are not allowed"
                     ));
                     continue;
+                }
+                if let Some(first) = duplicate_of {
+                    out.warnings.push(format!(
+                        "{source}:{lineno}: duplicate key {key} (first set on line {first}); \
+                         last value wins"
+                    ));
+                    if let Some(prev) = out.entries.iter_mut().find(|e| e.key == key) {
+                        prev.value = value;
+                        prev.line = lineno;
+                        continue;
+                    }
                 }
                 out.entries.push(Entry {
                     key: key.to_string(),
@@ -118,37 +136,51 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
     out
 }
 
-fn parse_value(raw: &str) -> Result<String, String> {
+/// Returns (value, literal `${` allowed). `${` is literal only where
+/// the author clearly meant it literally: single-quoted, or escaped as
+/// `$${` in double quotes (what the writer emits for a `${` value that
+/// also contains a single quote).
+fn parse_value(raw: &str) -> Result<(String, bool), String> {
     if let Some(rest) = raw.strip_prefix('\'') {
-        // Single-quoted: literal until closing quote.
+        // Single-quoted: fully literal until closing quote.
         let Some(end) = rest.find('\'') else {
             return Err("unterminated single-quoted value".into());
         };
         check_trailing(&rest[end + 1..])?;
-        return Ok(rest[..end].to_string());
+        return Ok((rest[..end].to_string(), true));
     }
     if let Some(rest) = raw.strip_prefix('"') {
         let mut value = String::with_capacity(rest.len());
-        let mut chars = rest.char_indices();
+        let mut chars = rest.char_indices().peekable();
+        // True while every `${` in `value` so far came from `$${`/`\${`.
+        let mut brace_escaped = true;
         while let Some((i, c)) = chars.next() {
             match c {
                 '"' => {
                     check_trailing(&rest[i + 1..])?;
-                    return Ok(value);
+                    return Ok((value, brace_escaped));
                 }
                 '\\' => match chars.next() {
                     Some((_, '"')) => value.push('"'),
                     Some((_, '\\')) => value.push('\\'),
+                    Some((_, '$')) => value.push('$'),
                     Some((_, other)) => {
-                        return Err(format!("unsupported escape \\{other} in double-quoted value"))
+                        return Err(format!(
+                            "unsupported escape \\{other} in double-quoted value; \
+                             single-quote the value for a literal"
+                        ))
                     }
                     None => return Err("unterminated double-quoted value".into()),
                 },
                 '$' => {
-                    // $$ -> $ (podman-compose compat); lone $ stays literal.
-                    let mut peek = chars.clone();
-                    if matches!(peek.next(), Some((_, '$'))) {
-                        chars = peek;
+                    // $$ -> $ (the writer doubles every $; podman-compose
+                    // does the same collapse). A lone $ stays literal, and
+                    // a lone ${ is interpolation syntax: flag it so the
+                    // caller rejects it instead of guessing.
+                    if matches!(chars.peek(), Some((_, '$'))) {
+                        chars.next();
+                    } else if matches!(chars.peek(), Some((_, '{'))) {
+                        brace_escaped = false;
                     }
                     value.push('$');
                 }
@@ -157,7 +189,8 @@ fn parse_value(raw: &str) -> Result<String, String> {
         }
         return Err("unterminated double-quoted value".into());
     }
-    // Unquoted: inline comment starts at whitespace + '#'.
+    // Unquoted: literal (no $$ collapse — see module docs); inline
+    // comment starts at whitespace + '#'.
     let mut end = raw.len();
     let bytes = raw.as_bytes();
     for i in 0..bytes.len() {
@@ -166,7 +199,7 @@ fn parse_value(raw: &str) -> Result<String, String> {
             break;
         }
     }
-    Ok(raw[..end].trim_end().replace("$$", "$"))
+    Ok((raw[..end].trim_end().to_string(), false))
 }
 
 fn check_trailing(rest: &str) -> Result<(), String> {
@@ -178,14 +211,18 @@ fn check_trailing(rest: &str) -> Result<(), String> {
     }
 }
 
-/// Quote a value for rendering. Double-quoted, `$` doubled for compose.
-/// Rejects `${` and control characters (unrepresentable safely).
+/// Quote a value for rendering. Normally double-quoted with `$`
+/// doubled (compose + our parser collapse `$$` back to `$`). A value
+/// containing `${` is single-quoted literal when it has no single
+/// quote; with both, double-quoting still round-trips because the
+/// doubled `$` makes the `${` escaped, which the parser accepts.
+/// Only control characters are unrepresentable.
 pub fn quote_value(value: &str) -> Result<String, String> {
     if value.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
         return Err("values may not contain control characters or newlines".into());
     }
-    if value.contains("${") {
-        return Err("values may not contain '${...}'".into());
+    if value.contains("${") && !value.contains('\'') {
+        return Ok(format!("'{value}'"));
     }
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -204,17 +241,23 @@ pub fn quote_value(value: &str) -> Result<String, String> {
 /// Atomic write: same-dir temp (O_EXCL, 0600) -> fsync -> rename -> dir fsync.
 /// Refuses to follow a symlinked target. No-op if content is unchanged.
 pub fn atomic_write(path: &Path, content: &str) -> io::Result<bool> {
-    if let Ok(existing) = fs::read_to_string(path) {
-        if existing == content {
-            return Ok(false);
-        }
-    }
+    // Symlink refusal first: the same-content check must not follow a
+    // planted symlink and report success for a file we refuse to write.
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("refusing to write through symlinked file: {}", path.display()),
             ));
+        }
+        // No-op if unchanged; only read when sizes already match, so a
+        // huge existing file is never slurped just to compare.
+        if meta.is_file() && meta.len() == content.len() as u64 {
+            if let Ok(existing) = fs::read_to_string(path) {
+                if existing == content {
+                    return Ok(false);
+                }
+            }
         }
     }
     let parent = path.parent().unwrap_or(Path::new("."));

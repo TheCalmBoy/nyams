@@ -1,6 +1,6 @@
 # CODEMAP — nyams Rust workspace
 
-Map of the Rust rewrite (workspace version `0.2.0`, edition 2021, MIT).
+Map of the Rust rewrite (workspace version `0.2.1`, edition 2021, MIT).
 The Python implementation (`src/nyams/`, `tests/*.py`, `pyproject.toml`)
 still sits in the tree during the port; it is reference/parity source,
 not part of the Rust build. Read this file before touching a crate;
@@ -405,7 +405,7 @@ that `app.js` reads for POSTs. Login page stays
   users install. At map time `.github/workflows/ci.yml` +
   `arch-package.yml` and `packaging/arch/PKGBUILD` still build the
   Python 0.1.3 wheel — replacing them with the Rust binary
-  (workspace 0.2.0) is pending integration work; don't ship a local
+  (workspace 0.2.1) is pending integration work; don't ship a local
   binary as a release.
 - Stray per-crate `Cargo.lock` files and dashboard run artifacts
   (`crates/dashboard/{cookies,pid,server.log}`) are squad leftovers,

@@ -20,10 +20,11 @@ pub fn render_text(outcomes: &[Outcome], verbose: bool) -> String {
     let count = |st: Status| outcomes.iter().filter(|o| o.status == st).count();
     let _ = writeln!(
         s,
-        "Doctor: {} FAIL, {} WARN, {} PASS",
+        "Doctor: {} FAIL, {} WARN, {} PASS, {} SKIP",
         count(Status::Fail),
         count(Status::Warn),
-        count(Status::Pass)
+        count(Status::Pass),
+        count(Status::Skip)
     );
     s
 }

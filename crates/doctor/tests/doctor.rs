@@ -1,9 +1,12 @@
-use nyams_doctor::doctor::api::{arr_outcome, http_get, qbit_outcome, HttpResponse, ARR, QBIT_WEBUI_PORT};
-use nyams_doctor::doctor::config::{compose_drift, env_lint, parse_env};
+use nyams_doctor::doctor::api::{
+    arr_outcome, http_get, qbit_outcome, qbit_outcome_for, qbit_target, HttpResponse, ARR,
+    QBIT_WEBUI_PORT,
+};
+use nyams_doctor::doctor::config::{compose_drift, env_lint, known_keys, parse_env};
 use nyams_doctor::doctor::containers::states;
 use nyams_doctor::doctor::host::{disk_outcome, parse_df};
 use nyams_doctor::doctor::render::{render_json, render_text};
-use nyams_doctor::doctor::wiring::{expected_qbit_host, wiring_outcome};
+use nyams_doctor::doctor::wiring::{expected_qbit_host, qbit_host_for_arr, wiring_outcome, wiring_outcome_for};
 use nyams_doctor::doctor::{exit_code, Ctx, Status};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -59,7 +62,7 @@ fn arr_identity_and_401() {
     let sonarr = &ARR[0];
     let wrong = arr_outcome(sonarr, Some(HttpResponse { status: 200, body: "{\"appName\":\"Radarr\"}".into() }));
     assert_eq!(wrong.status, Status::Fail);
-    assert!(wrong.detail.contains("port 8989 is Radarr"));
+    assert!(wrong.detail.contains("127.0.0.1:8989 is Radarr"), "{}", wrong.detail);
     let unauth = arr_outcome(sonarr, Some(HttpResponse { status: 401, body: String::new() }));
     assert_eq!(unauth.status, Status::Fail);
     assert!(unauth.detail.contains("API key mismatch"));
@@ -171,4 +174,278 @@ fn hostile_inputs_no_panic() {
     let _ = compose_drift(&ctx("\u{0}==", "\u{1f600}:\n- \"999999999999999999999\"\n", ""));
     let _ = states(&ctx("", "", "\t\t\t\n\x00garbage"));
     let _ = env_lint(&ctx("=v\n===\nNYAMS_ADMIN_PASSWORD=\n", "", ""));
+}
+
+// Healthcheck `curl --max-time "5"` is not a bare port: port findings
+// are scanned only inside ports: sections. A real bare port still warns.
+#[test]
+fn healthcheck_bare_digit_no_warn_real_bare_port_warns() {
+    let compose = "services:\n  sonarr:\n    ports:\n      - \"127.0.0.1:8989:8989\"\n    healthcheck:\n      test:\n        - \"CMD\"\n        - \"curl\"\n        - \"-fsS\"\n        - \"--max-time\"\n        - \"5\"\n        - \"http://127.0.0.1:8989/ping\"\n      interval: 30s\n";
+    let out = compose_drift(&ctx("WATCHTOWER_ENABLED=false\n", compose, ""));
+    assert!(out.iter().all(|o| o.status == Status::Pass), "{out:?}");
+    assert!(!has(&out, "compose.loopback_bypass", Status::Warn));
+
+    // Healthcheck before ports, and a bare port after it: still caught.
+    let compose = "services:\n  custom:\n    healthcheck:\n      test:\n        - \"5\"\n    ports:\n      - \"8080\"\n";
+    let out = compose_drift(&ctx("", compose, ""));
+    let bypass: Vec<_> = out.iter().filter(|o| o.id == "compose.loopback_bypass").collect();
+    assert_eq!(bypass.len(), 1, "{out:?}");
+    assert!(bypass[0].detail.contains("8080"), "{}", bypass[0].detail);
+
+    // Inline ports form is scanned too.
+    let compose = "services:\n  custom:\n    ports: [\"9090\"]\n";
+    let out = compose_drift(&ctx("", compose, ""));
+    assert!(has(&out, "compose.loopback_bypass", Status::Warn), "{out:?}");
+}
+
+// Legacy/external keys + autostart are known (schema single source),
+// not env.unknown typos.
+#[test]
+fn legacy_keys_not_unknown() {
+    let env = "NYAMS_ADMIN_PASSWORD=long-enough-password\n\
+        BAZARR_EXTERNAL_URL=http://127.0.0.1:6767\n\
+        EXTERNAL_PROWLARR_URL=http://127.0.0.1:9696\n\
+        FLARESOLVERR_EXTERNAL_URL=http://127.0.0.1:8191\n\
+        FLARESOLVERR_MODE=external\n\
+        LIDARR_EXTERNAL_URL=http://127.0.0.1:8686\n\
+        LIDARR_PROWLARR_URL=http://127.0.0.1:8686\n\
+        MEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:8096\n\
+        MEDIA_SERVER_MODE=external\n\
+        PODMAN_SOCK=/run/user/1000/podman/podman.sock\n\
+        PORT_FORWARDING=true\n\
+        RADARR_EXTERNAL_URL=http://127.0.0.1:7878\n\
+        RADARR_PROWLARR_URL=http://127.0.0.1:7878\n\
+        SABNZBD_EXTERNAL_URL=http://127.0.0.1:8080\n\
+        SABNZBD_MODE=external\n\
+        SILO_SECRET_KEY=x\n\
+        SONARR_EXTERNAL_URL=http://127.0.0.1:8989\n\
+        SONARR_PROWLARR_URL=http://127.0.0.1:8989\n\
+        VPN_PASSWORD=x\nVPN_PORT_FORWARDING=true\n\
+        VPN_PORT_FORWARDING_PROVIDER=airvpn\nVPN_SERVICE=airvpn\n\
+        VPN_TYPE=wireguard\nVPN_USER=x\n\
+        NYAMS_DASHBOARD_AUTOSTART=true\nNYAMS_ADMIN_USERNAME=admin\n";
+    let out = env_lint(&ctx(env, "", ""));
+    assert!(!has(&out, "env.unknown", Status::Warn), "{out:?}");
+    for key in ["NYAMS_DASHBOARD_AUTOSTART", "WATCHTOWER_OPT_IN", "SILO_SECRET_KEY"] {
+        assert!(known_keys().contains(&key), "{key} missing from known_keys");
+    }
+    // A real typo still warns, suffix heuristics gone.
+    let out = env_lint(&ctx("NYAMS_ADMIN_PASSWORD=long-enough-password\nSONAR_ENABLED=true\n", "", ""));
+    assert!(has(&out, "env.unknown", Status::Warn), "{out:?}");
+}
+
+// qBit target derivation matches reconcile: external this-machine is
+// 8080 (not local-container 8081), local is 8081, other machine as
+// entered, disabled/missing-URL handled without guessing.
+#[test]
+fn qbit_target_external_local_and_other_machine() {
+    // External this-machine (the user's shape).
+    let c = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n",
+        "",
+        "",
+    );
+    let target = qbit_target(&c).unwrap().expect("enabled");
+    assert_eq!(target.port, 8080);
+    assert_eq!(target.probe_authority(), "127.0.0.1:8080");
+    assert!(target.this_machine && target.external && !target.use_ssl);
+    assert_eq!(qbit_host_for_arr(&target, "nyams"), "host.containers.internal");
+    assert_eq!(qbit_host_for_arr(&target, "host"), "127.0.0.1");
+    let wiring = wiring_outcome_for("sonarr", &qbit_host_for_arr(&target, "nyams"), target.port, Some("200"));
+    assert!(wiring.detail.contains("host.containers.internal:8080"), "{}", wiring.detail);
+    assert!(!wiring.detail.contains("8081"), "{}", wiring.detail);
+    let down = qbit_outcome_for(None, &target);
+    assert!(down.detail.contains("127.0.0.1:8080"), "{}", down.detail);
+    assert!(!down.detail.contains("8081"), "{}", down.detail);
+
+    // Local container default.
+    let target = qbit_target(&ctx("", "", "")).unwrap().expect("enabled");
+    assert_eq!(target.port, QBIT_WEBUI_PORT);
+    assert_eq!(target.probe_authority(), "127.0.0.1:8081");
+    assert_eq!(qbit_host_for_arr(&target, "nyams"), "host.containers.internal");
+    assert_eq!(qbit_host_for_arr(&target, "host"), "127.0.0.1");
+
+    // External other machine, https + urlBase: as entered either way.
+    let c = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=https://nas.local/qbit\n",
+        "",
+        "",
+    );
+    let target = qbit_target(&c).unwrap().expect("enabled");
+    assert_eq!(target.port, 443);
+    assert!(target.use_ssl && !target.this_machine);
+    assert_eq!(target.probe_authority(), "nas.local:443");
+    assert_eq!(target.version_path(), "/qbit/api/v2/app/version");
+    assert_eq!(qbit_host_for_arr(&target, "nyams"), "nas.local");
+    assert_eq!(qbit_host_for_arr(&target, "host"), "nas.local");
+
+    // Disabled and broken config never fall back to probing 8081.
+    assert_eq!(
+        qbit_target(&ctx("QBITTORRENT_ENABLED=false\n", "", "")).unwrap(),
+        None
+    );
+    assert!(qbit_target(&ctx("QBITTORRENT_MODE=external\n", "", "")).is_err());
+    assert!(qbit_target(&ctx("QBITTORRENT_MODE=banana\n", "", "")).is_err());
+    assert!(qbit_target(&ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=ftp://x\n",
+        "",
+        ""
+    ))
+    .is_err());
+}
+
+// Watchtower: legacy enabled warns, deliberate opt-in does not.
+#[test]
+fn watchtower_drift_opt_in() {
+    let compose = "services:\n  sonarr:\n    ports:\n      - \"127.0.0.1:8989:8989\"\n";
+    let out = compose_drift(&ctx("WATCHTOWER_ENABLED=true\n", compose, ""));
+    assert!(has(&out, "compose.watchtower", Status::Warn), "{out:?}");
+    let out = compose_drift(&ctx(
+        "WATCHTOWER_ENABLED=true\nWATCHTOWER_OPT_IN=true\n",
+        compose,
+        "",
+    ));
+    assert!(!has(&out, "compose.watchtower", Status::Warn), "{out:?}");
+    assert!(out.iter().all(|o| o.status == Status::Pass), "{out:?}");
+}
+
+// --- P0 #12: doctor must not FAIL a correct default install ---
+
+#[test]
+fn lidarr_disabled_no_fail_and_external_probed_at_external_url() {
+    use nyams_doctor::doctor::api::{arr_services, arr_target, ArrTarget};
+    // Default env: Lidarr disabled -> SKIP, never FAIL.
+    let out = arr_services(&ctx(
+        "SONARR_ENABLED=false\nRADARR_ENABLED=false\nPROWLARR_ENABLED=false\n",
+        "",
+        "",
+    ));
+    assert!(has(&out, "api.lidarr", Status::Skip), "{out:?}");
+    assert!(out.iter().all(|o| o.status != Status::Fail), "{out:?}");
+    // External Sonarr: target is the external URL, not local 8989.
+    let c = ctx(
+        "SONARR_MODE=external\nSONARR_EXTERNAL_URL=http://nas.local:18989/sonarr\n",
+        "",
+        "",
+    );
+    assert_eq!(
+        arr_target(&c, &ARR[0]),
+        ArrTarget::External {
+            host: "nas.local".into(),
+            port: 18989,
+            use_ssl: false,
+            url_base: "sonarr".into(),
+        }
+    );
+    // External without URL: broken config FAILs, no guessed probe.
+    let out = arr_services(&ctx(
+        "SONARR_MODE=external\nRADARR_ENABLED=false\nPROWLARR_ENABLED=false\n",
+        "",
+        "",
+    ));
+    assert!(has(&out, "api.sonarr", Status::Fail), "{out:?}");
+}
+
+#[test]
+fn port_collision_is_protocol_and_host_aware() {
+    // qBit 6881 tcp+udp on loopback: correct, no collision.
+    let compose = "services:\n  qbittorrent:\n    ports:\n      - \"127.0.0.1:6881:6881/tcp\"\n      - \"127.0.0.1:6881:6881/udp\"\n      - \"127.0.0.1:8081:8081\"\n";
+    let out = compose_drift(&ctx("WATCHTOWER_ENABLED=false\n", compose, ""));
+    assert!(!has(&out, "compose.port_collision", Status::Fail), "{out:?}");
+    // Same port+proto on two specific IPs: can coexist.
+    let compose = "services:\n  a:\n    ports:\n      - \"127.0.0.1:9000:9000\"\n  b:\n    ports:\n      - \"192.168.1.5:9000:9000\"\n";
+    let out = compose_drift(&ctx("", compose, ""));
+    assert!(!has(&out, "compose.port_collision", Status::Fail), "{out:?}");
+    // Wildcard overlaps loopback, same proto: collision.
+    let compose = "services:\n  a:\n    ports:\n      - \"9000:9000\"\n  b:\n    ports:\n      - \"127.0.0.1:9000:9000/tcp\"\n";
+    let out = compose_drift(&ctx("", compose, ""));
+    assert!(has(&out, "compose.port_collision", Status::Fail), "{out:?}");
+}
+
+#[test]
+fn containers_enabled_local_and_custom_only() {
+    use nyams_doctor::doctor::containers::expected_services;
+    let env = "MEDIA_SERVICE=plex\nSEERR_ENABLED=true\nUNPACKERR_ENABLED=true\n\
+               RECYCLARR_ENABLED=true\nCUSTOM_SERVICES_DISABLED=disabled-custom\n";
+    let compose = "services:\n  plex:\n    image: x\n  my-custom:\n    image: y\n  disabled-custom:\n    image: z\n";
+    let expected = expected_services(&ctx(env, compose, ""));
+    for name in ["plex", "qbittorrent", "seerr", "unpackerr", "recyclarr", "my-custom"] {
+        assert!(expected.iter().any(|n| n == name), "{name} missing from {expected:?}");
+    }
+    for name in ["jellyfin", "lidarr", "disabled-custom"] {
+        assert!(!expected.iter().any(|n| n == name), "{name} unexpected in {expected:?}");
+    }
+    // Disabled leftover container: SKIP, not FAIL. Enabled qBit down: FAIL.
+    let ps = "lidarr\texited\tnyams\t\nqbittorrent\texited\tnyams\t\n";
+    let out = states(&ctx("", "", ps));
+    assert!(has(&out, "container.lidarr", Status::Skip), "{out:?}");
+    assert!(has(&out, "container.qbittorrent", Status::Fail), "{out:?}");
+    // External service needs no container.
+    let out = states(&ctx("SONARR_MODE=external\n", "", "\n"));
+    assert!(!has(&out, "container.sonarr", Status::Fail), "{out:?}");
+}
+
+#[test]
+fn dashboard_identity_and_uid_gid_and_disk_external() {
+    use nyams_doctor::doctor::api::dashboard_outcome;
+    use nyams_doctor::doctor::host::{disks, uid_match_outcome};
+    let squatter = dashboard_outcome(
+        8765,
+        Some(HttpResponse { status: 200, body: "<html>some other app</html>".into() }),
+    );
+    assert_eq!(squatter.status, Status::Fail);
+    let real = dashboard_outcome(
+        8765,
+        Some(HttpResponse {
+            status: 200,
+            body: "<title>NYAMS</title><input type=password name=password>".into(),
+        }),
+    );
+    assert_eq!(real.status, Status::Pass);
+
+    let c = ctx("PUID=1001\nPGID=1000\n", "", "");
+    assert_eq!(uid_match_outcome(&c, Some((1000, 1000)))[0].status, Status::Warn);
+    assert_eq!(uid_match_outcome(&c, Some((1001, 1000)))[0].status, Status::Pass);
+    let c = ctx("PUID=0\n", "", "");
+    assert_eq!(uid_match_outcome(&c, Some((1000, 1000)))[0].status, Status::Fail);
+    let c = ctx("PUID=abc\n", "", "");
+    assert_eq!(uid_match_outcome(&c, Some((1000, 1000)))[0].status, Status::Fail);
+
+    // External media + remote qBit path: skipped, never statted.
+    let c = ctx(
+        "MEDIA_SERVER_MODE=external\nMEDIA_DIRECTORY=/nonexistent-media-xyz\n\
+         QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_REMOTE_PATH=/remote/xyz\n",
+        "",
+        "",
+    );
+    let out = disks(&c);
+    assert!(has(&out, "disk.media", Status::Skip), "{out:?}");
+    assert!(has(&out, "disk.downloads", Status::Skip), "{out:?}");
+    assert!(
+        !out.iter().any(|o| o.id == "disk.media" && o.status == Status::Fail),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn fix_text_never_names_nonexistent_commands() {
+    use nyams_doctor::doctor::wiring::wiring_outcome_body;
+    let outcomes = vec![
+        arr_outcome(&ARR[0], Some(HttpResponse { status: 401, body: String::new() })),
+        wiring_outcome("sonarr", "127.0.0.1", None),
+        wiring_outcome_body("sonarr", "127.0.0.1", 8081, Some(("403", ""))),
+        wiring_outcome_body("sonarr", "127.0.0.1", 8081, Some(("200", "<html>nope</html>"))),
+    ];
+    for o in &outcomes {
+        let fix = o.fix.clone().unwrap_or_default();
+        assert!(!fix.contains("nyams reconcile"), "{fix}");
+        assert!(!fix.contains("--verbose"), "{fix}");
+    }
+    // Wiring identity: 403 warns, foreign 200 fails, version passes.
+    assert_eq!(outcomes[2].status, Status::Warn);
+    assert_eq!(outcomes[3].status, Status::Fail);
+    assert_eq!(
+        wiring_outcome_body("sonarr", "127.0.0.1", 8081, Some(("200", "v5.0.0"))).status,
+        Status::Pass
+    );
 }

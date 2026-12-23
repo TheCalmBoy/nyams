@@ -83,7 +83,7 @@ jobs:
           # cargo test --locked --release --workspace.
           runuser -u builder -- env SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" bash -c 'cd /tmp/build && makepkg --nodeps --noconfirm --cleanbuild'
           cd /tmp/build
-          # Exact asset name for this release (0.2.0-1, x86_64): a
+          # Exact asset name for this release (0.2.1-1, x86_64): a
           # version/arch drift must fail here, not publish a surprise.
           asset="nyams-$version-1-x86_64.pkg.tar.zst"
           test -f "$asset" || { echo "expected asset $asset, found:"; ls -l nyams-*.pkg.tar.zst; exit 1; }

@@ -1,22 +1,18 @@
 use super::{Ctx, Outcome, Section};
-use std::collections::BTreeSet;
 
 const S: Section = Section::Config;
 
-pub const KNOWN_KEYS: &[&str] = &[
-    "MEDIA_DIRECTORY", "INSTALL_DIRECTORY", "PUID", "PGID", "TZ",
-    "NYAMS_ADMIN_PASSWORD", "NYAMS_ADMIN_USERNAME", "NYAMS_DASHBOARD_PORT",
-    "NYAMS_DASHBOARD_HOST", "MEDIA_SERVICE", "WATCHTOWER_ENABLED",
-    "SEERR_ENABLED", "FLARESOLVERR_ENABLED", "UNPACKERR_ENABLED",
-    "RECYCLARR_ENABLED", "PROWLARR_MODE", "PROWLARR_ENABLED",
-    "SONARR_MODE", "RADARR_MODE", "LIDARR_MODE", "BAZARR_MODE",
-    "QBITTORRENT_MODE", "QBITTORRENT_EXTERNAL_URL",
-    "QBITTORRENT_EXTERNAL_USERNAME", "QBITTORRENT_EXTERNAL_PASSWORD",
-    "QBITTORRENT_EXTERNAL_REMOTE_PATH", "QBITTORRENT_EXTERNAL_LOCAL_PATH",
-    "USE_VPN", "USE_PROWLARR_VPN", "VPN_PROVIDER", "WIREGUARD_PRIVATE_KEY",
-    "SONARR_API_KEY", "RADARR_API_KEY", "LIDARR_API_KEY",
-    "PROWLARR_API_KEY", "BAZARR_API_KEY", "CUSTOM_SERVICES_DISABLED",
-];
+/// Every known `.env` key, from the config crate's schema table (the
+/// single source that also drives parse/render) plus its extra known
+/// keys (`NYAMS_ADMIN_USERNAME`, `NYAMS_DASHBOARD_AUTOSTART`). Doctor
+/// used to keep a hand-copied list here; it went stale and flagged
+/// legitimate legacy/external keys as typos. Never reintroduce a
+/// local copy.
+pub fn known_keys() -> Vec<&'static str> {
+    let mut keys = nyams_config::Config::KNOWN_KEYS.to_vec();
+    keys.extend_from_slice(nyams_config::EXTRA_KNOWN_KEYS);
+    keys
+}
 
 /// Parse .env text -> (map, duplicate keys). No interpolation, no
 /// `$$` rewriting: the value written is the value used.
@@ -58,11 +54,14 @@ pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
             "remove the duplicate line from ~/.config/nyams/.env",
         ));
     }
+    // Exact schema membership only: suffix heuristics (_ENABLED,
+    // _API_KEY) masked real typos and are unnecessary now that the
+    // list comes from the schema itself.
     let unknown: Vec<&str> = ctx
         .env
         .keys()
         .map(String::as_str)
-        .filter(|k| !KNOWN_KEYS.contains(k) && !k.ends_with("_ENABLED") && !k.ends_with("_API_KEY"))
+        .filter(|k| !nyams_config::is_known_key(k))
         .collect();
     if !unknown.is_empty() {
         out.push(Outcome::warn(
@@ -130,12 +129,24 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
         )];
     }
     let mut current_service = String::new();
-    let mut published: Vec<(String, String)> = Vec::new(); // (host_port, service)
+    let mut published: Vec<Published> = Vec::new();
+    // Port findings are scanned ONLY inside a `ports:` section. A bare
+    // quoted digit anywhere else is not a port — every generated
+    // healthcheck has `curl --max-time "5"` as a list item, which the
+    // old whole-file scan reported as a loopback bypass on every
+    // correct install.
+    let mut in_ports = false;
+    let mut ports_indent = 0usize;
     for line in raw.lines() {
         let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
         // Service headers: two-space indent "name:" under services:
         if line.starts_with("  ") && !line.starts_with("    ") && t.ends_with(':') {
             current_service = t.trim_end_matches(':').to_string();
+            in_ports = false;
         }
         if t == "network_mode: host" || t == "network_mode: \"host\"" {
             out.push(Outcome::warn(
@@ -145,59 +156,65 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
                 "re-save setup in dashboard to regenerate bridge compose, then nyams restart",
             ));
         }
-        if t.contains("0.0.0.0:") {
-            out.push(Outcome::warn(
-                "compose.lanport",
-                S,
-                format!("{current_service} publishes on 0.0.0.0 (LAN): {t}"),
-                "bind 127.0.0.1 unless LAN access is deliberate",
-            ));
+        if let Some(rest) = t.strip_prefix("ports:") {
+            let rest = rest.trim();
+            if rest.is_empty() || rest.starts_with('[') {
+                in_ports = true;
+                ports_indent = indent;
+                // Inline form: ports: ["8080", "127.0.0.1:9000:9000"]
+                if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                    for item in inner.split(',') {
+                        check_port_item(item.trim(), &current_service, &mut out, &mut published);
+                    }
+                    in_ports = false;
+                }
+                continue;
+            }
         }
-        // Custom-service loopback bypass: bare "8080" port, no host_ip.
-        if t.starts_with("- \"") && t.ends_with('"') {
-            let inner = &t[3..t.len() - 1];
-            if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
-                out.push(Outcome::warn(
-                    "compose.loopback_bypass",
+        if in_ports {
+            let is_item = t == "-" || t.starts_with("- ");
+            // A sibling/parent key ends the section; list items may
+            // sit at the same indent as the `ports:` key itself.
+            if !is_item && indent <= ports_indent {
+                in_ports = false;
+            } else if is_item {
+                check_port_item(
+                    t.strip_prefix("- ").unwrap_or("").trim(),
+                    &current_service,
+                    &mut out,
+                    &mut published,
+                );
+            }
+        }
+    }
+    // Collision = same host port AND same protocol on overlapping
+    // host IPs. qBittorrent 6881/tcp + 6881/udp is correct, not a
+    // collision; 127.0.0.1:9000 + 192.168.1.5:9000 can coexist, but a
+    // wildcard bind overlaps every specific bind of that port/proto.
+    for (i, a) in published.iter().enumerate() {
+        for b in &published[i + 1..] {
+            if a.port == b.port && a.proto == b.proto && ips_overlap(&a.host_ip, &b.host_ip) {
+                out.push(Outcome::fail(
+                    "compose.port_collision",
                     S,
-                    format!("{current_service} bare port \"{inner}\" binds 0.0.0.0"),
-                    "use \"127.0.0.1:PORT:PORT\" in custom services",
+                    format!(
+                        "host port {}/{} published more than once ({} and {})",
+                        a.port, a.proto, a.service, b.service
+                    ),
+                    "change one service's port in dashboard Configuration",
                 ));
             }
         }
-        // Published host port collisions.
-        if let Some(rest) = t.strip_prefix("- \"").or_else(|| t.strip_prefix("- ")) {
-            let rest = rest.trim_end_matches('"');
-            let parts: Vec<&str> = rest.split(':').collect();
-            let host_port = match parts.len() {
-                2 => Some(parts[0]),
-                3 => Some(parts[1]),
-                _ => None,
-            };
-            if let Some(p) = host_port {
-                if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
-                    published.push((p.to_string(), current_service.clone()));
-                }
-            }
-        }
     }
-    let mut seen = BTreeSet::new();
-    for (port, svc) in &published {
-        if !seen.insert(port.clone()) {
-            out.push(Outcome::fail(
-                "compose.port_collision",
-                S,
-                format!("host port {port} published more than once (incl. {svc})"),
-                "change one service's port in dashboard Configuration",
-            ));
-        }
-    }
-    if ctx.enabled("WATCHTOWER_ENABLED", false) {
+    // Legacy Watchtower (enabled, no explicit opt-in marker) warns;
+    // a deliberate opt-in does not — no permanent WARNs.
+    if ctx.enabled("WATCHTOWER_ENABLED", false) && !ctx.enabled("WATCHTOWER_OPT_IN", false) {
         out.push(Outcome::warn(
             "compose.watchtower",
             S,
-            "Watchtower enabled: holds podman socket, auto-updates labelled services",
-            "disable Watchtower in dashboard Configuration unless deliberate",
+            "Watchtower enabled without opt-in: holds podman socket, auto-updates labelled services",
+            "it is migrated off on next nyams start/save; to keep it deliberately, \
+             enable it in dashboard Configuration (sets WATCHTOWER_OPT_IN=true)",
         ));
     }
     if out.is_empty() {
@@ -206,12 +223,96 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
     out
 }
 
+/// One `ports:` list item: bare-port loopback bypass, 0.0.0.0 LAN
+/// bind, and published-host-port collection for collision detection.
+/// Only ever called for items inside a `ports:` section.
+struct Published {
+    host_ip: String, // "" = wildcard
+    port: String,
+    proto: String, // "tcp" unless /udp (or /sctp) suffix
+    service: String,
+}
+
+fn ips_overlap(a: &str, b: &str) -> bool {
+    let wild = |ip: &str| matches!(ip, "" | "0.0.0.0" | "::" | "[::]");
+    wild(a) || wild(b) || a == b
+}
+
+fn check_port_item(
+    item: &str,
+    service: &str,
+    out: &mut Vec<Outcome>,
+    published: &mut Vec<Published>,
+) {
+    let spec = item.trim().trim_matches('"').trim_matches('\'');
+    if spec.is_empty() {
+        return;
+    }
+    if spec.contains("0.0.0.0:") {
+        out.push(Outcome::warn(
+            "compose.lanport",
+            S,
+            format!("{service} publishes on 0.0.0.0 (LAN): {spec}"),
+            "bind 127.0.0.1 unless LAN access is deliberate",
+        ));
+    }
+    // Protocol suffix: "127.0.0.1:6881:6881/udp" vs ".../tcp" differ.
+    let (spec, proto) = match spec.rsplit_once('/') {
+        Some((rest, p @ ("tcp" | "udp" | "sctp"))) => (rest, p),
+        _ => (spec, "tcp"),
+    };
+    // Custom-service loopback bypass: bare "8080" (or 8080/tcp), no host_ip.
+    if !spec.is_empty() && spec.chars().all(|c| c.is_ascii_digit()) {
+        out.push(Outcome::warn(
+            "compose.loopback_bypass",
+            S,
+            format!("{service} bare port \"{spec}\" binds 0.0.0.0"),
+            "use \"127.0.0.1:PORT:PORT\" in custom services",
+        ));
+        return; // random host port: nothing deterministic to collide
+    }
+    // [ip]:host:container | ip:host:container | host:container.
+    // A host-port range (8000-8010) is recorded as-is: identical
+    // ranges collide, partial overlaps are not modelled.
+    let (host_ip, host_port) = if let Some(rest) = spec.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((ip, tail)) => {
+                let mut it = tail.split(':');
+                (format!("[{ip}]"), it.next().unwrap_or(""))
+            }
+            None => return,
+        }
+    } else {
+        let parts: Vec<&str> = spec.split(':').collect();
+        match parts.len() {
+            2 => (String::new(), parts[0]),
+            3 => (parts[0].to_string(), parts[1]),
+            _ => return,
+        }
+    };
+    if !host_port.is_empty()
+        && host_port.chars().all(|c| c.is_ascii_digit() || c == '-')
+    {
+        published.push(Published {
+            host_ip,
+            port: host_port.to_string(),
+            proto: proto.to_string(),
+            service: service.to_string(),
+        });
+    }
+}
+
 /// Downloads and media on same filesystem = hardlink imports work.
 pub fn hardlink_paths(ctx: &Ctx) -> Vec<Outcome> {
-    let (Some(media), Some(dl)) = (
-        ctx.get("MEDIA_DIRECTORY"),
-        ctx.get("QBITTORRENT_EXTERNAL_REMOTE_PATH"),
-    ) else {
+    // Only a host-visible downloads path can be compared: the local
+    // path for external qBit, never the remote machine's path.
+    let dl_owned = ctx.get("QBITTORRENT_EXTERNAL_REMOTE_PATH").map(str::to_string);
+    let dl_ref = match ctx.get("QBITTORRENT_EXTERNAL_LOCAL_PATH") {
+        Some(p) if !p.trim().is_empty() => Some(p),
+        _ if ctx.get("QBITTORRENT_MODE").is_some_and(|m| m.trim().eq_ignore_ascii_case("external")) => None,
+        _ => dl_owned.as_deref(),
+    };
+    let (Some(media), Some(dl)) = (ctx.get("MEDIA_DIRECTORY"), dl_ref) else {
         return vec![Outcome::skip("paths.hardlink", S, "media/downloads path not both configured")];
     };
     #[cfg(unix)]

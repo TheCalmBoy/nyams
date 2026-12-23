@@ -20,6 +20,9 @@
 //! - port collisions validated incl. dashboard port, before write
 //! - labels: `nyams.install-id` everywhere (destroy/remove safety),
 //!   watchtower label scoped, never gluetun/watchtower/custom
+//! - `stop_grace_period: 30s` on every service: Jellyfin/Arr flush
+//!   databases on SIGTERM and the 10s compose default SIGKILLs them
+//!   mid-write
 
 pub mod yaml;
 
@@ -109,7 +112,14 @@ impl PortSpec {
             self.host_ip.as_deref().unwrap_or("127.0.0.1")
         };
         let proto = if self.udp { "/udp" } else { "" };
-        format!("{ip}:{}:{}{proto}", self.host, self.container)
+        // IPv6 host_ip (::1, the only non-127.0.0.1 loopback custom
+        // services may use) must be bracketed or compose parses the
+        // colons as port separators.
+        if ip.contains(':') {
+            format!("[{ip}]:{}:{}{proto}", self.host, self.container)
+        } else {
+            format!("{ip}:{}:{}{proto}", self.host, self.container)
+        }
     }
 }
 
@@ -127,6 +137,12 @@ pub struct Config {
     pub media_directory: String,
     pub install_directory: String,
     pub install_id: String,
+    /// Compose project name. `nyams` for the default install (bare
+    /// container names, network `nyams` — no migration); a suffixed
+    /// `nyams-<hash>` for other installs, which also prefixes
+    /// container names and renames the network so installs cannot
+    /// collide. Derived by nyams-podman, never user input.
+    pub project_name: String,
     pub puid: u32,
     pub pgid: u32,
     pub tz: String,
@@ -147,6 +163,7 @@ pub struct Config {
     pub watchtower: bool,
     pub use_vpn: bool,
     pub use_prowlarr_vpn: bool,
+    pub use_sabnzbd_vpn: bool,
     pub vpn_has_credentials: bool,
     pub layout: Layout,
     /// Services explicitly opted into LAN publishing (0.0.0.0).
@@ -166,6 +183,7 @@ impl Default for Config {
             media_directory: "/srv/media".into(),
             install_directory: "/home/test/.config/nyams".into(),
             install_id: "test-install".into(),
+            project_name: "nyams".into(),
             puid: 1000,
             pgid: 1000,
             tz: "Europe/Berlin".into(),
@@ -185,6 +203,7 @@ impl Default for Config {
             watchtower: false,
             use_vpn: false,
             use_prowlarr_vpn: false,
+            use_sabnzbd_vpn: false,
             vpn_has_credentials: false,
             layout: Layout::Trash,
             lan_services: BTreeSet::new(),
@@ -353,6 +372,16 @@ fn validate_config(cfg: &Config) -> Result<(), Error> {
             cfg.puid, cfg.pgid
         ));
     }
+    if cfg.project_name.is_empty()
+        || cfg.project_name.len() > 48
+        || !cfg.project_name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        || !cfg
+            .project_name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return err(format!("project name {:?} is invalid", cfg.project_name));
+    }
     if cfg.dashboard_port == 0 {
         return err("dashboard port 0 would bind a random port; set a fixed port");
     }
@@ -385,6 +414,9 @@ fn validate_config(cfg: &Config) -> Result<(), Error> {
     if cfg.use_prowlarr_vpn && !cfg.use_vpn {
         return err("USE_PROWLARR_VPN requires USE_VPN");
     }
+    if cfg.use_sabnzbd_vpn && !cfg.use_vpn {
+        return err("USE_SABNZBD_VPN requires USE_VPN");
+    }
     Ok(())
 }
 
@@ -398,6 +430,9 @@ struct Service {
     healthcheck_url: Option<String>,
     depends_on_healthy: Vec<String>,
     network_mode: Option<String>,
+    /// Extra DNS names on the nyams bridge (gluetun carries its netns
+    /// tenants' names so service DNS keeps working under VPN).
+    network_aliases: Vec<String>,
     cap_add: Vec<String>,
     devices: Vec<String>,
     user: Option<String>,
@@ -414,6 +449,7 @@ impl Service {
             healthcheck_url: None,
             depends_on_healthy: Vec::new(),
             network_mode: None,
+            network_aliases: Vec::new(),
             cap_add: Vec::new(),
             devices: Vec::new(),
             user: None,
@@ -453,11 +489,12 @@ fn ids(cfg: &Config) -> (String, String) {
 // NYAMS_ADMIN_PASSWORD is the dashboard credential and is deliberately
 // never injected into any container's environment: a compromised media
 // container / `podman inspect` must not yield control of the whole stack.
-// The Python first-run init scripts read it (marker-gated, once) to set
-// each app's admin password, but this generator mounts no init scripts,
-// so nothing here consumes it. If first-run init returns, give each
-// service its own generated password (or a one-shot secret file) --
-// never the dashboard password in long-lived container env.
+// First-run provisioning (nyams crate `provision`) pre-seeds each local
+// service's own config file (Servarr config.xml ApiKey, qBittorrent.conf
+// PBKDF2 hash of the distinct QBITTORRENT_PASSWORD) before first start,
+// so no init scripts are mounted and no service needs the dashboard
+// password. The API_KEY env references below remain for the legacy
+// init-script contract / operator visibility; config.xml is authoritative.
 
 fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, Service> {
     let mut s: BTreeMap<String, Service> = BTreeMap::new();
@@ -662,12 +699,26 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         if cfg.use_prowlarr_vpn {
             tenants.push("prowlarr");
         }
+        if cfg.use_sabnzbd_vpn {
+            tenants.push("sabnzbd");
+        }
         let mut moved: Vec<PortSpec> = Vec::new();
+        let mut aliases: Vec<String> = Vec::new();
         for name in tenants {
             if let Some(svc) = s.get_mut(name) {
                 moved.append(&mut svc.ports);
                 svc.network_mode = Some("service:gluetun".into());
                 svc.depends_on_healthy.push("gluetun".into());
+                // Tenants leave the bridge (they share gluetun's
+                // netns), so their service names would stop resolving
+                // for bridge peers (Sonarr -> qbittorrent/prowlarr).
+                // Gluetun IS on the bridge and the tenants listen in
+                // its netns, so registering each tenant name as a
+                // gluetun network alias makes `qbittorrent:8081` /
+                // `prowlarr:9696` resolve to the right netns:port.
+                // Tenants resolving bridge peers (prowlarr -> sonarr)
+                // use the bridge DNS server in gluetun's netns.
+                aliases.push(name.to_string());
             } else {
                 warnings.push(format!(
                     "VPN routing requested for {name} but it is not a local service; ignored"
@@ -675,6 +726,7 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
             }
         }
         if let Some(g) = s.get_mut("gluetun") {
+            g.network_aliases = aliases;
             for p in moved {
                 if !g.ports.contains(&p) {
                     g.ports.push(p);
@@ -683,6 +735,198 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         }
     }
     s
+}
+
+
+/// `.env` keys whose values are secrets. A custom service may not
+/// interpolate any of them (or any other nyams key except the harmless
+/// TZ/PUID/PGID) into its environment, image, or volumes: compose
+/// interpolation reads the project `.env`, so `${SONARR_API_KEY}` in a
+/// custom service would hand that credential to an arbitrary image.
+const CUSTOM_SECRET_KEYS: &[&str] = &[
+    "NYAMS_ADMIN_PASSWORD",
+    "QBITTORRENT_PASSWORD",
+    "QBITTORRENT_EXTERNAL_PASSWORD",
+    "SONARR_API_KEY",
+    "RADARR_API_KEY",
+    "LIDARR_API_KEY",
+    "PROWLARR_API_KEY",
+    "BAZARR_API_KEY",
+    "SABNZBD_API_KEY",
+    "RECYCLARR_API_KEY",
+    "SILO_SECRET_KEY",
+    "VPN_PASSWORD",
+    "WIREGUARD_PRIVATE_KEY",
+    "EXTERNAL_PROWLARR_API_KEY",
+    "SONARR_EXTERNAL_API_KEY",
+    "RADARR_EXTERNAL_API_KEY",
+    "LIDARR_EXTERNAL_API_KEY",
+    "BAZARR_EXTERNAL_API_KEY",
+];
+
+/// Interpolation variables a custom service may use in environment
+/// values (mirrors the Python allowlist). Volume sources additionally
+/// allow the two directory roots, handled in `validate_custom_volume`.
+const CUSTOM_ALLOWED_INTERPOLATION: &[&str] = &["TZ", "PUID", "PGID"];
+
+/// Every `$VAR` / `${VAR...}` reference in `value` (`$$` is an escaped
+/// literal dollar in compose and is skipped).
+fn interpolation_refs(value: &str) -> Vec<String> {
+    let bytes = value.as_bytes();
+    let mut refs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
+        let start = if bytes.get(i + 1) == Some(&b'{') {
+            i + 2
+        } else {
+            i + 1
+        };
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end > start {
+            refs.push(value[start..end].to_string());
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    refs
+}
+
+fn validate_custom_environment(cfg: &Config, custom: &CustomService) -> Result<(), Error> {
+    let _ = cfg;
+    for (key, value) in &custom.environment {
+        if CUSTOM_SECRET_KEYS.contains(&key.as_str()) {
+            return err(format!(
+                "custom service {:?}: environment {key:?} would inject a nyams \\
+                 secret into the container; use a service-specific name/value",
+                custom.name
+            ));
+        }
+        for var in interpolation_refs(value) {
+            if !CUSTOM_ALLOWED_INTERPOLATION.contains(&var.as_str()) {
+                return err(format!(
+                    "custom service {:?}: environment {key:?} interpolates ${{{var}}} \\
+                     from nyams configuration; only TZ/PUID/PGID may be interpolated \\
+                     (secrets never enter custom containers)",
+                    custom.name
+                ));
+            }
+        }
+    }
+    if let Some(var) = interpolation_refs(&custom.image).into_iter().next() {
+        return err(format!(
+            "custom service {:?}: image interpolates ${{{var}}}; write the image \\
+             reference literally",
+            custom.name
+        ));
+    }
+    Ok(())
+}
+
+/// Custom-service volumes are an allowlist, not a denylist: a named
+/// volume, or a bind under MEDIA_DIRECTORY / INSTALL_DIRECTORY (never
+/// the install root itself, which contains `.env`, and never `.env`
+/// itself). `/:/host`, the podman/docker socket, `/etc`, `$HOME`, …
+/// are all rejected by construction because they are under neither root.
+fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) -> Result<(), Error> {
+    let reject = |why: &str| {
+        err(format!(
+            "custom service {:?}: volume {volume:?} {why}",
+            custom.name
+        ))
+    };
+    // source:target[:mode]; target must be absolute. Splitting on ':'
+    // is safe here because Windows paths / IPv6 do not occur in volume
+    // specs we accept, and any extra ':' lands in the mode check.
+    let mut parts: Vec<&str> = volume.split(':').collect();
+    if matches!(
+        parts.last(),
+        Some(&"ro" | &"rw" | &"z" | &"Z" | &"U" | &"shared" | &"slave" | &"private"
+            | &"rshared" | &"rslave" | &"rprivate" | &"nocopy")
+    ) {
+        parts.pop();
+    }
+    if parts.len() != 2 {
+        return reject("must be source:target[:ro|rw]");
+    }
+    let (source, target) = (parts[0], parts[1]);
+    if !target.starts_with('/') || target.split('/').any(|c| c == "..") {
+        return reject("has a non-absolute or escaping container target");
+    }
+    if source.is_empty() || source.contains('\0') {
+        return reject("has an empty/invalid source");
+    }
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("podman.sock") || lower.contains("docker.sock") {
+        return reject("mounts the container-runtime socket (host control)");
+    }
+    // Named volume: no path separators, no interpolation.
+    if !source.contains('/') && !source.contains('$') && !source.starts_with('.') {
+        if valid_container_name(source) {
+            return Ok(());
+        }
+        return reject("has an invalid volume name");
+    }
+    if source.split('/').any(|c| c == "..") {
+        return reject("escapes its allowed folder with '..'");
+    }
+    // ${MEDIA_DIRECTORY}/... and ${INSTALL_DIRECTORY}/... forms.
+    for (var, is_install) in [("MEDIA_DIRECTORY", false), ("INSTALL_DIRECTORY", true)] {
+        for prefix in [format!("${{{var}}}"), format!("${var}")] {
+            if source == prefix || source.starts_with(&format!("{prefix}/")) {
+                let rest = source[prefix.len()..].trim_start_matches('/');
+                if is_install && rest.is_empty() {
+                    return reject(
+                        "mounts the whole install directory (contains .env secrets)",
+                    );
+                }
+                if is_install && (rest == ".env" || rest.starts_with(".env/")) {
+                    return reject("mounts the .env secrets file");
+                }
+                return Ok(());
+            }
+        }
+    }
+    if let Some(var) = interpolation_refs(source).into_iter().next() {
+        return reject(&format!(
+            "interpolates ${{{var}}}; only ${{MEDIA_DIRECTORY}}/${{INSTALL_DIRECTORY}} \\
+             volume roots are allowed"
+        ));
+    }
+    // Literal absolute path: must live under the media tree, or under
+    // (not equal to) the install directory and not be its .env.
+    if source.starts_with('/') {
+        let media = cfg.media_directory.trim_end_matches('/');
+        let install = cfg.install_directory.trim_end_matches('/');
+        if source == media || source.starts_with(&format!("{media}/")) {
+            return Ok(());
+        }
+        if source == install {
+            return reject("mounts the whole install directory (contains .env secrets)");
+        }
+        if let Some(rest) = source.strip_prefix(&format!("{install}/")) {
+            if rest == ".env" || rest.starts_with(".env/") {
+                return reject("mounts the .env secrets file");
+            }
+            return Ok(());
+        }
+        return reject(
+            "is outside MEDIA_DIRECTORY/INSTALL_DIRECTORY; custom services may \\
+             only mount those trees or named volumes (no /, /etc, $HOME, sockets)",
+        );
+    }
+    reject("must be a named volume or an absolute/${MEDIA_DIRECTORY}/${INSTALL_DIRECTORY} path")
 }
 
 // ---------------------------------------------------------------- render
@@ -713,20 +957,9 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
                 custom.name, custom.image
             ));
         }
-        // Compose would interpolate ${NYAMS_ADMIN_PASSWORD} from .env
-        // into this container; the dashboard credential never enters
-        // any container, custom services included.
-        for (key, value) in &custom.environment {
-            if key == "NYAMS_ADMIN_PASSWORD"
-                || value.contains("${NYAMS_ADMIN_PASSWORD")
-                || value.contains("$NYAMS_ADMIN_PASSWORD")
-            {
-                return err(format!(
-                    "custom service {:?}: environment {key:?} would inject \
-                     NYAMS_ADMIN_PASSWORD (dashboard credential) into the container",
-                    custom.name
-                ));
-            }
+        validate_custom_environment(cfg, custom)?;
+        for volume in &custom.volumes {
+            validate_custom_volume(cfg, custom, volume)?;
         }
         for p in &custom.ports {
             match p.host_ip.as_deref() {
@@ -826,7 +1059,15 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
             lan_exposed.push(name.clone());
         }
         let mut m = BTreeMap::new();
-        m.insert("container_name".into(), Yaml::from(name.as_str()));
+        // Default project keeps bare names (existing installs);
+        // suffixed projects prefix so a second install's containers
+        // cannot collide with the first install's.
+        let container_name = if cfg.project_name == "nyams" {
+            name.clone()
+        } else {
+            format!("{}-{name}", cfg.project_name)
+        };
+        m.insert("container_name".into(), Yaml::from(container_name.as_str()));
         m.insert("image".into(), Yaml::from(svc.image.as_str()));
         // Labels: install-id always; watchtower scoped (never gluetun,
         // watchtower itself, or custom services).
@@ -898,11 +1139,25 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
         }
         if let Some(nm) = &svc.network_mode {
             m.insert("network_mode".into(), Yaml::from(nm.as_str()));
-        } else {
+        } else if svc.network_aliases.is_empty() {
             m.insert(
                 "networks".into(),
                 Yaml::List(vec![Yaml::from("nyams")]),
             );
+        } else {
+            let mut net = BTreeMap::new();
+            net.insert(
+                "aliases".into(),
+                Yaml::List(
+                    svc.network_aliases
+                        .iter()
+                        .map(|a| Yaml::from(a.as_str()))
+                        .collect(),
+                ),
+            );
+            let mut nets = BTreeMap::new();
+            nets.insert("nyams".into(), Yaml::Map(net));
+            m.insert("networks".into(), Yaml::Map(nets));
         }
         if !svc.cap_add.is_empty() {
             m.insert(
@@ -920,12 +1175,16 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
             m.insert("user".into(), Yaml::from(user.as_str()));
         }
         m.insert("restart".into(), Yaml::from("unless-stopped"));
+        // Every service, custom ones included: databases (Jellyfin,
+        // Sonarr/Radarr/Lidarr/Prowlarr) need longer than the 10s
+        // default to shut down cleanly before SIGKILL.
+        m.insert("stop_grace_period".into(), Yaml::from("30s"));
         svc_map.insert(name.clone(), Yaml::Map(m));
     }
     root.insert("services".into(), Yaml::Map(svc_map));
     let mut networks = BTreeMap::new();
     let mut nyams_net = BTreeMap::new();
-    nyams_net.insert("name".into(), Yaml::from("nyams"));
+    nyams_net.insert("name".into(), Yaml::from(cfg.project_name.as_str()));
     networks.insert("nyams".into(), Yaml::Map(nyams_net));
     root.insert("networks".into(), Yaml::Map(networks));
 

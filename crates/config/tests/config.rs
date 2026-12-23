@@ -52,7 +52,15 @@ fn legacy_user_shape_loads() {
          NYAMS_ADMIN_PASSWORD=pedi\n",
     );
     assert_eq!(cfg.qbittorrent_mode, Mode::External);
-    assert!(cfg.watchtower_enabled);
+    assert!(
+        !cfg.watchtower_enabled,
+        "legacy WATCHTOWER_ENABLED=true without opt-in migrates off"
+    );
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("migrated to false")),
+        "migration is noted: {:?}",
+        cfg.warnings
+    );
     assert_eq!(cfg.admin_password, "pedi", "weak password must not lock out");
     assert!(
         cfg.warnings.iter().any(|w| w.contains("password-only")),
@@ -114,9 +122,18 @@ fn quoting_rules() {
 #[test]
 fn malformed_and_duplicate_lines_error_with_numbers() {
     assert!(parse_err("PUID 1000\n").contains(".env:1"));
-    let err = parse_err("PUID=1000\nPUID=1001\n");
-    assert!(err.contains("duplicate") && err.contains("line 1"), "{err}");
     assert!(parse_err("TZ=\"unterminated\n").contains("unterminated"));
+    // Duplicate keys: last wins (Python semantics) with a warning,
+    // never a bricked load.
+    let cfg = parse("PUID=1000\nPUID=1001\nMY_CUSTOM=a\nMY_CUSTOM=b\n");
+    assert_eq!(cfg.puid, 1001);
+    assert_eq!(cfg.unknown.len(), 1);
+    assert_eq!(cfg.unknown[0].1, "b");
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("duplicate key PUID") && w.contains("last value wins")),
+        "{:?}",
+        cfg.warnings
+    );
 }
 
 #[test]
@@ -223,5 +240,269 @@ fn missing_file_is_defaults_corrupt_file_is_error() {
     assert_eq!(Config::load(&path).unwrap().dashboard_port, 8765);
     std::fs::write(&path, "NYAMS_DASHBOARD_PORT=banana\n").unwrap();
     assert!(Config::load(&path).is_err(), "corrupt .env must not silently default");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// All 23 legacy/external keys doctor used to flag as unknown: they
+// parse, map to fields, and are known — no unknown-key noise.
+#[test]
+fn legacy_23_keys_parse_and_map() {
+    let cfg = parse(
+        "BAZARR_EXTERNAL_URL=http://127.0.0.1:6767\n\
+         EXTERNAL_PROWLARR_URL=http://127.0.0.1:9696\n\
+         FLARESOLVERR_EXTERNAL_URL=http://127.0.0.1:8191\n\
+         FLARESOLVERR_MODE=external\n\
+         LIDARR_EXTERNAL_URL=http://127.0.0.1:8686\n\
+         LIDARR_PROWLARR_URL=http://127.0.0.1:8686\n\
+         MEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:8096\n\
+         MEDIA_SERVER_MODE=external\n\
+         PODMAN_SOCK=/run/user/1000/podman/podman.sock\n\
+         PORT_FORWARDING=true\n\
+         RADARR_EXTERNAL_URL=http://127.0.0.1:7878\n\
+         RADARR_PROWLARR_URL=http://127.0.0.1:7878\n\
+         SABNZBD_EXTERNAL_URL=http://127.0.0.1:8080\n\
+         SABNZBD_MODE=external\n\
+         SILO_SECRET_KEY=silo-secret\n\
+         SONARR_EXTERNAL_URL=http://127.0.0.1:8989\n\
+         SONARR_PROWLARR_URL=http://127.0.0.1:8989\n\
+         VPN_PASSWORD=vpn-pass\n\
+         VPN_PORT_FORWARDING=true\n\
+         VPN_PORT_FORWARDING_PROVIDER=airvpn\n\
+         VPN_SERVICE=airvpn\n\
+         VPN_TYPE=wireguard\n\
+         VPN_USER=vpn-user\n",
+    );
+    assert!(cfg.unknown.is_empty(), "unknown: {:?}", cfg.unknown);
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("unknown key")),
+        "{:?}",
+        cfg.warnings
+    );
+    for key in [
+        "BAZARR_EXTERNAL_URL", "EXTERNAL_PROWLARR_URL", "FLARESOLVERR_EXTERNAL_URL",
+        "FLARESOLVERR_MODE", "LIDARR_EXTERNAL_URL", "LIDARR_PROWLARR_URL",
+        "MEDIA_SERVER_EXTERNAL_URL", "MEDIA_SERVER_MODE", "PODMAN_SOCK",
+        "PORT_FORWARDING", "RADARR_EXTERNAL_URL", "RADARR_PROWLARR_URL",
+        "SABNZBD_EXTERNAL_URL", "SABNZBD_MODE", "SILO_SECRET_KEY",
+        "SONARR_EXTERNAL_URL", "SONARR_PROWLARR_URL", "VPN_PASSWORD",
+        "VPN_PORT_FORWARDING", "VPN_PORT_FORWARDING_PROVIDER", "VPN_SERVICE",
+        "VPN_TYPE", "VPN_USER",
+    ] {
+        assert!(Config::KNOWN_KEYS.contains(&key), "{key} not in schema");
+        assert!(nyams_config::is_known_key(key), "{key} not known");
+    }
+    assert_eq!(cfg.bazarr_external_url, "http://127.0.0.1:6767");
+    assert_eq!(cfg.external_prowlarr_url, "http://127.0.0.1:9696");
+    assert_eq!(cfg.flaresolverr_mode, Mode::External);
+    assert_eq!(cfg.lidarr_prowlarr_url, "http://127.0.0.1:8686");
+    assert_eq!(cfg.media_server_mode, Mode::External);
+    assert_eq!(cfg.media_server_external_url, "http://127.0.0.1:8096");
+    assert_eq!(cfg.podman_sock, "/run/user/1000/podman/podman.sock");
+    assert!(cfg.port_forwarding && cfg.vpn_port_forwarding);
+    assert_eq!(cfg.radarr_external_url, "http://127.0.0.1:7878");
+    assert_eq!(cfg.sabnzbd_mode, Mode::External);
+    assert_eq!(cfg.silo_secret_key, "silo-secret");
+    assert_eq!(cfg.sonarr_prowlarr_url, "http://127.0.0.1:8989");
+    assert_eq!(cfg.vpn_service, "airvpn");
+    assert_eq!(cfg.vpn_type, "wireguard");
+    assert_eq!(cfg.vpn_user, "vpn-user");
+    assert_eq!(cfg.vpn_port_forwarding_provider, "airvpn");
+    // Round-trip keeps them all known.
+    let again = parse(&cfg.render().unwrap());
+    assert!(again.unknown.is_empty(), "{:?}", again.unknown);
+}
+
+#[test]
+fn all_external_modes_parse() {
+    let cfg = parse(
+        "SONARR_MODE=external\nRADARR_MODE=external\nLIDARR_MODE=external\n\
+         BAZARR_MODE=external\nPROWLARR_MODE=external\nQBITTORRENT_MODE=external\n\
+         SABNZBD_MODE=external\nFLARESOLVERR_MODE=external\nMEDIA_SERVER_MODE=external\n",
+    );
+    assert_eq!(cfg.sonarr_mode, Mode::External);
+    assert_eq!(cfg.radarr_mode, Mode::External);
+    assert_eq!(cfg.lidarr_mode, Mode::External);
+    assert_eq!(cfg.bazarr_mode, Mode::External);
+    assert_eq!(cfg.prowlarr_mode, Mode::External);
+    assert_eq!(cfg.qbittorrent_mode, Mode::External);
+    assert_eq!(cfg.sabnzbd_mode, Mode::External);
+    assert_eq!(cfg.flaresolverr_mode, Mode::External);
+    assert_eq!(cfg.media_server_mode, Mode::External);
+    assert!(cfg.unknown.is_empty());
+}
+
+// NYAMS_DASHBOARD_AUTOSTART is known (autostart module owns it via
+// unknown) — preserved, but never an "unknown key" warning.
+#[test]
+fn dashboard_autostart_is_known_not_unknown() {
+    assert!(nyams_config::is_known_key("NYAMS_DASHBOARD_AUTOSTART"));
+    assert!(nyams_config::is_known_key("NYAMS_ADMIN_USERNAME"));
+    let cfg = parse("NYAMS_DASHBOARD_AUTOSTART=true\n");
+    assert_eq!(cfg.unknown.len(), 1, "rides along for autostart module");
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("unknown key")),
+        "{:?}",
+        cfg.warnings
+    );
+    assert!(cfg.render().unwrap().contains("NYAMS_DASHBOARD_AUTOSTART"));
+}
+
+#[test]
+fn watchtower_legacy_migrates_off_opt_in_stays() {
+    // Legacy true, no marker: off + note.
+    let cfg = parse("WATCHTOWER_ENABLED=true\n");
+    assert!(!cfg.watchtower_enabled);
+    assert!(cfg.warnings.iter().any(|w| w.contains("migrated to false")));
+    assert!(cfg.render().unwrap().contains("WATCHTOWER_ENABLED=\"false\""));
+    // Deliberate opt-in: stays on, no migration note.
+    let cfg = parse("WATCHTOWER_ENABLED=true\nWATCHTOWER_OPT_IN=true\n");
+    assert!(cfg.watchtower_enabled && cfg.watchtower_opt_in);
+    assert!(!cfg.warnings.iter().any(|w| w.contains("migrated")));
+    // Marker alone does not enable.
+    let cfg = parse("WATCHTOWER_OPT_IN=true\n");
+    assert!(!cfg.watchtower_enabled && cfg.watchtower_opt_in);
+    // Enabling in memory after load (dashboard toggle) stamps the
+    // marker on save/render, so the next load keeps it enabled.
+    let mut cfg = parse("WATCHTOWER_ENABLED=true\n");
+    assert!(!cfg.watchtower_enabled, "migrated off first");
+    cfg.watchtower_enabled = true;
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("WATCHTOWER_OPT_IN=\"true\""), "{rendered}");
+    assert!(parse(&rendered).watchtower_enabled);
+    // Helper is idempotent for stack code calling it on start.
+    let mut cfg = Config::defaults(&ctx());
+    cfg.watchtower_enabled = true;
+    assert!(cfg.migrate_legacy_watchtower());
+    assert!(!cfg.watchtower_enabled);
+    assert!(!cfg.migrate_legacy_watchtower(), "second call is a no-op");
+}
+
+#[test]
+fn detect_custom_layout_series_movies_downloads() {
+    let dir = std::env::temp_dir().join(format!("nyams-layout-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["Series", "Movies", "Music", "downloads"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let layout = nyams_config::detect_layout(&dir).expect("custom layout detected");
+    assert_eq!(layout.tv, "Series");
+    assert_eq!(layout.movies, "Movies");
+    assert_eq!(layout.music, "Music");
+    assert_eq!(layout.downloads, "downloads");
+    assert_eq!(
+        layout.container_roots(),
+        (
+            "/data/Series".to_string(),
+            "/data/Movies".to_string(),
+            "/data/Music".to_string(),
+            "/data/downloads".to_string()
+        )
+    );
+    // Config method uses MEDIA_DIRECTORY.
+    let cfg = parse(&format!("MEDIA_DIRECTORY={}\n", dir.display()));
+    assert_eq!(cfg.detected_layout(), Some(layout));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Case-insensitive, on-disk names preserved; music/downloads
+    // default when absent.
+    let dir = std::env::temp_dir().join(format!("nyams-layout-test2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["series", "MOVIES"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(dir.join("downloads"), "a file, not a dir").unwrap();
+    let layout = nyams_config::detect_layout(&dir).expect("detected");
+    assert_eq!(layout.tv, "series");
+    assert_eq!(layout.movies, "MOVIES");
+    assert_eq!(layout.downloads, "downloads");
+    assert_eq!(layout.music, "music");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // One half alone, TRaSH tree, and missing dir are not custom.
+    let dir = std::env::temp_dir().join(format!("nyams-layout-test3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Series")).unwrap();
+    std::fs::create_dir_all(dir.join("media/tv")).unwrap();
+    std::fs::create_dir_all(dir.join("media/movies")).unwrap();
+    std::fs::create_dir_all(dir.join("torrents")).unwrap();
+    assert_eq!(nyams_config::detect_layout(&dir), None);
+    assert_eq!(nyams_config::detect_layout(&dir.join("nope")), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dollar_brace_and_dollar_dollar_round_trip() {
+    // Passwords containing ${ and $$ are representable and survive
+    // render -> parse unchanged, with or without a single quote.
+    for pw in ["pa${HOME}word", "pa$$word", "a${b}'c$$d", "$${x}"] {
+        let mut cfg = Config::defaults(&ctx());
+        cfg.admin_password = pw.to_string();
+        let rendered = cfg.render().unwrap();
+        let again = parse(&rendered);
+        assert_eq!(again.admin_password, pw, "rendered: {rendered}");
+    }
+}
+
+#[test]
+fn case_insensitive_enums_and_emby() {
+    let cfg = parse("SONARR_MODE=Local\nRADARR_MODE=EXTERNAL\nMEDIA_SERVICE=Emby\nVPN_TYPE=WireGuard\n");
+    assert_eq!(cfg.sonarr_mode, Mode::Local);
+    assert_eq!(cfg.radarr_mode, Mode::External);
+    assert_eq!(cfg.media_service, "emby");
+    assert_eq!(cfg.vpn_type, "wireguard");
+    let cfg = parse("MEDIA_SERVICE=Jellyfin\n");
+    assert_eq!(cfg.media_service, "jellyfin");
+}
+
+#[test]
+fn export_tab_and_escaped_dollar() {
+    let cfg = parse("export\tPUID=1005\nNYAMS_ADMIN_PASSWORD=\"pa\\$word\"\n");
+    assert_eq!(cfg.puid, 1005);
+    assert_eq!(cfg.admin_password, "pa$word");
+}
+
+#[test]
+fn env_override_not_persisted_on_save() {
+    // Simulate apply_env's record: runtime value is the env value,
+    // render must write the file value back; an explicit change
+    // after load does persist.
+    let mut cfg = parse("NYAMS_DASHBOARD_HOST=\"127.0.0.1\"\n");
+    cfg.dashboard_host = "0.0.0.0".to_string();
+    cfg.env_overrides.push((
+        "NYAMS_DASHBOARD_HOST".to_string(),
+        Some("0.0.0.0".to_string()),
+        Some("127.0.0.1".to_string()),
+    ));
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("NYAMS_DASHBOARD_HOST=\"127.0.0.1\""), "{rendered}");
+    cfg.dashboard_host = "192.168.1.5".to_string();
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("NYAMS_DASHBOARD_HOST=\"192.168.1.5\""), "{rendered}");
+}
+
+#[test]
+fn load_refuses_fifo_oversized_and_dangling_symlink() {
+    let dir = std::env::temp_dir().join(format!("nyams-config-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // FIFO: must refuse immediately, never block on read.
+    let fifo = dir.join("fifo.env");
+    let ok = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success();
+    assert!(ok);
+    let err = Config::load(&fifo).unwrap_err().to_string();
+    assert!(err.contains("not a regular file"), "{err}");
+
+    // Oversized: cap enforced before reading/parsing.
+    let big = dir.join("big.env");
+    std::fs::write(&big, "PUID=1000\n".repeat(200_000)).unwrap();
+    let err = Config::load(&big).unwrap_err().to_string();
+    assert!(err.contains("exceeds"), "{err}");
+
+    // Dangling symlink: broken install, not silent defaults.
+    let dangling = dir.join("dangling.env");
+    std::os::unix::fs::symlink(dir.join("absent-target"), &dangling).unwrap();
+    assert!(Config::load(&dangling).is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

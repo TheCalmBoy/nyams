@@ -2,11 +2,18 @@
 resolver = "2"
 members = ["crates/config","crates/compose","crates/dashboard","crates/arr","crates/cli","crates/backup","crates/doctor","crates/podman","crates/nyams"]
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 [profile.release]
 opt-level = 3
 lto = "thin"
 strip = true
-panic = "abort"
+# Deliberately NOT panic = "abort": doctor/reconcile/autostart isolate
+# panics with catch_unwind, and backup's stack-restart guard relies on
+# unwinding. Abort made all of that dead code in the shipped binary
+# (a handler panic killed the dashboard instead of one request).
+# Cost is unwind tables/landing pads: expect a modest size increase
+# over the abort build (measure at packaging time; thin LTO + strip
+# stay, so the binary remains small). Correctness wins here.
+panic = "unwind"

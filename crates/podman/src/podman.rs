@@ -15,12 +15,21 @@
 //!   is killed on expiry and partial output is returned in the error;
 //! - service/container names are validated before spawning, so a name
 //!   like `--all` can never be read as a flag by podman;
-//! - `ps` is filtered to `label=io.podman.compose.project=nyams` and
-//!   the service name comes from the `io.podman.compose.service` /
+//! - `ps` is filtered to this install's compose project and the
+//!   service name comes from the `io.podman.compose.service` /
 //!   `com.docker.compose.service` label, falling back to container name;
-//! - direct ops (pause/unpause/rm/exec) re-verify those labels on the
-//!   parsed `ps` output and act on the verified container ID, so a
-//!   foreign same-named container is refused, never touched;
+//! - the default install (`~/.config/nyams`) keeps the historical
+//!   project name `nyams`; any other install dir gets
+//!   `nyams-<hash>` so two installs (or a user's own `nyams` compose
+//!   project) never share containers/networks. Existing non-default
+//!   installs migrate on `start`: their old-project containers are
+//!   removed only when the `nyams.install-id` label proves ownership;
+//! - direct ops (pause/unpause/rm/exec) re-verify project + service +
+//!   `nyams.install-id` labels on the parsed `ps` output and act on
+//!   the verified container ID, so a foreign same-named container is
+//!   refused, never touched. A missing install-id is tolerated only
+//!   for the default project (pre-label legacy containers); a
+//!   mismatched one is always foreign.
 //! - stats CPU % is podman's raw per-core figure; normalising to host
 //!   capacity is the caller's job (see [`ContainerStats::cpu_percent`]).
 //!
@@ -240,6 +249,42 @@ pub struct Podman {
     binary: OsString,
     install_dir: PathBuf,
     project: String,
+    /// Expected `nyams.install-id` label value. `None` only for the
+    /// bare [`Podman::new`] constructor (tests/legacy callers);
+    /// [`Podman::for_install`] always sets it.
+    install_id: Option<String>,
+}
+
+/// Stable per-install id for the `nyams.install-id` label, derived
+/// from the install path (FNV-1a 64; no fs state to lose). The one
+/// derivation every crate must use — compose rendering, doctor and
+/// direct-op verification all agree or containers look foreign.
+pub fn install_id_for(install_dir: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in install_dir.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("nyams-{hash:016x}")
+}
+
+/// Compose project name for an install dir: `nyams` for the default
+/// `~/.config/nyams` (existing containers/network keep working, no
+/// migration), `nyams-<8 hex>` for any other dir so installs cannot
+/// collide. Pure given `home` so it is unit-testable.
+pub fn project_name_for(install_dir: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        let default = home.join(".config").join("nyams");
+        if install_dir == default
+            || (install_dir.canonicalize().ok().as_deref()
+                == default.canonicalize().ok().as_deref()
+                && install_dir.exists())
+        {
+            return PROJECT_NAME.to_owned();
+        }
+    }
+    let id = install_id_for(install_dir);
+    format!("nyams-{}", &id[id.len() - 8..])
 }
 
 impl Podman {
@@ -249,7 +294,31 @@ impl Podman {
             binary: OsString::from("podman"),
             install_dir: install_dir.into(),
             project: PROJECT_NAME.to_owned(),
+            install_id: None,
         }
+    }
+    /// The constructor real installs use: project name and expected
+    /// install-id derived from the install dir (see
+    /// [`project_name_for`]).
+    pub fn for_install(install_dir: impl Into<PathBuf>) -> Self {
+        let install_dir = install_dir.into();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self {
+            binary: OsString::from("podman"),
+            project: project_name_for(&install_dir, home.as_deref()),
+            install_id: Some(install_id_for(&install_dir)),
+            install_dir,
+        }
+    }
+    pub fn project_name(&self) -> &str {
+        &self.project
+    }
+    pub fn expected_install_id(&self) -> Option<&str> {
+        self.install_id.as_deref()
+    }
+    pub fn with_install_id(mut self, install_id: impl Into<String>) -> Self {
+        self.install_id = Some(install_id.into());
+        self
     }
     /// Inject a binary path — tests point this at a fake podman script.
     pub fn with_binary(mut self, binary: impl Into<OsString>) -> Self {
@@ -290,12 +359,15 @@ impl Podman {
     }
 
     fn ps_argv(&self, service: Option<&str>) -> Vec<String> {
+        self.ps_argv_for(&self.project.clone(), service)
+    }
+    fn ps_argv_for(&self, project: &str, service: Option<&str>) -> Vec<String> {
         let mut argv = vec![
             self.binary.to_string_lossy().into_owned(),
             "ps".into(),
             "-a".into(),
             "--filter".into(),
-            format!("label=io.podman.compose.project={}", self.project),
+            format!("label=io.podman.compose.project={project}"),
         ];
         if let Some(svc) = service {
             argv.push("--filter".into());
@@ -598,7 +670,60 @@ impl Podman {
         let project_ok = ["io.podman.compose.project", "com.docker.compose.project"]
             .iter()
             .any(|k| c.labels.get(*k).map(String::as_str) == Some(self.project.as_str()));
-        project_ok && c.service.as_deref().is_some_and(|s| !s.is_empty())
+        if !project_ok || !c.service.as_deref().is_some_and(|s| !s.is_empty()) {
+            return false;
+        }
+        // Install-id: a present-but-different id is another install
+        // (or a foreign project squatting on the name) — never ours.
+        // Absent is tolerated only for the default project, whose
+        // pre-label legacy containers must keep working until the
+        // next start recreates them with the label.
+        match (&self.install_id, c.labels.get("nyams.install-id")) {
+            (Some(expected), Some(actual)) => actual == expected,
+            (Some(_), None) => self.project == PROJECT_NAME,
+            (None, _) => true,
+        }
+    }
+
+    /// Containers from this install's pre-suffix era: project `nyams`
+    /// (the old fixed name) carrying *our* install-id. Only relevant
+    /// for non-default installs; empty for the default project.
+    pub fn legacy_project_containers(&self) -> Result<Vec<ContainerStatus>> {
+        if self.project == PROJECT_NAME {
+            return Ok(Vec::new());
+        }
+        let Some(expected) = &self.install_id else {
+            return Ok(Vec::new());
+        };
+        let out = self.run(&self.ps_argv_for(PROJECT_NAME, None), None, TIMEOUT_PS)?;
+        Ok(parse_ps_json(&out.stdout)?
+            .into_iter()
+            .filter(|c| {
+                c.labels.get("nyams.install-id") == Some(expected)
+                    && c.service.as_deref().is_some_and(|s| !s.is_empty())
+            })
+            .collect())
+    }
+
+    /// Remove those legacy containers by verified ID (migration on
+    /// start/destroy). Returns the service names removed. Containers
+    /// without our install-id — another install, a user's own `nyams`
+    /// project — are never touched.
+    pub fn remove_legacy_project_containers(&self) -> Result<Vec<String>> {
+        let mut removed = Vec::new();
+        for c in self.legacy_project_containers()? {
+            let target = if c.id.is_empty() { c.name.clone() } else { c.id.clone() };
+            let argv = vec![
+                self.binary.to_string_lossy().into_owned(),
+                "rm".into(),
+                "--force".into(),
+                "--".into(),
+                target,
+            ];
+            self.run(&argv, Some(&self.install_dir), Duration::from_secs(60))?;
+            removed.push(c.service_or_name().to_owned());
+        }
+        Ok(removed)
     }
 
     /// Resolve a container name *or* compose service name to the one
@@ -709,10 +834,15 @@ impl Podman {
         self.run(&full, None, timeout)
     }
 
-    /// All containers of this compose project (running or not).
+    /// All containers of this install (running or not), label-verified
+    /// client-side: a foreign container returned by a loose server
+    /// filter is not listed as ours.
     pub fn list_containers(&self) -> Result<Vec<ContainerStatus>> {
         let out = self.run(&self.ps_argv(None), None, TIMEOUT_PS)?;
-        parse_ps_json(&out.stdout)
+        Ok(parse_ps_json(&out.stdout)?
+            .into_iter()
+            .filter(|c| self.is_managed(c))
+            .collect())
     }
 
     /// Containers for one service, verified against its compose label
@@ -780,6 +910,18 @@ impl Podman {
     }
     pub fn restart(&self, services: &[&str]) -> Result<Output> {
         self.compose_action(&["restart"], services, TIMEOUT_COMPOSE)
+    }
+    /// `compose up -d --force-recreate [--remove-orphans] [services…]`:
+    /// recreate containers so a regenerated compose file (env, ports,
+    /// network topology, image) actually applies. Plain
+    /// `compose restart` reuses the existing containers and silently
+    /// ignores every compose change, so `nyams restart` uses this.
+    pub fn up_force_recreate(&self, services: &[&str]) -> Result<Output> {
+        let mut args = vec!["up", "-d", "--force-recreate"];
+        if services.is_empty() {
+            args.push("--remove-orphans");
+        }
+        self.compose_action(&args, services, TIMEOUT_COMPOSE)
     }
     pub fn pull(&self, services: &[&str]) -> Result<Output> {
         self.compose_action(&["pull"], services, TIMEOUT_COMPOSE)
@@ -1851,11 +1993,17 @@ esac
         let out = pm.up(&[]).unwrap();
         assert!(out.stdout.contains("compose ok"));
         pm.up(&["jellyfin"]).unwrap();
+        pm.up_force_recreate(&[]).unwrap();
+        pm.up_force_recreate(&["sonarr"]).unwrap();
         pm.stop(&["sonarr"]).unwrap();
         assert!(pm.containers_exist().unwrap());
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(log.contains("compose --project-name nyams --file podman-compose.yml up -d --remove-orphans"), "{log}");
         assert!(log.contains("up -d jellyfin"), "{log}"); // no --remove-orphans for partial
+        // restart = recreate: regenerated compose/env/topology applies
+        assert!(log.contains("up -d --force-recreate --remove-orphans"), "{log}");
+        assert!(log.contains("up -d --force-recreate sonarr"), "{log}");
+        assert!(!log.contains("compose --project-name nyams --file podman-compose.yml restart"), "{log}");
         assert!(log.contains("provider=podman-compose"), "{log}");
         assert!(log.contains(&format!("cwd={}", dir.display())), "{log}");
     }
@@ -1865,7 +2013,8 @@ esac
         let (pm, _dir, _log) = client("status");
         assert_eq!(pm.version().unwrap(), "5.3.1");
         let cs = pm.list_containers().unwrap();
-        assert_eq!(cs.len(), 3);
+        // The unlabelled orphan is not ours and is not listed.
+        assert_eq!(cs.len(), 2);
         // fake returns all 3 for any filter; label check must narrow it
         let managed = pm.managed_containers("jellyfin").unwrap();
         assert_eq!(managed.len(), 1);
@@ -1991,6 +2140,60 @@ esac
         let err = pm.run_streaming(&pm.compose_command(&["up", "sleepme"]),
             Some(pm.install_dir()), Some(Duration::from_millis(300)), |_| {}).unwrap_err();
         assert!(matches!(err, Error::Timeout { .. }));
+    }
+
+
+    #[test]
+    fn project_name_default_keeps_nyams_other_installs_suffixed() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            project_name_for(Path::new("/home/tester/.config/nyams"), Some(home)),
+            "nyams",
+            "default install must not migrate"
+        );
+        let a = project_name_for(Path::new("/srv/nyams-a"), Some(home));
+        let b = project_name_for(Path::new("/srv/nyams-b"), Some(home));
+        assert!(a.starts_with("nyams-") && a.len() == 14, "{a}");
+        assert_ne!(a, b, "two installs must not share a project");
+        assert_eq!(a, project_name_for(Path::new("/srv/nyams-a"), Some(home)), "stable");
+        // No HOME: even a .config/nyams path is not provably default.
+        assert_ne!(
+            project_name_for(Path::new("/home/tester/.config/nyams"), None),
+            "nyams"
+        );
+        assert_eq!(
+            install_id_for(Path::new("/srv/nyams-a")),
+            install_id_for(Path::new("/srv/nyams-a"))
+        );
+    }
+
+    #[test]
+    fn direct_ops_refuse_wrong_install_id() {
+        let (pm, dir, log) = client("installid");
+        // Same project+service labels, but another install's id: the
+        // exact collision a second install / foreign `nyams` project
+        // creates. Ours carries the expected id.
+        let expected = install_id_for(&dir);
+        std::fs::write(
+            dir.join("ps.json"),
+            format!(
+                r#"[
+                  {{"Id":"other1","Names":["/sonarr"],"State":"running","Status":"Up",
+                   "Labels":{{"io.podman.compose.project":"nyams","io.podman.compose.service":"sonarr","nyams.install-id":"nyams-0000000000000000"}}}},
+                  {{"Id":"ours1","Names":["/nyams-radarr"],"State":"running","Status":"Up",
+                   "Labels":{{"io.podman.compose.project":"nyams","io.podman.compose.service":"radarr","nyams.install-id":"{expected}"}}}}
+                ]"#
+            ),
+        )
+        .unwrap();
+        let pm = pm.with_install_id(expected);
+        assert!(matches!(pm.pause("sonarr").unwrap_err(), Error::Unmanaged { .. }));
+        assert!(matches!(pm.rm_force("sonarr").unwrap_err(), Error::Unmanaged { .. }));
+        assert_eq!(pm.container_state("sonarr").unwrap(), None);
+        assert_eq!(pm.list_containers().unwrap().len(), 1, "foreign install not listed");
+        assert!(pm.pause("radarr").unwrap().stdout.contains("pause -- ours1"));
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("other1"), "other install acted on: {log}");
     }
 
     #[test]

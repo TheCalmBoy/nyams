@@ -89,7 +89,13 @@ th{color:var(--muted);font-size:13px}
 dialog{background:var(--surface);color:var(--text);border:1px solid var(--rule);border-radius:14px;max-width:min(560px,92vw);width:100%;padding:22px;overscroll-behavior:contain}
 dialog::backdrop{background:#000a}dialog h2{margin-top:0}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--surface2);border:1px solid var(--rule);border-radius:10px;padding:12px 18px;max-width:92vw;z-index:30}
-.demo{border:1px dashed var(--amber);color:var(--amber);border-radius:10px;padding:8px 12px;margin-bottom:16px;font-size:14px}
+.err-banner{border:1px solid var(--red);color:var(--red);background:var(--danger-bg);border-radius:10px;padding:10px 14px;margin:0 0 16px;font-size:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.toast.bad{border-color:var(--red);color:var(--red)}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:16px}
+.form-grid .field input,.form-grid .field select{min-height:42px;padding:8px 12px;border:1px solid var(--rule);border-radius:10px;background:var(--bg2);color:var(--text);width:100%}
+.check{display:flex;gap:9px;align-items:center;font-size:14px;align-self:end;padding-bottom:10px}
+.check input{width:19px;height:19px;accent-color:var(--accent-bg)}
+pre.logs{max-height:55vh;overflow:auto;background:var(--bg2);border:1px solid var(--rule);border-radius:10px;padding:12px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
 .empty{color:var(--muted);border:1px dashed var(--rule);border-radius:var(--radius);padding:28px;text-align:center}
 @media (prefers-reduced-motion:no-preference){.btn,nav a,.svc{transition:background-color .15s,border-color .15s}.switch::after{transition:left .15s}}
 @media (max-width:1180px){.cols{grid-template-columns:1fr}.hero{grid-template-columns:auto minmax(0,1fr)}.hero-actions{grid-column:1/-1;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}

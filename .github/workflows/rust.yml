@@ -1,0 +1,41 @@
+name: Rust CI
+
+# Rust checks on every main push and PR. Previously Rust was only
+# checked on tags/dispatch in the Arch workflow, so a broken main
+# could sit unnoticed until release day.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    # Arch container: clippy ships with the Arch rust package, and
+    # this matches the release build environment.
+    container: archlinux:base-devel
+    steps:
+      - name: Install tools
+        # cmake: aws-lc-sys (rustls provider via ureq) builds with it.
+        run: pacman -Syu --noconfirm --needed git rust cargo cmake
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # --locked everywhere: a stale committed Cargo.lock fails CI
+      # instead of silently floating dependencies.
+      - name: Cargo check
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Cargo test
+        run: cargo test --locked --workspace

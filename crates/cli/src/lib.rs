@@ -134,15 +134,28 @@ pub fn parse_slice(args: &[String]) -> Result<Command, UsageError> {
             }
             Ok(Command::Version)
         }
-        "-h" | "--help" => Ok(Command::Help { topic: None }),
+        "-h" | "--help" => {
+            if args.len() > 1 {
+                return err(format!("unexpected argument '{}' after {}", args[1], first));
+            }
+            Ok(Command::Help { topic: None })
+        }
         "help" => match args.get(1) {
             None => Ok(Command::Help { topic: None }),
             Some(t) if COMMAND_NAMES.contains(&t.as_str()) => {
+                if args.len() > 2 {
+                    return err(format!("unexpected argument '{}' after help {}", args[2], t));
+                }
                 Ok(Command::Help { topic: Some(t.clone()) })
             }
             Some(t) => err(unknown_command_msg(t)),
         },
-        "__complete-services" => Ok(Command::CompleteServices),
+        "__complete-services" => {
+            if args.len() > 1 {
+                return err(format!("unexpected argument '{}' after __complete-services", args[1]));
+            }
+            Ok(Command::CompleteServices)
+        }
         _ if first.starts_with('-') => err(format!("unknown option '{}'", first)),
         name => parse_command(name, &args[1..]),
     }
@@ -215,6 +228,24 @@ fn split_eq(arg: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Boolean flags take no value: `--media=x` is a usage error, never
+/// silently accepted (and `--yes=true` behaves the same way).
+fn reject_eq(flag: &str, inline: Option<&str>) -> Result<(), UsageError> {
+    match inline {
+        Some(v) => err(format!("option '{flag}' takes no value (got '={v}')")),
+        None => Ok(()),
+    }
+}
+
+pub const MAX_LOG_TAIL: u32 = 10_000;
+
+fn parse_tail(s: &str) -> Result<u32, UsageError> {
+    match s.parse::<u32>() {
+        Ok(n) if (1..=MAX_LOG_TAIL).contains(&n) => Ok(n),
+        _ => err(format!("invalid --tail '{s}': must be 1-{MAX_LOG_TAIL}")),
+    }
+}
+
 fn parse_port(s: &str) -> Result<u16, UsageError> {
     match s.parse::<u32>() {
         Ok(n) if (1..=65535).contains(&n) => Ok(n as u16),
@@ -226,6 +257,9 @@ fn is_help(s: &str) -> bool { s == "-h" || s == "--help" }
 
 fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
     if rest.first().is_some_and(|a| is_help(a)) && COMMAND_NAMES.contains(&name) {
+        if rest.len() > 1 {
+            return err(format!("unexpected argument '{}' after {name} {}", rest[1], rest[0]));
+        }
         return Ok(Command::Help { topic: Some(name.to_owned()) });
     }
     let mut c = Cursor { args: rest, i: 0, cmd: name };
@@ -239,11 +273,14 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
                 let (flag, inline) = split_eq(a);
                 match flag {
                     "--port" => {
+                        if port.is_some() {
+                            return err("duplicate option '--port' for 'dashboard'");
+                        }
                         let v = match inline { Some(v) => v, None => c.value("--port")? };
                         port = Some(parse_port(v)?);
                     }
-                    "--open-browser" => open = true,
-                    "--no-browser" => open = false,
+                    "--open-browser" => { reject_eq(flag, inline)?; open = true; }
+                    "--no-browser" => { reject_eq(flag, inline)?; open = false; }
                     other => return err(format!("unknown option '{}' for 'dashboard'", other)),
                 }
             }
@@ -251,8 +288,13 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
         }
         _ if SERVICE_COMMANDS.contains(&name) => {
             let mut services = Vec::new();
+            let mut positional_only = false;
             while let Some(a) = c.next() {
-                if a.starts_with('-') {
+                if !positional_only && a == "--" {
+                    positional_only = true;
+                    continue;
+                }
+                if !positional_only && a.starts_with('-') {
                     return err(format!("unknown option '{}' for '{}'", a, name));
                 }
                 services.push(a.to_owned());
@@ -269,9 +311,11 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
         "remove" | "destroy" => {
             let (mut yes, mut media) = (false, false);
             while let Some(a) = c.next() {
-                match a {
-                    "--yes" | "-y" => yes = true,
-                    "--media" if name == "destroy" => media = true,
+                let (flag, inline) = split_eq(a);
+                match flag {
+                    "--yes" => { reject_eq(flag, inline)?; yes = true; }
+                    "-y" => yes = true,
+                    "--media" if name == "destroy" => { reject_eq(flag, inline)?; media = true; }
                     other => return err(format!("unknown option '{}' for '{}'", other, name)),
                 }
             }
@@ -279,12 +323,27 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
         }
         "backup" => {
             let (mut dest, mut media, mut list, mut verify) = (None, false, false, None);
+            let mut positional_only = false;
             while let Some(a) = c.next() {
+                if !positional_only && a == "--" {
+                    positional_only = true;
+                    continue;
+                }
+                if positional_only {
+                    if dest.is_some() {
+                        return err(format!("unexpected argument '{}' for 'backup'", a));
+                    }
+                    dest = Some(PathBuf::from(a));
+                    continue;
+                }
                 let (flag, inline) = split_eq(a);
                 match flag {
-                    "--media" => media = true,
-                    "--list" => list = true,
+                    "--media" => { reject_eq(flag, inline)?; media = true; }
+                    "--list" => { reject_eq(flag, inline)?; list = true; }
                     "--verify" => {
+                        if verify.is_some() {
+                            return err("duplicate option '--verify' for 'backup'");
+                        }
                         let v = match inline { Some(v) => v, None => c.value("--verify")? };
                         verify = Some(PathBuf::from(v));
                     }
@@ -303,9 +362,23 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
         }
         "restore" => {
             let (mut file, mut yes) = (None, false);
+            let mut positional_only = false;
             while let Some(a) = c.next() {
-                match a {
-                    "--yes" | "-y" => yes = true,
+                if !positional_only && a == "--" {
+                    positional_only = true;
+                    continue;
+                }
+                if positional_only {
+                    if file.is_some() {
+                        return err(format!("unexpected argument '{}' for 'restore'", a));
+                    }
+                    file = Some(PathBuf::from(a));
+                    continue;
+                }
+                let (flag, inline) = split_eq(a);
+                match flag {
+                    "--yes" => { reject_eq(flag, inline)?; yes = true; }
+                    "-y" => yes = true,
                     other if other.starts_with('-') => {
                         return err(format!("unknown option '{}' for 'restore'", other))
                     }
@@ -324,16 +397,30 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
         }
         "logs" => {
             let (mut service, mut follow, mut tail) = (None, true, None);
+            let mut positional_only = false;
             while let Some(a) = c.next() {
+                if !positional_only && a == "--" {
+                    positional_only = true;
+                    continue;
+                }
+                if positional_only {
+                    if service.is_some() {
+                        return err(format!("unexpected argument '{}' for 'logs'", a));
+                    }
+                    service = Some(a.to_owned());
+                    continue;
+                }
                 let (flag, inline) = split_eq(a);
                 match flag {
-                    "--follow" | "-f" => follow = true,
-                    "--no-follow" => follow = false,
+                    "--follow" => { reject_eq(flag, inline)?; follow = true; }
+                    "-f" => follow = true,
+                    "--no-follow" => { reject_eq(flag, inline)?; follow = false; }
                     "--tail" => {
+                        if tail.is_some() {
+                            return err("duplicate option '--tail' for 'logs'");
+                        }
                         let v = match inline { Some(v) => v, None => c.value("--tail")? };
-                        tail = Some(v.parse::<u32>().map_err(|_| {
-                            UsageError(format!("invalid --tail '{}': must be a number", v))
-                        })?);
+                        tail = Some(parse_tail(v)?);
                     }
                     other if other.starts_with('-') => {
                         return err(format!("unknown option '{}' for 'logs'", other))
@@ -354,9 +441,10 @@ fn parse_command(name: &str, rest: &[String]) -> Result<Command, UsageError> {
         "doctor" => {
             let (mut json, mut fix) = (false, false);
             while let Some(a) = c.next() {
-                match a {
-                    "--json" => json = true,
-                    "--fix" => fix = true,
+                let (flag, inline) = split_eq(a);
+                match flag {
+                    "--json" => { reject_eq(flag, inline)?; json = true; }
+                    "--fix" => { reject_eq(flag, inline)?; fix = true; }
                     other => return err(format!("unknown option '{}' for 'doctor'", other)),
                 }
             }
@@ -460,7 +548,7 @@ Stack:
   start          Start containers (all, or named services)
   stop           Stop containers (all, or named services)
   restart        Restart containers; auto-reconciles Arr clients/mappings
-  status         Show service status (exit 1 if any named service is down)
+  status         Show service status (exit 1 if any desired/named service is down)
   recycle        Stop, destroy and recreate named containers (scoped)
   update         Pull latest images and restart
   logs           Show logs for a service (follows by default; Ctrl+C to exit)
@@ -497,16 +585,16 @@ fn command_help(topic: &str) -> Option<String> {
         "restore" => "Usage: nyams restore <file> [--yes]\n\nValidates the archive (tar-slip/symlink-safe) before touching anything; no start on failure. Cancel exits 0.\n",
         "destroy" => "Usage: nyams destroy [--yes] [--media]\n\nDATA LOSS. Prints resolved targets, double confirm (typed for --media). Refuses /, $HOME, ancestors, symlinks and unmarked directories. Cancel exits 0.\n",
         "remove" => "Usage: nyams remove [--yes]\n\nRemove containers and networks. Data preserved. Cancel exits 0.\n",
-        "logs" => "Usage: nyams logs <service> [--follow|--no-follow] [--tail <n>]\n\nFollows by default (Ctrl+C to exit). --no-follow for scripts.\n\nExamples:\n  nyams logs sonarr\n  nyams logs sonarr --no-follow --tail 100\n",
+        "logs" => "Usage: nyams logs <service> [--follow|--no-follow] [--tail <n>]\n\nFollows by default (Ctrl+C to exit). --no-follow for scripts. --tail is 1-10000.\n\nExamples:\n  nyams logs sonarr\n  nyams logs sonarr --no-follow --tail 100\n",
         "doctor" => "Usage: nyams doctor [--json] [--fix]\n\nChecks the real stack (containers, Arr/qBit APIs, wiring, disks). Exit 1 only on FAIL; WARN exits 0. --fix applies deterministic repairs only.\n",
-        "autostart" => "Usage: nyams autostart [enable|disable|status]\n\nManages the systemd user service for the dashboard so it starts with your session and with `nyams start`.\n",
+        "autostart" => "Usage: nyams autostart [enable|disable|status]\n\nManages the systemd user service for the dashboard so it starts with your session and with `nyams start`. `status` exits 0 only when autostart is enabled, 1 otherwise.\n",
         "completions" => "Usage: nyams completions <fish|bash|zsh>\n\nPrints a completion script to stdout. Never edits shell rc files.\n\nExamples:\n  nyams completions fish > ~/.config/fish/completions/nyams.fish\n",
         "install" => "Usage: nyams install\n\nOpens the setup/management dashboard. Installs nothing itself; the dashboard writes config and starts the stack.\n",
-        "sync-prowlarr" => "Usage: nyams sync-prowlarr\n\nRegisters/updates apps in Prowlarr with fullSync + categories. Exit 1 if Prowlarr is disabled.\n",
-        "check-vpn" => "Usage: nyams check-vpn\n\nExit 0 only if egress IP is masked by the VPN.\n",
+        "sync-prowlarr" => "Usage: nyams sync-prowlarr\n\nRegisters/updates apps in Prowlarr with fullSync + categories. Exit 1 if Prowlarr is disabled/unreachable or no enabled app could be synced.\n",
+        "check-vpn" => "Usage: nyams check-vpn\n\nExit 0 only on PASS (egress IP masked by the VPN); FAIL and UNKNOWN exit 1.\n",
         "start" | "stop" | "restart" | "status" | "recycle" | "update" => {
             return Some(format!(
-                "Usage: nyams {0} [services...]\n\nNo services = all. Unknown service names are rejected with a suggestion.\n\nExamples:\n  nyams {0}\n  nyams {0} sonarr radarr\n", topic));
+                "Usage: nyams {0} [services...]\n\nNo services = all. Unknown service names are rejected with a suggestion. Use `--` before a service name starting with `-`. start/restart/recycle exit 1 if containers came up but auto-reconcile failed for a core service.\n\nExamples:\n  nyams {0}\n  nyams {0} sonarr radarr\n", topic));
         }
         _ => return None,
     };
@@ -554,6 +642,9 @@ complete -c nyams -n '__fish_seen_subcommand_from backup' -l media -d 'Include m
 complete -c nyams -n '__fish_seen_subcommand_from backup' -l list -d 'List backups'
 complete -c nyams -n '__fish_seen_subcommand_from backup' -l verify -r -F -d 'Verify a backup file'
 complete -c nyams -n '__fish_seen_subcommand_from remove destroy restore' -l yes -d 'Skip confirmation'
+complete -c nyams -n '__fish_seen_subcommand_from destroy' -l media -d 'Also delete media directory'
+complete -c nyams -n '__fish_seen_subcommand_from restore' -F -d 'Backup file'
+complete -c nyams -n '__fish_seen_subcommand_from backup' -F -d 'Destination directory'
 complete -c nyams -n '__fish_seen_subcommand_from logs' -l no-follow -d 'Do not follow'
 complete -c nyams -n '__fish_seen_subcommand_from logs' -l tail -r -d 'Lines to show'
 complete -c nyams -n '__fish_seen_subcommand_from doctor' -l json -d 'JSON output'
@@ -573,12 +664,18 @@ _nyams() {
     return
   fi
   case ${words[1]} in
-    start|stop|restart|status|recycle|update|logs)
+    logs)
+      if [[ $cur == -* ]]; then
+        COMPREPLY=( $(compgen -W '--follow --no-follow --tail' -- \"$cur\") )
+      else
+        COMPREPLY=( $(compgen -W \"$(nyams __complete-services 2>/dev/null)\" -- \"$cur\") )
+      fi ;;
+    start|stop|restart|status|recycle|update)
       COMPREPLY=( $(compgen -W \"$(nyams __complete-services 2>/dev/null)\" -- \"$cur\") ) ;;
     dashboard) COMPREPLY=( $(compgen -W '--port --open-browser --no-browser' -- \"$cur\") ) ;;
     backup) COMPREPLY=( $(compgen -W '--media --list --verify' -- \"$cur\") ) ;;
-    remove|destroy|restore) COMPREPLY=( $(compgen -W '--yes' -- \"$cur\") ) ;;
-    logs) COMPREPLY=( $(compgen -W '--follow --no-follow --tail' -- \"$cur\") ) ;;
+    destroy) COMPREPLY=( $(compgen -W '--yes --media' -- \"$cur\") ) ;;
+    remove|restore) COMPREPLY=( $(compgen -W '--yes' -- \"$cur\") ) ;;
     doctor) COMPREPLY=( $(compgen -W '--json --fix' -- \"$cur\") ) ;;
     autostart) COMPREPLY=( $(compgen -W 'enable disable status' -- \"$cur\") ) ;;
     completions) COMPREPLY=( $(compgen -W 'fish bash zsh' -- \"$cur\") ) ;;
@@ -611,6 +708,13 @@ _nyams() {
     start|stop|restart|status|recycle|update|logs)
       services=(${(f)\"$(nyams __complete-services 2>/dev/null)\"})
       _describe 'service' services ;;
+    dashboard) _values 'option' '--port[dashboard port]:port:' '--open-browser[open browser]' '--no-browser[do not open browser]' ;;
+    backup) _values 'option' '--media[include media]' '--list[list backups]' '--verify[verify a backup file]:file:_files' '*:destination:_files -/' ;;
+    destroy) _values 'option' '--yes[skip confirmation]' '--media[also delete media]' ;;
+    remove) _values 'option' '--yes[skip confirmation]' ;;
+    restore) _values 'option' '--yes[skip confirmation]' '*:backup file:_files' ;;
+    logs) _values 'option' '--follow[follow]' '--no-follow[do not follow]' '--tail[lines to show]:n:' ;;
+    doctor) _values 'option' '--json[JSON output]' '--fix[apply deterministic repairs]' ;;
     autostart) _values 'action' enable disable status ;;
     completions) _values 'shell' fish bash zsh ;;
   esac
