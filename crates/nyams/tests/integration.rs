@@ -1813,9 +1813,22 @@ fn reconcile_adoption_only_this_machine_keeps_user_fields() {
             "alias {alias}: {action:?}"
         );
     }
-    let lan = qbit_client_obj(5, "NAS qBit", "192.168.1.50", 8080, "tv");
+    // Private-IP host adopted only with corroborating evidence:
+    // same port as desired (8081) = stale own-LAN-IP spelling;
+    // a different port is a foreign NAS client, never hijacked.
+    let lan = qbit_client_obj(5, "Stale LAN qBit", "192.168.1.50", 8081, "tv");
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &desired_client(true), &[lan]),
+        Action::UpdateClient { adopted: true, .. }
+    ));
+    let foreign_lan = qbit_client_obj(5, "NAS qBit", "192.168.1.99", 8080, "tv");
+    assert!(matches!(
+        plan_download_client(ArrKind::Sonarr, &desired_client(true), &[foreign_lan]),
+        Action::CreateClient { .. }
+    ));
+    let nas = qbit_client_obj(5, "NAS qBit", "nas.local", 8080, "tv");
+    assert!(matches!(
+        plan_download_client(ArrKind::Sonarr, &desired_client(true), &[nas]),
         Action::CreateClient { .. }
     ));
     // Create payload built from schema: managed name, enabled, no id.

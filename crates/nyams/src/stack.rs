@@ -28,8 +28,9 @@
 //!   auto-reconcile fails for a core service is a failed command
 //!   (exit 1 with the full report), never a silent success.
 //! - podman-compose output is filtered before it reaches the user
-//!   (64-hex container/network IDs, the external-provider banner, and
-//!   command-echo lines are spam; the human status line is ours).
+//!   (bare container/service/network name and ID/hash lines, the
+//!   external-provider banner, and command-echo lines are spam; the
+//!   human status line is ours).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -321,14 +322,16 @@ pub fn regenerate(app: &App) -> Result<Rendered, String> {
 
 /// Filter podman-compose chatter down to lines a human should read.
 ///
-/// Dropped: bare 64-hex IDs (container/network/volume IDs podman-compose
-/// prints one per line), the `>>>> Executing external compose provider
-/// … <<<<` banner podman prints on every compose call, and
-/// podman-compose's own command-echo lines (`podman volume inspect … ||
-/// podman volume create …`). Everything else — service names, warnings,
-/// real errors — is kept verbatim (trimmed), with consecutive duplicates
-/// collapsed. A 64-hex string inside a sentence is kept: only a line
-/// that is nothing but the ID is spam.
+/// Dropped: bare name/ID lines (podman-compose prints every
+/// container/service/network name — `sonarr`, `radarr`, …, `nyams` —
+/// and every container/network/volume ID/hash, one per line, often
+/// twice on `up`; a lone service-shaped token carries no information
+/// beyond our own status summary), the `>>>> Executing external
+/// compose provider … <<<<` banner podman prints on every compose
+/// call, and podman-compose's own command-echo lines (`podman volume
+/// inspect … || podman volume create …`). Everything else — warnings,
+/// real errors, sentences mentioning a name or ID — is kept verbatim
+/// (trimmed), with consecutive duplicates collapsed.
 pub(crate) fn human_compose_output(text: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for raw in text.lines() {
@@ -336,7 +339,10 @@ pub(crate) fn human_compose_output(text: &str) -> String {
         if line.is_empty() {
             continue;
         }
-        if line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Bare name/hash line: `sonarr`, `nyams_sonarr_1`, `nyams`,
+        // a full or short container ID. Sentences, `Error: …` and
+        // paths/URLs contain spaces, `:` or `/` and never match.
+        if nyams_podman::valid_service_name(line) {
             continue;
         }
         if line.contains("Executing external compose provider") {
@@ -413,8 +419,12 @@ pub(crate) fn migrated_app(app: &App) -> (App, Vec<String>) {
         cfg.watchtower_enabled = false;
         let _ = fs::create_dir_all(&app.install_dir);
         match cfg.save(&app.env_path) {
+            // Info, not an error: migration succeeding is the
+            // expected upgrade path. The `info:` prefix also keeps
+            // CLI error rendering from labelling it `error:` when a
+            // later step in the same command fails (see app::fail).
             Ok(_) => notes.push(
-                "Watchtower was enabled: disabled it (WATCHTOWER_ENABLED=false in .env). \
+                "info: Watchtower was enabled: disabled it (WATCHTOWER_ENABLED=false in .env). \
                  It held the Podman socket and auto-updated with no rollback; \
                  `nyams update` replaces it."
                     .to_string(),
@@ -477,7 +487,7 @@ pub(crate) fn remove_orphan_watchtower(app: &App) -> Vec<String> {
         };
         match app.podman.rm_force(target) {
             Ok(_) => notes.push(
-                "Removed the legacy Watchtower container (it held the Podman socket; \
+                "info: Removed the legacy Watchtower container (it held the Podman socket; \
                  `nyams update` replaces it)."
                     .to_string(),
             ),
@@ -553,8 +563,8 @@ fn finish_up(out: String, reconcile_failed: bool) -> Result<String, String> {
 }
 
 /// Human status line first, then whatever filtered detail
-/// podman-compose produced (service names, warnings). The raw output
-/// is mostly 64-hex IDs and the provider banner — see
+/// podman-compose produced (warnings, real errors). The raw output
+/// is mostly bare name/ID lines and the provider banner — see
 /// `human_compose_output`.
 fn append_compose_result(out: &mut String, status: &str, output: &nyams_podman::Output) {
     append(out, status);
@@ -1097,16 +1107,24 @@ mod tests {
              radarr\n\
              Error: something real broke\n"
         );
-        assert_eq!(
-            human_compose_output(&raw),
-            "sonarr\nradarr\nError: something real broke"
+        // Bare name/hash lines are spam, even repeated: only the
+        // real error survives.
+        assert_eq!(human_compose_output(&raw), "Error: something real broke");
+        // The reported start spam: every service name twice plus the
+        // project/network name and hashes, nothing human to keep.
+        let spam = format!(
+            "sonarr\nradarr\nqbittorrent\njellyfin\n{hash}\nnyams\n\
+             sonarr\nradarr\nqbittorrent\njellyfin\nnyams_sonarr_1\n\
+             nyams-radarr-1\nabc123def456\n"
         );
-        // Only a bare 64-hex line is spam: shorter, longer, or embedded
-        // in a sentence all survive.
-        let short = "a".repeat(63);
+        assert_eq!(human_compose_output(&spam), "");
+        // A name/ID inside a sentence is information, not spam.
         let embedded = format!("container {hash} started");
-        assert_eq!(human_compose_output(&short), short);
         assert_eq!(human_compose_output(&embedded), embedded);
+        assert_eq!(
+            human_compose_output("WARNING: sonarr port already in use"),
+            "WARNING: sonarr port already in use"
+        );
         assert_eq!(human_compose_output(""), "");
         assert_eq!(human_compose_output(&hash), "");
         // A real podman failure line is not a command echo.
@@ -1127,6 +1145,12 @@ mod tests {
         let (migrated, notes) = migrated_app(&app);
         assert!(!migrated.cfg.watchtower_enabled);
         assert!(notes.iter().any(|n| n.contains("WATCHTOWER_ENABLED=false")), "{notes:?}");
+        // Migration succeeding is info-level, never error wording.
+        assert!(
+            notes.iter().any(|n| n.starts_with("info: Watchtower was enabled")),
+            "{notes:?}"
+        );
+        assert!(!notes.iter().any(|n| n.starts_with("error:")), "{notes:?}");
         let env = fs::read_to_string(dir.join(".env")).unwrap();
         assert!(env.contains("WATCHTOWER_ENABLED=\"false\""), "{env}");
         let rendered = nyams_compose::render(&compose_config(&migrated).unwrap()).unwrap();
@@ -1183,7 +1207,7 @@ mod tests {
             "io.podman.compose.service":"watchtower"}}]"#;
         let (app, dir) = fake_podman_app("managed-wt", managed);
         let notes = remove_orphan_watchtower(&app);
-        assert!(notes.iter().any(|n| n.contains("Removed the legacy Watchtower")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("info: Removed the legacy Watchtower")), "{notes:?}");
         let log = fs::read_to_string(dir.join("rm.log")).unwrap();
         assert!(log.contains("rm --force -- wt123"), "{log}");
 

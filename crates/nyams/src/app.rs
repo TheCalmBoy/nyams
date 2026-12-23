@@ -2,8 +2,9 @@
 //!
 //! Exit codes (nyams_cli::exit): 0 ok / cancelled-by-user, 1 runtime
 //! failure, 2 usage error (parse failure, unknown service). Runtime
-//! errors go to stderr as plain `error: <msg>`; warnings as
-//! `warning: <msg>`; prompts and normal output to stdout.
+//! errors go to stderr as plain `error: <msg>` (bundled reports
+//! opening with `info:`/`warning:` notes print as-is, see
+//! `format_error`); prompts and normal output to stdout.
 //!
 //! Module contract this file dispatches against (all take `&App` first,
 //! all print their own progress/results, `Err(String)` = failure):
@@ -301,8 +302,26 @@ fn finish_unit(result: Result<(), String>) -> i32 {
     match result { Ok(()) => exit::OK, Err(e) => fail(e) }
 }
 fn fail(message: String) -> i32 {
-    eprintln!("error: {message}");
+    eprintln!("{}", format_error(&message));
     exit::FAILURE
+}
+
+/// Render a failure for stderr. Operations bundle progress notes
+/// ahead of the actual failure in one `Err` string (e.g. `nyams
+/// start`: info-level Watchtower migration note, status lines, then
+/// the reconcile failure, which states itself in the body).
+/// Prefixing the whole blob would label the first — informational —
+/// line `error:`, and prefixing the first non-note line would just
+/// move the mislabel onto a status line. So a message opening with
+/// `info:`/`warning:` lines is printed as-is; any other message
+/// gets the plain `error:` prefix as before.
+fn format_error(message: &str) -> String {
+    let first = message.lines().next().unwrap_or("").trim_start();
+    if first.starts_with("info:") || first.starts_with("warning:") {
+        message.to_string()
+    } else {
+        format!("error: {message}")
+    }
 }
 
 /// Post-start side effects that must not fail the command.
@@ -338,4 +357,33 @@ fn confirm_yes_no(message: &str, yes_flag: bool) -> bool {
     }
     let answer = prompt(message);
     nyams_cli::confirm_answer(answer.as_deref(), false) == Confirm::Proceed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_error;
+
+    #[test]
+    fn format_error_keeps_info_notes_off_the_error_line() {
+        // The reported start output: migration note bundled ahead of
+        // a later failure must not be labelled `error:`.
+        let msg = "info: Watchtower was enabled: disabled it \
+                   (WATCHTOWER_ENABLED=false in .env).\n\
+                   Containers started successfully.\n\
+                   containers are up, but auto-reconcile failed";
+        let out = format_error(msg);
+        assert_eq!(out, msg);
+        assert!(!out.contains("error:"), "{out}");
+        // Leading warnings keep their level too.
+        assert_eq!(
+            format_error("warning: compose drift\npodman up failed"),
+            "warning: compose drift\npodman up failed"
+        );
+        // Plain failures are prefixed exactly as before.
+        assert_eq!(format_error("podman up failed"), "error: podman up failed");
+        assert_eq!(
+            format_error("first line\nsecond line"),
+            "error: first line\nsecond line"
+        );
+    }
 }

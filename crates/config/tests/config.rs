@@ -506,3 +506,55 @@ fn load_refuses_fifo_oversized_and_dangling_symlink() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Legacy derived QBITTORRENT_LOCAL_ENABLED (Python wrote it into .env
+// for compose interpolation): known, never an "unknown key", and it
+// must not clobber the authoritative MODE/ENABLED — `false` in a
+// legacy .env usually means external qBittorrent, not disabled.
+#[test]
+fn legacy_qbittorrent_local_enabled_not_unknown() {
+    assert!(nyams_config::is_known_key("QBITTORRENT_LOCAL_ENABLED"));
+    assert!(nyams_config::EXTRA_KNOWN_KEYS.contains(&"QBITTORRENT_LOCAL_ENABLED"));
+
+    // External qBit shape: derived false must not disable it.
+    let cfg = parse(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_ENABLED=true\n\
+         QBITTORRENT_LOCAL_ENABLED=false\n",
+    );
+    assert_eq!(cfg.qbittorrent_mode, Mode::External);
+    assert!(cfg.qbittorrent_enabled, "derived false != disabled");
+    assert!(cfg.unknown.is_empty(), "unknown: {:?}", cfg.unknown);
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("unknown key")),
+        "{:?}",
+        cfg.warnings
+    );
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("legacy derived")),
+        "migration noted: {:?}",
+        cfg.warnings
+    );
+    // Dropped on render: next save migrates it out of .env, and the
+    // rendered file re-parses clean with mode/enabled intact.
+    let rendered = cfg.render().unwrap();
+    assert!(!rendered.contains("QBITTORRENT_LOCAL_ENABLED"), "{rendered}");
+    let again = parse(&rendered);
+    assert_eq!(again.qbittorrent_mode, Mode::External);
+    assert!(again.qbittorrent_enabled && again.unknown.is_empty());
+
+    // Stale true must not override an external mode either, in any
+    // line order.
+    let cfg = parse("QBITTORRENT_LOCAL_ENABLED=true\nQBITTORRENT_MODE=external\n");
+    assert_eq!(cfg.qbittorrent_mode, Mode::External);
+    assert!(cfg.unknown.is_empty());
+
+    // Any value is ignored, junk and empty included: derived data
+    // is never an error and never touches mode/enabled.
+    for value in ["banana", "", "  ", "yes", "0"] {
+        let cfg = parse(&format!(
+            "QBITTORRENT_MODE=external\nQBITTORRENT_LOCAL_ENABLED={value}\n"
+        ));
+        assert_eq!(cfg.qbittorrent_mode, Mode::External, "value {value:?}");
+        assert!(cfg.unknown.is_empty(), "value {value:?}: {:?}", cfg.unknown);
+    }
+}

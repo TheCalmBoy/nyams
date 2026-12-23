@@ -79,8 +79,16 @@ pub fn wiring_outcome_body(
         None => Outcome::fail(
             id,
             S,
-            format!("{app} cannot reach qBittorrent at {target} from inside container"),
-            "nyams start; if host-net legacy, re-save setup then nyams restart",
+            format!(
+                "{app} cannot reach qBittorrent at {target} from inside container \
+                 (probe already bypasses any proxy with --noproxy '*'; check qBittorrent \
+                 Web UI binds * and the firewall allows the bridge)"
+            ),
+            // Start does it all: regenerates compose (bridge network,
+            // replacing any host-net legacy layout) and auto-reconciles
+            // the download client host. No manual re-save/restart.
+            "run `nyams start` (after updating nyams): it regenerates compose \
+             and auto-reconciles the download client host",
         ),
     }
 }
@@ -90,6 +98,34 @@ fn is_version(body: &str) -> bool {
     let mut parts = v.split('.');
     matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         && matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Curl argv for the in-container probe. `--noproxy '*'` is
+/// load-bearing: a proxy env leaked into the container
+/// (http_proxy=...:7897, no_proxy covering localhost but not
+/// host.containers.internal / LAN ranges) would hijack the probe
+/// and report a healthy qBit unreachable. Own services are never
+/// proxied. Bounded connect/total time so a stale address cannot
+/// stall doctor.
+pub fn wiring_curl_args(app: &str, url: &str) -> Vec<String> {
+    [
+        "exec",
+        app,
+        "curl",
+        "-s",
+        "--noproxy",
+        "*",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "4",
+        "-w",
+        "\n%{http_code}",
+        url,
+    ]
+    .iter()
+    .map(|a| (*a).to_string())
+    .collect()
 }
 
 /// Reachability from inside each Arr container: proves network mode
@@ -154,11 +190,9 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
                 authority(&host, target.port),
                 target.version_path()
             );
-            let raw = run_timeout(
-                "podman",
-                &["exec", app, "curl", "-s", "-w", "\n%{http_code}", &url],
-                Duration::from_secs(5),
-            );
+            let args = wiring_curl_args(app, &url);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let raw = run_timeout("podman", &arg_refs, Duration::from_secs(5));
             // Body, then the code on its own last line. curl prints
             // 000 when it never got an HTTP answer.
             let parsed = raw.as_deref().and_then(|text| {

@@ -534,6 +534,57 @@ fn valid_id(obj: &Map<String, Value>) -> Option<i64> {
     obj.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
 }
 
+/// Lidarr `POST /rootfolder` payload. Unlike Sonarr/Radarr, Lidarr
+/// requires a display name and default metadata/quality profile ids;
+/// the ids must reference profiles that already exist, so the caller
+/// fetches both profile lists first and this picks the first valid id
+/// of each (API order: the built-in Standard/Any profiles come first
+/// on a stock install). Name is the path basename (`/data/Music` ->
+/// `Music`); a root-only path falls back to `Music`. No existing
+/// profile of either kind is a typed error naming the fix, never a
+/// guessed id (id 1 may not exist).
+pub fn lidarr_root_folder_payload(
+    path: &str,
+    metadata_profiles: &[Map<String, Value>],
+    quality_profiles: &[Map<String, Value>],
+    existing_names: &[String],
+) -> ApiResult<Value> {
+    let first_id = |profiles: &[Map<String, Value>], what: &str| {
+        profiles.iter().find_map(valid_id).ok_or_else(|| ApiError::Malformed {
+            service: "Lidarr",
+            what: "root folder profiles",
+            detail: format!(
+                "no {what} profile exists; create one in Lidarr Settings > Profiles, then retry"
+            ),
+        })
+    };
+    let base_name = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Music");
+    // Lidarr root-folder names are unique: an existing root with the
+    // same display name (different path) would 400 the POST, so
+    // suffix -2, -3, ... until free (case-insensitive: be safe).
+    let mut name = base_name.to_string();
+    let mut suffix = 2u32;
+    while existing_names
+        .iter()
+        .any(|n| n.trim().eq_ignore_ascii_case(&name))
+    {
+        name = format!("{base_name}-{suffix}");
+        suffix += 1;
+    }
+    Ok(json!({
+        "name": name,
+        "path": path,
+        "defaultMetadataProfileId": first_id(metadata_profiles, "metadata")?,
+        "defaultQualityProfileId": first_id(quality_profiles, "quality")?,
+        "defaultTags": [],
+    }))
+}
+
 fn json_list(service: &'static str, body: &[u8], what: &'static str) -> ApiResult<Vec<Map<String, Value>>> {
     let v: Value = serde_json::from_slice(body).map_err(|e| ApiError::Malformed {
         service,
@@ -691,8 +742,51 @@ impl ArrClient {
         json_list(self.kind.name(), &resp.body, "root folders")
     }
 
+    /// Lidarr only: existing metadata profiles (`GET /metadataprofile`).
+    pub fn metadata_profiles(&self) -> ApiResult<Vec<Map<String, Value>>> {
+        let resp = self.call("GET", "/metadataprofile", None)?;
+        json_list(self.kind.name(), &resp.body, "metadata profiles")
+    }
+
+    /// Lidarr only: existing quality profiles (`GET /qualityprofile`).
+    pub fn quality_profiles(&self) -> ApiResult<Vec<Map<String, Value>>> {
+        let resp = self.call("GET", "/qualityprofile", None)?;
+        json_list(self.kind.name(), &resp.body, "quality profiles")
+    }
+
     pub fn create_root_folder(&self, path: &str) -> ApiResult<()> {
-        self.call("POST", "/rootfolder", Some(&json!({"path": path})))?;
+        if self.kind != ArrKind::Lidarr {
+            // Sonarr/Radarr accept a bare path; unchanged.
+            self.call("POST", "/rootfolder", Some(&json!({"path": path})))?;
+            return Ok(());
+        }
+        // Lidarr validates Name + DefaultMetadataProfileId +
+        // DefaultQualityProfileId, so a bare {"path"} POST 400s.
+        // Idempotent: an existing root for this path is success, and
+        // no profile fetch / POST happens at all.
+        let norm = |p: &str| {
+            let p = p.trim_end_matches('/');
+            if p.is_empty() { "/".to_string() } else { p.to_string() }
+        };
+        let existing = self.root_folders()?;
+        if existing.iter().any(|f| {
+            f.get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| norm(p) == norm(path))
+        }) {
+            return Ok(());
+        }
+        let existing_names: Vec<String> = existing
+            .iter()
+            .filter_map(|f| f.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let payload = lidarr_root_folder_payload(
+            path,
+            &self.metadata_profiles()?,
+            &self.quality_profiles()?,
+            &existing_names,
+        )?;
+        self.call("POST", "/rootfolder", Some(&payload))?;
         Ok(())
     }
 
@@ -925,6 +1019,61 @@ fn is_this_machine_alias(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True for a loopback / RFC1918 / CGNAT / link-local / ULA IP
+/// literal. Such an address entered for qBittorrent is only a
+/// this-machine *candidate*, never proof: it may be a stale stored
+/// LAN IP of this host (entered 192.168.100.46, host renumbered to
+/// .50 by DHCP: loopback answers, the stored address times out) or
+/// a genuinely other machine on the LAN (a NAS qBittorrent).
+/// This-machine treatment (loopback verification, gateway wiring,
+/// `.env` healing) requires evidence — proven own address, or the
+/// entered host:port failing a TCP probe while loopback:port
+/// answers; an entered address that answers is another machine and
+/// is used verbatim, credentials included. See reconcile/doctor
+/// `qbit_target`.
+pub fn is_private_or_local_ip(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let o = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64/10
+        }
+        Ok(IpAddr::V6(ip)) => {
+            let seg = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+        Err(_) => false,
+    }
+}
+
+/// This-machine candidate for qBittorrent specifically: loopback
+/// alias or any private/local IP literal (see
+/// [`is_private_or_local_ip`]). A candidate only earns a probe; it
+/// does not by itself earn this-machine routing/verification/
+/// healing, and it does not change [`is_this_machine`]'s
+/// proven-only semantics.
+pub fn is_qbit_this_machine_candidate(host: &str) -> bool {
+    is_this_machine_alias(host) || is_private_or_local_ip(host)
+}
+
+/// Pure candidate check against a known own-IP set: candidate as
+/// above, or an entered IP that is one of this machine's own
+/// interface IPs (covers a public-IP own interface too).
+pub fn is_qbit_this_machine_candidate_with_own_ips(
+    entered: &str,
+    own_ips: &[IpAddr],
+) -> bool {
+    is_qbit_this_machine_candidate(entered)
+        || is_this_machine_with_own_ips(entered, own_ips)
+}
+
 /// Source IP the kernel would use to reach `dest`, via the UDP
 /// connect trick: `connect` on a UDP socket sends nothing, it only
 /// fixes the route, and `local_addr` then reveals the interface IP.
@@ -1013,9 +1162,11 @@ pub fn is_this_machine_with_own_ips(entered: &str, own_ips: &[IpAddr]) -> bool {
     }
 }
 
-/// Is `host` this machine, allowing extra known-this-machine hosts
-/// (own interface IPs as strings) beyond the static aliases? Used by
-/// the adoption planners, which must stay pure.
+/// Proven this-machine host for adoption: a loopback/gateway alias
+/// or a known own interface IP. A bare private IP is NOT proven —
+/// it can be a foreign NAS client/mapping, so private-IP adoption
+/// needs the extra evidence the planners check (same port for a
+/// download client, same remotePath for a mapping).
 fn host_is_this_machine(host: &str, extra_hosts: &[String]) -> bool {
     if is_this_machine_alias(host) {
         return true;
@@ -1032,6 +1183,21 @@ fn host_is_this_machine(host: &str, extra_hosts: &[String]) -> bool {
             .iter()
             .any(|h| h.parse::<IpAddr>().map(|own| own == ip).unwrap_or(false)),
         Err(_) => false,
+    }
+}
+
+/// Unproven private/local-IP host: adoptable only with corroborating
+/// evidence (port / remotePath match), never on the address alone.
+fn host_is_private_candidate(host: &str, extra_hosts: &[String]) -> bool {
+    !host_is_this_machine(host, extra_hosts) && is_private_or_local_ip(host)
+}
+
+/// Existing download-client port field (number or numeric string).
+fn client_port(obj: &Map<String, Value>) -> Option<u16> {
+    match field_value(obj, "port") {
+        Some(Value::Number(n)) => n.as_u64().and_then(|p| u16::try_from(p).ok()),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
     }
 }
 
@@ -1117,12 +1283,21 @@ pub fn plan_download_client_with_hosts(
     // 2. Adoption: alias-host client, only when qBit is this machine.
     //    Keeps name/enable/category/credentials; corrects routing only.
     if desired.this_machine {
-        let adoptable = qbit.iter().find(|c| {
-            field_value(c, "host")
-                .and_then(Value::as_str)
-                .map(|h| host_is_this_machine(h, this_machine_hosts))
-                .unwrap_or(false)
-        });
+        // Proven alias/own-IP first; a private-IP client only when
+        // its port matches the desired qBit port — a foreign NAS
+        // qBittorrent on another port is never hijacked.
+        fn host_of(c: &Map<String, Value>) -> &str {
+            field_value(c, "host").and_then(Value::as_str).unwrap_or("")
+        }
+        let adoptable = qbit
+            .iter()
+            .find(|c| host_is_this_machine(host_of(c), this_machine_hosts))
+            .or_else(|| {
+                qbit.iter().find(|c| {
+                    host_is_private_candidate(host_of(c), this_machine_hosts)
+                        && client_port(c) == Some(desired.port)
+                })
+            });
         if let Some(existing) = adoptable {
             let (cat_field, _) = kind.category_field();
             let mut fields = client_fields(kind, desired, false);
@@ -1210,10 +1385,20 @@ pub fn plan_remote_path_mapping_with_hosts(
     // Stale this-machine mapping (old host alias or old drive path):
     // adopt and correct it instead of piling up mappings.
     if desired.this_machine {
-        if let Some(m) = actual
+        // Proven alias/own-IP first; a private-IP mapping only when
+        // its remotePath already matches the desired one — a foreign
+        // NAS mapping for a different remote tree is left alone.
+        let adoptable = actual
             .iter()
             .find(|m| host_is_this_machine(&get(m, "host"), this_machine_hosts))
-        {
+            .or_else(|| {
+                actual.iter().find(|m| {
+                    host_is_private_candidate(&get(m, "host"), this_machine_hosts)
+                        && norm_path(&get(m, "remotePath"))
+                            == norm_path(&desired.remote_path)
+                })
+            });
+        if let Some(m) = adoptable {
             let Some(id) = valid_id(m) else {
                 return Action::Skip { reason: "remote path mapping has no valid id".into() };
             };
@@ -1309,7 +1494,19 @@ pub struct QbitClient {
 
 impl QbitClient {
     pub fn new(transport: Arc<dyn Transport>, base: &str) -> Self {
-        QbitClient { transport, base: base.trim_end_matches('/').to_string() }
+        // Verbatim: the caller decides the base from evidence
+        // (reconcile `qbit_target`). Healing a private-IP base to
+        // loopback here would send another machine's credentials to
+        // whatever answers on loopback.
+        QbitClient {
+            transport,
+            base: base.trim().trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// Base verification actually goes to (for report lines).
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     /// One login attempt. Returns the session cookie pair on success.
@@ -1383,11 +1580,14 @@ fn form_encode(s: &str) -> String {
     out
 }
 
-/// Resolve the qBit host an Arr container should use, from network mode.
-/// This machine (loopback alias or own LAN IP) -> 127.0.0.1 on
-/// host-net, host.containers.internal on bridge (a bridge container's
-/// 127.0.0.1 is itself, and the host LAN IP is not guaranteed
-/// routable from the bridge). Other machine -> as entered.
+/// Resolve the qBit host an Arr container should use, from network
+/// mode, for a *proven* this-machine host (loopback alias or own
+/// interface IP) -> 127.0.0.1 on host-net,
+/// host.containers.internal on bridge (a bridge container's
+/// 127.0.0.1 is itself). A bare private IP is not proof (it may be
+/// a NAS, or a stale DHCP address): it passes through verbatim
+/// here; callers that probed and proved the stale-LAN-IP case pass
+/// the gateway/loopback spelling themselves.
 pub fn resolve_qbit_host(entered: &str, arr_host_network: bool) -> String {
     if is_this_machine(entered) {
         if arr_host_network {
@@ -1415,6 +1615,320 @@ pub fn resolve_qbit_host_with_own_ips(
     } else {
         entered.to_string()
     }
+}
+
+/// Minimal http(s) URL split for qBit healing: (scheme, host, port,
+/// path-without-trailing-slash). None when unparseable.
+fn split_qbit_url(url: &str) -> Option<(String, String, Option<u16>, String)> {
+    let (scheme, rest) = url.trim().trim_end_matches('/').split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) if !p.is_empty() => Some(p.parse().ok()?),
+            _ => None,
+        };
+        (host.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, p)) => (host.to_string(), Some(p.parse().ok()?)),
+            None => (authority.to_string(), None),
+        }
+    };
+    if host.trim().is_empty() {
+        return None;
+    }
+    Some((
+        scheme,
+        host.trim().to_string(),
+        port,
+        path.trim_end_matches('/').to_string(),
+    ))
+}
+
+/// Normalize a qBit base URL for verification from this host: only
+/// a proven loopback/gateway alias becomes 127.0.0.1, same port
+/// and urlBase. A private-IP base passes through verbatim — it may
+/// be another machine, and credentials must never be redirected to
+/// loopback on a guess (the stale-LAN-IP heal is evidence-gated in
+/// reconcile, which builds the loopback base itself). https and
+/// hostname/public bases pass through verbatim too.
+pub fn heal_qbit_base(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    match split_qbit_url(trimmed) {
+        Some((scheme, host, port, path))
+            if scheme == "http" && is_this_machine_alias(&host) =>
+        {
+            format!("http://127.0.0.1:{}{path}", port.unwrap_or(80))
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Base URL nyams itself should verify qBit login against:
+/// loopback only for a proven loopback/gateway alias, entered host
+/// otherwise (a private IP may be another machine; the
+/// evidence-gated stale-LAN-IP case is decided by reconcile's
+/// probe, not here).
+pub fn qbit_verify_base(
+    entered_host: &str,
+    port: u16,
+    use_ssl: bool,
+    url_base: &str,
+) -> String {
+    let base = url_base.trim().trim_matches('/');
+    let suffix = if base.is_empty() {
+        String::new()
+    } else {
+        format!("/{base}")
+    };
+    if !use_ssl && is_this_machine_alias(entered_host) {
+        format!("http://127.0.0.1:{port}{suffix}")
+    } else if use_ssl {
+        format!("https://{}{suffix}", authority_host_port(entered_host, port))
+    } else {
+        format!("http://{}{suffix}", authority_host_port(entered_host, port))
+    }
+}
+
+fn authority_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The `.env` value `QBITTORRENT_EXTERNAL_URL` should be healed to,
+/// when evidence proved qBit is on this machine (entered host:port
+/// probe failed, loopback login verified) but the
+/// stored URL still carries a LAN/private IP: loopback, same port
+/// and urlBase (`http://192.168.100.46:8080` ->
+/// `http://127.0.0.1:8080`). None when already loopback/hostname/
+/// https, or that proof is absent (never rewrite config on a
+/// guess; an entered address that answers is another machine).
+/// Callers must also gate on external mode — a dormant URL in
+/// local mode is not healed. Persistence itself lives in
+/// reconcile/config (outside this crate).
+pub fn healed_external_qbit_url(
+    entered_url: &str,
+    loopback_qbit_ok: bool,
+) -> Option<String> {
+    if !loopback_qbit_ok {
+        return None;
+    }
+    let (scheme, host, port, path) = split_qbit_url(entered_url)?;
+    if scheme != "http"
+        || !is_private_or_local_ip(&host)
+        || is_this_machine_alias(&host)
+    {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{}{path}", port.unwrap_or(80)))
+}
+
+// ------------------------------------------------------- qBit diagnosis
+//
+// One classification for start/doctor messages, so "down", "stale
+// LAN IP", "proxy hijack", "ban" and "bind/firewall" are never
+// collapsed into a bare timeout. Probes are inputs (pure): callers
+// probe loopback and, for a private entered host, the entered
+// address — always bypassing any proxy (ureq `.proxy(None)`, doctor
+// raw TcpStream, wiring curl `--noproxy '*'`).
+
+/// Outcome of one unauthenticated qBit version probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QbitProbe {
+    /// 200 with a qBittorrent version string.
+    Qbit(String),
+    /// 403: IP ban after failed logins, or auth required.
+    Forbidden,
+    /// Connection refused: nothing listening there.
+    Refused,
+    /// Connect/read timed out: stale IP, firewall drop, or a proxy
+    /// hijacking the request (for proxy-respecting clients).
+    Timeout,
+    /// Answered, but not qBittorrent (other service / other status).
+    Other(String),
+}
+
+/// Classified qBit reachability, with a user-facing message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QbitDiagnosis {
+    /// qBit answers where expected.
+    Healthy { version: String },
+    /// Entered LAN IP is stale/wrong but loopback qBit is up:
+    /// routing healed to loopback / host.containers.internal and
+    /// the stored URL should be rewritten to loopback.
+    StaleLanIpHealed { entered: String, healed_url: String },
+    /// Loopback qBit up, entered LAN address times out while a proxy
+    /// env is set and no_proxy does not cover the LAN address:
+    /// proxy-respecting clients (curl, browsers) are hijacked.
+    ProxyHijack { entered: String },
+    /// Nothing listening on loopback (refused): qBit down / wrong port.
+    Down { port: u16 },
+    /// 403 on loopback: ban or auth required. Never retry logins.
+    Banned,
+    /// Answers on the entered LAN address but refused on loopback,
+    /// or times out even on loopback: bound to one interface only,
+    /// or a firewall is dropping it.
+    BindOrFirewall { entered: String, port: u16 },
+    /// Something else is on the port.
+    NotQbit { detail: String },
+}
+
+impl QbitDiagnosis {
+    pub fn message(&self) -> String {
+        match self {
+            QbitDiagnosis::Healthy { version } => {
+                format!("qBittorrent {version} reachable")
+            }
+            QbitDiagnosis::StaleLanIpHealed { entered, healed_url } => format!(
+                "qBittorrent is up on 127.0.0.1 but the stored external URL host {entered}                  does not answer (stale LAN IP after DHCP renumbering, or firewall): healed —                  Arr uses host.containers.internal, verification uses loopback, and                  QBITTORRENT_EXTERNAL_URL should be {healed_url} (never store a LAN IP for                  an own service)"
+            ),
+            QbitDiagnosis::ProxyHijack { entered } => format!(
+                "qBittorrent is up on 127.0.0.1 but {entered} times out even bypassing                  the proxy (nyams probes bypass it; firewall/bind on the LAN interface),                  and a proxy environment variable is set whose no_proxy does not cover                  {entered}, so the proxy may also hijack curl/browser requests to it;                  add the LAN range to no_proxy or use 127.0.0.1 / host.containers.internal"
+            ),
+            QbitDiagnosis::Down { port } => format!(
+                "qBittorrent not reachable on 127.0.0.1:{port} (connection refused):                  qBittorrent is down or its Web UI port is not {port}; start qBittorrent                  and check the Web UI port"
+            ),
+            QbitDiagnosis::Banned => {
+                "qBittorrent answered 403 on 127.0.0.1 (IP-banned after failed logins,                  or auth required): restart qBittorrent to clear the ban and fix the                  credentials before retrying; logins are not retried"
+                    .to_string()
+            }
+            QbitDiagnosis::BindOrFirewall { entered, port } => format!(
+                "qBittorrent answers at {entered}:{port} but not on 127.0.0.1:{port}                  (or times out even on loopback): it is bound to one interface only or a                  firewall is dropping it; set the qBittorrent Web UI bind address to *                  (all interfaces) and check `ss -tlnp` / firewall rules for {port}"
+            ),
+            QbitDiagnosis::NotQbit { detail } => format!(
+                "the qBittorrent port answered but is not qBittorrent ({detail});                  another service is on that port"
+            ),
+        }
+    }
+}
+
+/// Classify qBit reachability. `entered_probe` is the probe of the
+/// entered host when it differs from loopback; `own_ips` distinguishes
+/// a still-ours LAN IP (proxy/firewall) from a stale one (DHCP moved
+/// the host). `proxy_env`/`no_proxy_covers_entered` describe the
+/// process proxy environment (see [`proxy_env_present`],
+/// [`proxy_bypasses_host`]).
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_qbit(
+    entered_host: &str,
+    port: u16,
+    own_ips: &[IpAddr],
+    loopback: &QbitProbe,
+    entered_probe: Option<&QbitProbe>,
+    proxy_env: bool,
+    no_proxy_covers_entered: bool,
+) -> QbitDiagnosis {
+    let entered = authority_host_port(entered_host, port);
+    match loopback {
+        QbitProbe::Forbidden => QbitDiagnosis::Banned,
+        QbitProbe::Qbit(version) => {
+            let private_entered =
+                is_private_or_local_ip(entered_host) && !is_this_machine_alias(entered_host);
+            if !private_entered {
+                return QbitDiagnosis::Healthy { version: version.clone() };
+            }
+            let entered_is_own = entered_host
+                .parse::<IpAddr>()
+                .map(|ip| own_ips.contains(&ip))
+                .unwrap_or(false);
+            match entered_probe {
+                // Entered address answers: a live endpoint (this
+                // machine's LAN spelling or another machine), not
+                // a stale address to heal away. Healthy.
+                Some(QbitProbe::Qbit(_))
+                | Some(QbitProbe::Forbidden)
+                | Some(QbitProbe::Other(_)) => {
+                    QbitDiagnosis::Healthy { version: version.clone() }
+                }
+                // Still-ours LAN IP timing out under a proxy env that
+                // does not bypass it: the curl/browser hijack case.
+                Some(QbitProbe::Timeout)
+                    if entered_is_own && proxy_env && !no_proxy_covers_entered =>
+                {
+                    QbitDiagnosis::ProxyHijack { entered }
+                }
+                // Entered does not answer (timeout/refused) while
+                // loopback qBit is up: stale DHCP address. Heal.
+                _ => QbitDiagnosis::StaleLanIpHealed {
+                    healed_url: format!("http://127.0.0.1:{port}"),
+                    entered,
+                },
+            }
+        }
+        QbitProbe::Refused => match entered_probe {
+            Some(QbitProbe::Qbit(_)) => {
+                QbitDiagnosis::BindOrFirewall { entered, port }
+            }
+            Some(QbitProbe::Forbidden) => QbitDiagnosis::Banned,
+            _ => QbitDiagnosis::Down { port },
+        },
+        QbitProbe::Timeout => QbitDiagnosis::BindOrFirewall { entered, port },
+        QbitProbe::Other(detail) => {
+            QbitDiagnosis::NotQbit { detail: detail.clone() }
+        }
+    }
+}
+
+/// Is a proxy set in this process environment? (nyams service calls
+/// bypass it regardless; this only feeds diagnosis messages.)
+pub fn proxy_env_present() -> bool {
+    [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+}
+
+/// Does a `no_proxy`/`NO_PROXY` value bypass `host`? Entries may be
+/// exact hosts, `.suffix` domains, `*`, or CIDR-ish `192.168.0.0/16`
+/// / wildcard `192.168.*` spellings.
+pub fn proxy_bypasses_host(no_proxy: &str, host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    no_proxy.split(',').any(|raw| {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            return false;
+        }
+        if entry == "*" || entry == host {
+            return true;
+        }
+        if let Some(suffix) = entry.strip_prefix('.') {
+            return host == suffix || host.ends_with(&entry);
+        }
+        if let Some(prefix) = entry.strip_suffix(".*") {
+            return host.starts_with(&format!("{prefix}."));
+        }
+        if let Some((net, bits)) = entry.split_once('/') {
+            if let (Ok(net), Ok(bits), Ok(ip)) = (
+                net.parse::<std::net::Ipv4Addr>(),
+                bits.parse::<u32>(),
+                host.parse::<std::net::Ipv4Addr>(),
+            ) {
+                if bits <= 32 {
+                    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                    return (u32::from(net) & mask) == (u32::from(ip) & mask);
+                }
+            }
+        }
+        false
+    })
 }
 
 /// Is the entered host this machine? Loopback aliases, the local
@@ -1449,11 +1963,115 @@ pub fn is_this_machine(entered: &str) -> bool {
 // 127.0.0.1:7897 from a host-native install) is dead inside a bridge
 // container: its loopback is the container, not the host. Every
 // outbound Arr connection (qBittorrent test, Prowlarr sync) then
-// fails. Reconcile repairs the host config defensively: a loopback
-// proxy host is rewritten to the address that reaches the host from
-// this container's network mode, local addresses bypass the proxy,
-// and everything else — type, port, credentials, bypass filter, and
-// any non-loopback proxy host the user chose — is preserved exactly.
+// fails. Reconcile repairs the host config defensively: only a
+// loopback/gateway-alias proxy host is rewritten to the address
+// that reaches the host from this container's network mode (a
+// private-IP proxy host may be a deliberate LAN proxy on another
+// machine and is preserved verbatim), local
+// addresses bypass the proxy — both the boolean
+// `proxyBypassLocalAddresses` and the `proxyBypassFilter` regex
+// (Servarr's only bypass-list field; `proxyIgnoredAddresses` /
+// `ignoredAddresses` lists are merged too when a build exposes
+// them) — and everything else (type, port, credentials, the user's
+// own bypass-filter terms, any hostname proxy the user chose) is
+// preserved.
+
+/// Host patterns that must always bypass a persisted Servarr proxy:
+/// own services are never proxied (a LAN/private target through a
+/// 127.0.0.1:7897-style proxy times out when no_proxy-style bypass
+/// does not cover it).
+pub const PROXY_BYPASS_HOSTS: [&str; 16] = [
+    "host.containers.internal",
+    "192.168.*",
+    "10.*",
+    "172.16.*",
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "sonarr",
+    "radarr",
+    "lidarr",
+    "prowlarr",
+    "qbittorrent",
+    "bazarr",
+    "jellyfin",
+    "seerr",
+    "flaresolverr",
+];
+
+/// Anchored alternatives of [`PROXY_BYPASS_FILTER`], one per bypass
+/// host/range: gateway, RFC1918, loopback (v4+v6), CGNAT
+/// 100.64.0.0/10, and the nyams service-DNS names (container-to-
+/// container traffic must never go through a host proxy).
+const PROXY_BYPASS_ALTERNATIVES: [&str; 17] = [
+    r"host\.containers\.internal",
+    r"192\.168\..*",
+    r"10\..*",
+    r"172\.(1[6-9]|2[0-9]|3[01])\..*",
+    r"localhost",
+    r"127\.0\.0\.1",
+    r"::1",
+    r"100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*",
+    r"sonarr",
+    r"radarr",
+    r"lidarr",
+    r"prowlarr",
+    r"qbittorrent",
+    r"bazarr",
+    r"jellyfin",
+    r"seerr",
+    r"flaresolverr",
+];
+
+/// Servarr `proxyBypassFilter` regex for local/service hosts.
+/// Fully anchored `^(...)$`: an unanchored `localhost` alternative
+/// also matches `notlocalhost.evil.example`, and `192\.168\..*`
+/// matches `192.168.evil.example` — substring matches must not
+/// count as bypass coverage.
+pub const PROXY_BYPASS_FILTER: &str = r"^(host\.containers\.internal|192\.168\..*|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|localhost|127\.0\.0\.1|::1|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*|sonarr|radarr|lidarr|prowlarr|qbittorrent|bazarr|jellyfin|seerr|flaresolverr)$";
+
+/// Does a persisted bypass filter already cover the local hosts?
+/// Strict: our exact anchored filter as a substring, or every
+/// alternative present in anchored `^alt$` form. A loose substring
+/// (`localhost` inside some other pattern) is a false positive and
+/// does not count.
+fn proxy_bypass_filter_covers(filter: &str) -> bool {
+    if filter.contains(PROXY_BYPASS_FILTER) {
+        return true;
+    }
+    PROXY_BYPASS_ALTERNATIVES
+        .iter()
+        .all(|alt| filter.contains(&format!("^{alt}$")))
+}
+
+/// Merge [`PROXY_BYPASS_FILTER`] into the user's filter, preserving
+/// their terms verbatim as one alternation branch.
+fn merged_proxy_bypass_filter(existing: &str) -> String {
+    let existing = existing.trim();
+    if existing.is_empty() {
+        PROXY_BYPASS_FILTER.to_string()
+    } else if proxy_bypass_filter_covers(existing) {
+        existing.to_string()
+    } else {
+        format!("({existing})|({PROXY_BYPASS_FILTER})")
+    }
+}
+
+/// Merge [`PROXY_BYPASS_HOSTS`] into a comma-separated ignored-
+/// addresses list, preserving existing entries.
+fn merged_ignored_addresses(existing: &str) -> String {
+    let mut entries: Vec<String> = existing
+        .split(',')
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect();
+    for host in PROXY_BYPASS_HOSTS {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
+            entries.push(host.to_string());
+        }
+    }
+    entries.join(",")
+}
 
 #[derive(PartialEq)]
 pub enum HostProxyPlan {
@@ -1542,8 +2160,12 @@ pub fn plan_host_proxy_fix(
 
     // The address that reaches a host-side proxy from this container.
     // host.containers.internal is meaningless on host-net (and vice
-    // versa loopback is the container itself on bridge), so both
-    // this-machine spellings are normalized to the mode's address.
+    // versa loopback is the container itself on bridge), so only
+    // loopback/gateway-alias spellings are normalized to the mode's
+    // address. A private-IP proxy host is preserved verbatim: it
+    // may be a deliberate proxy on another LAN machine, and there
+    // is no probe evidence here to call it stale. Hostname proxies
+    // are likewise the user's explicit choice.
     let this_machine_proxy = is_this_machine_alias(&host);
     let wanted_host = if this_machine_proxy {
         if arr_host_network {
@@ -1560,8 +2182,41 @@ pub fn plan_host_proxy_fix(
         .copied()
         .unwrap_or("proxyBypassLocalAddresses");
     let bypass_on = config_bool(actual, &BYPASS_KEYS) == Some(true);
+    // Bypass list: Servarr's field is the proxyBypassFilter regex.
+    // Some builds/forks expose an ignored-addresses list instead or
+    // as well; merge into whichever fields actually exist, and
+    // create proxyBypassFilter when neither does.
+    const FILTER_KEYS: [&str; 2] = ["proxyBypassFilter", "proxyBypassFilters"];
+    const IGNORED_KEYS: [&str; 3] = [
+        "proxyIgnoredAddresses",
+        "ignoredAddresses",
+        "proxyBypassList",
+    ];
+    let filter_key = FILTER_KEYS
+        .iter()
+        .find(|k| actual.contains_key(**k))
+        .copied();
+    let existing_filter = filter_key
+        .and_then(|k| actual.get(k))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let filter_ok = proxy_bypass_filter_covers(existing_filter);
+    let ignored_key = IGNORED_KEYS
+        .iter()
+        .find(|k| actual.contains_key(**k))
+        .copied();
+    let existing_ignored = ignored_key
+        .and_then(|k| actual.get(k))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ignored_ok = ignored_key.is_none()
+        || PROXY_BYPASS_HOSTS.iter().all(|h| {
+            existing_ignored
+                .split(',')
+                .any(|e| e.trim().eq_ignore_ascii_case(h))
+        });
 
-    if wanted_host == host && bypass_on {
+    if wanted_host == host && bypass_on && filter_ok && ignored_ok {
         return HostProxyPlan::Noop {
             reason: format!("proxy {host} already reachable with local bypass on"),
         };
@@ -1576,6 +2231,22 @@ pub fn plan_host_proxy_fix(
     if !bypass_on {
         payload.insert(bypass_key.to_string(), json!(true));
         changes.push("bypass proxy for local addresses".to_string());
+    }
+    if !filter_ok {
+        payload.insert(
+            filter_key.unwrap_or("proxyBypassFilter").to_string(),
+            json!(merged_proxy_bypass_filter(existing_filter)),
+        );
+        changes.push(
+            "proxy bypass filter covers host.containers.internal, private/CGNAT              ranges, localhost/loopback, and service DNS names"
+                .to_string(),
+        );
+    }
+    if !ignored_ok {
+        if let Some(key) = ignored_key {
+            payload.insert(key.to_string(), json!(merged_ignored_addresses(existing_ignored)));
+            changes.push("proxy ignored addresses cover local/LAN hosts".to_string());
+        }
     }
     // Port/type/credentials/filter are preserved by construction
     // (full-object clone); say so, with the port when known.

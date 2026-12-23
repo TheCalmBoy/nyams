@@ -1,12 +1,15 @@
 use nyams_doctor::doctor::api::{
-    arr_outcome, http_get, qbit_outcome, qbit_outcome_for, qbit_target, HttpResponse, ARR,
-    QBIT_WEBUI_PORT,
+    arr_outcome, http_get, http_probe, proxy_bypasses_host, proxy_env_set, qbit_diagnosis_outcome,
+    qbit_outcome, qbit_outcome_for, qbit_target, qbit_target_with_probes, HttpProbe,
+    HttpResponse, ARR, QBIT_WEBUI_PORT,
 };
 use nyams_doctor::doctor::config::{compose_drift, env_lint, known_keys, parse_env};
 use nyams_doctor::doctor::containers::states;
 use nyams_doctor::doctor::host::{disk_outcome, parse_df};
 use nyams_doctor::doctor::render::{render_json, render_text};
-use nyams_doctor::doctor::wiring::{expected_qbit_host, qbit_host_for_arr, wiring_outcome, wiring_outcome_for};
+use nyams_doctor::doctor::wiring::{
+    expected_qbit_host, qbit_host_for_arr, wiring_curl_args, wiring_outcome, wiring_outcome_for,
+};
 use nyams_doctor::doctor::{exit_code, Ctx, Status};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -223,10 +226,18 @@ fn legacy_keys_not_unknown() {
         VPN_PASSWORD=x\nVPN_PORT_FORWARDING=true\n\
         VPN_PORT_FORWARDING_PROVIDER=airvpn\nVPN_SERVICE=airvpn\n\
         VPN_TYPE=wireguard\nVPN_USER=x\n\
-        NYAMS_DASHBOARD_AUTOSTART=true\nNYAMS_ADMIN_USERNAME=admin\n";
+        NYAMS_DASHBOARD_AUTOSTART=true\nNYAMS_ADMIN_USERNAME=admin\n\
+        QBITTORRENT_LOCAL_ENABLED=false\n";
     let out = env_lint(&ctx(env, "", ""));
     assert!(!has(&out, "env.unknown", Status::Warn), "{out:?}");
-    for key in ["NYAMS_DASHBOARD_AUTOSTART", "WATCHTOWER_OPT_IN", "SILO_SECRET_KEY"] {
+    for key in [
+        "NYAMS_DASHBOARD_AUTOSTART",
+        "WATCHTOWER_OPT_IN",
+        "SILO_SECRET_KEY",
+        // Legacy derived key: known via config EXTRA_KNOWN_KEYS, so
+        // doctor's list (schema + extra) carries it too.
+        "QBITTORRENT_LOCAL_ENABLED",
+    ] {
         assert!(known_keys().contains(&key), "{key} missing from known_keys");
     }
     // A real typo still warns, suffix heuristics gone.
@@ -441,6 +452,13 @@ fn fix_text_never_names_nonexistent_commands() {
         assert!(!fix.contains("nyams reconcile"), "{fix}");
         assert!(!fix.contains("--verbose"), "{fix}");
     }
+    // Unreachable-qBit fix is the automatic path only: `nyams start`
+    // regenerates compose + auto-reconciles, so no manual re-save
+    // setup / restart instructions.
+    let wiring_down_fix = outcomes[1].fix.clone().unwrap_or_default();
+    assert!(wiring_down_fix.contains("nyams start"), "{wiring_down_fix}");
+    assert!(!wiring_down_fix.contains("re-save"), "{wiring_down_fix}");
+    assert!(!wiring_down_fix.contains("nyams restart"), "{wiring_down_fix}");
     // Wiring identity: 403 warns, foreign 200 fails, version passes.
     assert_eq!(outcomes[2].status, Status::Warn);
     assert_eq!(outcomes[3].status, Status::Fail);
@@ -448,4 +466,130 @@ fn fix_text_never_names_nonexistent_commands() {
         wiring_outcome_body("sonarr", "127.0.0.1", 8081, Some(("200", "v5.0.0"))).status,
         Status::Pass
     );
+}
+
+// 0.2.2 exact fixture: stored external qBit http://192.168.100.46:8080
+// is stale (host renumbered to .50 by DHCP), qBit up on loopback,
+// proxy env 127.0.0.1:7897 with no_proxy covering localhost only.
+// Evidence gate: entered probe fails + loopback answers -> probe
+// loopback, wire Arr to host.containers.internal, WARN
+// stale-IP-healed — never timeout-FAIL on the stored LAN IP. An
+// entered address that answers is another machine, verbatim.
+#[test]
+fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
+    let c = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://192.168.100.46:8080\n",
+        "",
+        "",
+    );
+    // User case via injected probes: .46 fails, loopback 8080 up.
+    let target = qbit_target_with_probes(&c, &|host, port| {
+        assert_eq!(port, 8080);
+        host == "127.0.0.1"
+    })
+    .unwrap()
+    .expect("enabled");
+    assert_eq!(target.entered_host, "192.168.100.46");
+    assert!(target.entered_private_ip && target.this_machine && target.external);
+    assert_eq!(target.probe_authority(), "127.0.0.1:8080");
+    assert_eq!(qbit_host_for_arr(&target, "nyams"), "host.containers.internal");
+    assert_eq!(qbit_host_for_arr(&target, "host"), "127.0.0.1");
+    // Entered answers (NAS qBit): other machine, verbatim wiring,
+    // loopback never probed for the gate.
+    let nas = qbit_target_with_probes(&c, &|host, _| {
+        assert_eq!(host, "192.168.100.46", "entered answers: no loopback probe");
+        true
+    })
+    .unwrap()
+    .expect("enabled");
+    assert!(nas.entered_private_ip && !nas.this_machine);
+    assert_eq!(nas.probe_authority(), "192.168.100.46:8080");
+    assert_eq!(qbit_host_for_arr(&nas, "nyams"), "192.168.100.46");
+    assert_eq!(qbit_host_for_arr(&nas, "host"), "192.168.100.46");
+    // Neither answers: no evidence, not this machine.
+    let dead = qbit_target_with_probes(&c, &|_, _| false).unwrap().expect("enabled");
+    assert!(!dead.this_machine);
+    assert_eq!(dead.probe_authority(), "192.168.100.46:8080");
+    // https private IP: never rewritten, never probed.
+    let https = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=https://192.168.100.46:8443\n",
+        "",
+        "",
+    );
+    let https_target =
+        qbit_target_with_probes(&https, &|_, _| panic!("https must not be probed"))
+            .unwrap()
+            .expect("enabled");
+    assert!(https_target.use_ssl && !https_target.this_machine);
+    assert_eq!(https_target.probe_authority(), "192.168.100.46:8443");
+    assert_eq!(qbit_host_for_arr(&https_target, "nyams"), "192.168.100.46");
+
+    // Proxy fixture classification.
+    assert!(proxy_env_set([("http_proxy", "http://127.0.0.1:7897")]));
+    assert!(!proxy_bypasses_host("localhost,127.0.0.1", "192.168.100.46"));
+    assert!(proxy_bypasses_host("localhost,127.0.0.1", "127.0.0.1"));
+    assert!(proxy_bypasses_host("192.168.*", "192.168.100.46"));
+    assert!(proxy_bypasses_host("192.168.0.0/16", "192.168.100.46"));
+
+    let up = HttpProbe::Response(HttpResponse { status: 200, body: "v5.0.0".into() });
+    // Stale (not own any more) + loopback up + entered timeout +
+    // proxy env not bypassing LAN: WARN healed, fix names loopback URL.
+    let out = qbit_diagnosis_outcome(&target, &up, Some(&HttpProbe::Timeout), false, true, false);
+    assert_eq!(out.status, Status::Warn, "{out:?}");
+    assert!(out.detail.contains("stale LAN IP healed"), "{}", out.detail);
+    assert!(out.detail.contains("127.0.0.1:8080"), "{}", out.detail);
+    assert!(out.detail.contains("host.containers.internal:8080"), "{}", out.detail);
+    let fix = out.fix.clone().unwrap();
+    assert!(fix.contains("http://127.0.0.1:8080"), "{fix}");
+    // Still-own LAN IP + same proxy fixture: proxy hijack named,
+    // with the doctor probe itself bypassing the proxy.
+    let out = qbit_diagnosis_outcome(&target, &up, Some(&HttpProbe::Timeout), true, true, false);
+    assert_eq!(out.status, Status::Warn, "{out:?}");
+    assert!(out.detail.contains("proxy"), "{}", out.detail);
+    assert!(out.detail.contains("no_proxy"), "{}", out.detail);
+    assert!(out.detail.contains("times out even bypassing the proxy"), "{}", out.detail);
+    assert!(out.detail.contains("firewall/bind"), "{}", out.detail);
+    assert!(out.detail.contains("may also hijack curl"), "{}", out.detail);
+    // Entered also answers: PASS healthy, LAN IP fragile note,
+    // not a stale-healed WARN.
+    let out = qbit_diagnosis_outcome(&target, &up, Some(&up), false, true, false);
+    assert_eq!(out.status, Status::Pass, "{out:?}");
+    assert!(out.detail.contains("fragile"), "{}", out.detail);
+    assert!(!out.detail.contains("stale LAN IP healed"), "{}", out.detail);
+    // Only entered answers and it is not ours (NAS): PASS as entered.
+    let out = qbit_diagnosis_outcome(
+        &target, &HttpProbe::Refused, Some(&up), false, false, true,
+    );
+    assert_eq!(out.status, Status::Pass, "{out:?}");
+    assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
+    // Down vs ban vs bind are distinct FAILs.
+    let down = qbit_diagnosis_outcome(
+        &target, &HttpProbe::Refused, Some(&HttpProbe::Timeout), false, true, false,
+    );
+    assert_eq!(down.status, Status::Fail);
+    assert!(down.detail.contains("connection refused"), "{}", down.detail);
+    let banned = qbit_diagnosis_outcome(
+        &target,
+        &HttpProbe::Response(HttpResponse { status: 403, body: "banned".into() }),
+        None, false, false, true,
+    );
+    assert_eq!(banned.status, Status::Fail);
+    assert!(banned.detail.contains("403"), "{}", banned.detail);
+    let bind = qbit_diagnosis_outcome(&target, &HttpProbe::Refused, Some(&up), true, false, true);
+    assert_eq!(bind.status, Status::Fail);
+    assert!(bind.detail.contains("bound to the LAN interface"), "{}", bind.detail);
+
+    // Wiring probe bypasses any proxy, always.
+    let args = wiring_curl_args("sonarr", "http://host.containers.internal:8080/api/v2/app/version");
+    let joined = args.join(" ");
+    assert!(joined.contains("--noproxy *"), "{joined}");
+    assert!(joined.contains("host.containers.internal:8080"), "{joined}");
+    // Refused is classified, not collapsed to a generic timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    assert!(matches!(
+        http_probe("127.0.0.1", port, "/api/v2/app/version", &[], Duration::from_secs(2)),
+        HttpProbe::Refused
+    ));
 }

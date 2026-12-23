@@ -367,12 +367,21 @@ schema! {
 }
 
 /// Known `.env` keys that are deliberately not schema fields:
-/// `NYAMS_ADMIN_USERNAME` is legacy/ignored (password-only login) and
+/// `NYAMS_ADMIN_USERNAME` is legacy/ignored (password-only login),
+/// `QBITTORRENT_LOCAL_ENABLED` is the legacy derived key the Python
+/// version wrote (`QBITTORRENT_ENABLED && QBITTORRENT_MODE == local`,
+/// for compose interpolation; compose now derives it itself), and
 /// `NYAMS_DASHBOARD_AUTOSTART` is owned by the autostart module, which
 /// reads/writes it through `Config::unknown` — making it a schema field
-/// would duplicate it on save. Both are known, not typos, so neither
-/// config nor doctor may warn "unknown key" for them.
-pub const EXTRA_KNOWN_KEYS: &[&str] = &["NYAMS_ADMIN_USERNAME", "NYAMS_DASHBOARD_AUTOSTART"];
+/// would duplicate it on save. All are known, not typos, so neither
+/// config nor doctor may warn "unknown key" for them. The two legacy
+/// keys are parsed and dropped (see `from_str`), so the next save
+/// migrates them out of `.env`; autostart rides along in `unknown`.
+pub const EXTRA_KNOWN_KEYS: &[&str] = &[
+    "NYAMS_ADMIN_USERNAME",
+    "NYAMS_DASHBOARD_AUTOSTART",
+    "QBITTORRENT_LOCAL_ENABLED",
+];
 
 /// Is `key` a known `.env` key (schema field or extra known key)?
 /// The one check doctor's env lint uses; no suffix heuristics.
@@ -444,6 +453,22 @@ impl Config {
             if entry.key == "NYAMS_ADMIN_USERNAME" {
                 cfg.warnings.push(format!(
                     "{source}:{}: NYAMS_ADMIN_USERNAME is ignored; dashboard login is password-only",
+                    entry.line
+                ));
+                continue;
+            }
+            // Legacy derived key: ignored whatever its value (empty
+            // or junk included — it is derived data, not user
+            // intent, so it is never an error), noted, dropped on
+            // save. It must never map onto qbittorrent_enabled/mode:
+            // `false` in a legacy .env usually means "external
+            // qBittorrent", not "disabled", and a stale `true` must
+            // not override an external mode. QBITTORRENT_ENABLED +
+            // QBITTORRENT_MODE are authoritative; compose derives
+            // the container env from them.
+            if entry.key == "QBITTORRENT_LOCAL_ENABLED" {
+                cfg.warnings.push(format!(
+                    "{source}:{}: QBITTORRENT_LOCAL_ENABLED is a legacy derived key and is ignored; QBITTORRENT_ENABLED + QBITTORRENT_MODE are authoritative",
                     entry.line
                 ));
                 continue;

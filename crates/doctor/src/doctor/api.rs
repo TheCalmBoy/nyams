@@ -1,7 +1,7 @@
 use super::{Ctx, Outcome, Section};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 const S: Section = Section::Api;
@@ -19,6 +19,7 @@ pub const QBIT_WEBUI_PORT: u16 = 8081;
 /// `http://127.0.0.1:8080` — probing 8081 there checks the wrong
 /// service and wiring to `host.containers.internal:8081` never lands).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct QbitTarget {
     /// Host as entered (`127.0.0.1` for local qBit).
     pub entered_host: String,
@@ -31,6 +32,13 @@ pub struct QbitTarget {
     pub url_base: String,
     pub this_machine: bool,
     pub external: bool,
+    /// Entered host is a private/local IP literal (not loopback):
+    /// a this-machine candidate whose stored LAN IP may be stale
+    /// (DHCP renumbered the host, e.g. entered 192.168.100.46, host
+    /// now .50) — or another machine (NAS). Doctor probes both the
+    /// entered address and loopback and lets the evidence decide;
+    /// `this_machine` is only set when proven (see [`qbit_target`]).
+    pub entered_private_ip: bool,
 }
 
 impl QbitTarget {
@@ -43,6 +51,7 @@ impl QbitTarget {
             url_base: String::new(),
             this_machine: true,
             external: false,
+            entered_private_ip: false,
         }
     }
 
@@ -91,11 +100,154 @@ pub fn is_this_machine(host: &str) -> bool {
     )
 }
 
+/// Loopback / RFC1918 / CGNAT / link-local / ULA IP literal. For
+/// qBittorrent such an entered host is only a this-machine
+/// candidate, never proof: a stored LAN IP goes stale when DHCP
+/// renumbers the host (entered 192.168.100.46, host now .50 —
+/// loopback answers, stored address times out), but the same
+/// shape is a NAS qBittorrent on another machine. This-machine
+/// treatment requires evidence (proven own address, or entered
+/// probe fails while loopback answers); an entered address that
+/// answers is used verbatim. Mirrors nyams-arr's
+/// `is_private_or_local_ip` (doctor stays dependency-light).
+pub fn is_private_or_local_ip(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let o = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        Ok(IpAddr::V6(ip)) => {
+            let seg = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// This-machine candidate for qBittorrent: alias or private/local IP.
+pub fn is_qbit_this_machine_candidate(host: &str) -> bool {
+    is_this_machine(host) || is_private_or_local_ip(host)
+}
+
+/// Is `ip` still one of this host's own addresses? UDP-connect
+/// trick: connect sends nothing, it only fixes the route; if the
+/// source address is the destination itself, the address is ours.
+/// Distinguishes a still-ours LAN IP (proxy/firewall timeout) from
+/// a stale one (DHCP moved the host).
+pub fn ip_is_own(ip: IpAddr) -> bool {
+    let bind: IpAddr = if ip.is_ipv6() {
+        match "::".parse() { Ok(v) => v, Err(_) => return false }
+    } else {
+        match "0.0.0.0".parse() { Ok(v) => v, Err(_) => return false }
+    };
+    let Ok(socket) = UdpSocket::bind((bind, 0)) else { return false };
+    if socket.connect((ip, 9)).is_err() {
+        return false;
+    }
+    socket.local_addr().is_ok_and(|a| a.ip() == ip)
+}
+
+/// Proxy variables present in a (name, value) list — pure core of
+/// [`proxy_env_present`], for tests with the exact user fixture
+/// (proxy on 127.0.0.1:7897, no_proxy covering localhost only).
+pub fn proxy_env_set<'a>(vars: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    vars.into_iter().any(|(k, v)| {
+        matches!(
+            k,
+            "http_proxy" | "https_proxy" | "all_proxy"
+                | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+        ) && !v.trim().is_empty()
+    })
+}
+
+/// Is a proxy set in this process environment? Doctor probes bypass
+/// it always (raw TcpStream); this only feeds diagnosis messages.
+pub fn proxy_env_present() -> bool {
+    [
+        "http_proxy", "https_proxy", "all_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// Combined no_proxy/NO_PROXY value from the process environment.
+pub fn no_proxy_value() -> String {
+    ["no_proxy", "NO_PROXY"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Does a `no_proxy` value bypass `host`? Exact, `.suffix`, `*`,
+/// `192.168.*` wildcard and CIDR entries all count.
+pub fn proxy_bypasses_host(no_proxy: &str, host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    no_proxy.split(',').any(|raw| {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            return false;
+        }
+        if entry == "*" || entry == host {
+            return true;
+        }
+        if let Some(suffix) = entry.strip_prefix('.') {
+            return host == suffix || host.ends_with(&entry);
+        }
+        if let Some(prefix) = entry.strip_suffix(".*") {
+            return host.starts_with(&format!("{prefix}."));
+        }
+        if let Some((net, bits)) = entry.split_once('/') {
+            if let (Ok(net), Ok(bits), Ok(ip)) = (
+                net.parse::<std::net::Ipv4Addr>(),
+                bits.parse::<u32>(),
+                host.parse::<std::net::Ipv4Addr>(),
+            ) {
+                if bits <= 32 {
+                    let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+                    return (u32::from(net) & mask) == (u32::from(ip) & mask);
+                }
+            }
+        }
+        false
+    })
+}
+
 /// Derive the qBit target from `.env`. `Ok(None)` = disabled;
 /// `Err(reason)` = enabled but unusable config (bad mode, external
 /// without a URL, malformed URL) — reported, never probed at a
 /// guessed 8081.
+/// TCP connect probe for the evidence gate (raw socket: no proxy
+/// env can hijack it, ~1500ms like reconcile).
+fn tcp_answers(host: &str, port: u16) -> bool {
+    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+        Ok(addrs) => addrs.collect(),
+        Err(_) => return false,
+    };
+    addrs
+        .iter()
+        .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(1500)).is_ok())
+}
+
 pub fn qbit_target(ctx: &Ctx) -> Result<Option<QbitTarget>, String> {
+    qbit_target_with_probes(ctx, &tcp_answers)
+}
+
+/// [`qbit_target`] with the TCP probe injected, so the evidence
+/// gate is testable without sockets: `answers(host, port)`.
+pub fn qbit_target_with_probes(
+    ctx: &Ctx,
+    answers: &dyn Fn(&str, u16) -> bool,
+) -> Result<Option<QbitTarget>, String> {
     if !ctx.enabled("QBITTORRENT_ENABLED", true) {
         return Ok(None);
     }
@@ -115,7 +267,27 @@ pub fn qbit_target(ctx: &Ctx) -> Result<Option<QbitTarget>, String> {
             }
             let (host, port, use_ssl, url_base) =
                 parse_qbit_url(url).map_err(|e| format!("QBITTORRENT_EXTERNAL_URL: {e}"))?;
-            let this_machine = is_this_machine(&host);
+            // Evidence gate, same as reconcile: this-machine only
+            // when (a) proven (loopback alias or own interface IP)
+            // over http, or (b) http private-IP candidate whose
+            // entered host:port probe fails while loopback:port
+            // answers (stale DHCP address). An entered address
+            // that answers is another machine: probe/wire verbatim.
+            // https is never rewritten (TLS name validation).
+            let proven = is_this_machine(&host)
+                || host.parse::<IpAddr>().is_ok_and(ip_is_own);
+            let this_machine = if use_ssl {
+                false
+            } else if proven {
+                true
+            } else if is_private_or_local_ip(&host) && !answers(&host, port) {
+                let loopback = if host.contains(':') { "::1" } else { "127.0.0.1" };
+                answers(loopback, port)
+            } else {
+                false
+            };
+            let entered_private_ip =
+                !use_ssl && is_private_or_local_ip(&host) && !is_this_machine(&host);
             Ok(Some(QbitTarget {
                 probe_host: if this_machine {
                     "127.0.0.1".to_string()
@@ -128,6 +300,7 @@ pub fn qbit_target(ctx: &Ctx) -> Result<Option<QbitTarget>, String> {
                 url_base,
                 this_machine,
                 external: true,
+                entered_private_ip,
             }))
         }
         Some(other) => Err(format!(
@@ -200,21 +373,61 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-/// Minimal HTTP/1.1 GET over TcpStream. Redirects are never followed
+/// Diagnosed probe result: refused vs timeout vs answered is the
+/// difference between "qBit down", "stale IP / firewall / proxy
+/// hijack" and "ban", so doctor never collapses them into None.
+pub enum HttpProbe {
+    Response(HttpResponse),
+    Refused,
+    Timeout,
+    Other(String),
+}
+
+fn probe_error(e: &std::io::Error) -> HttpProbe {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::ConnectionRefused => HttpProbe::Refused,
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => HttpProbe::Timeout,
+        _ => HttpProbe::Other(e.to_string()),
+    }
+}
+
+/// Minimal HTTP/1.1 GET over TcpStream, diagnosed. Raw socket: the
+/// process proxy environment (http_proxy=127.0.0.1:7897 etc.) can
+/// never hijack a doctor probe. Redirects are never followed
 /// (API-key leak prevention). Hostnames resolve (external qBit on
 /// another machine); each resolved address gets one connect attempt.
-pub fn http_get(host: &str, port: u16, path: &str, headers: &[(&str, &str)], timeout: Duration) -> Option<HttpResponse> {
-    let addrs: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
+pub fn http_probe(host: &str, port: u16, path: &str, headers: &[(&str, &str)], timeout: Duration) -> HttpProbe {
+    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+        Ok(addrs) => addrs.collect(),
+        Err(e) => return HttpProbe::Other(format!("resolve {host}: {e}")),
+    };
+    if addrs.is_empty() {
+        return HttpProbe::Other(format!("resolve {host}: no addresses"));
+    }
     let mut stream = None;
+    let mut last_err = None;
     for addr in &addrs {
-        if let Ok(s) = TcpStream::connect_timeout(addr, timeout) {
-            stream = Some(s);
-            break;
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
         }
     }
-    let mut stream = stream?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+    let Some(mut stream) = stream else {
+        return last_err.as_ref().map_or_else(
+            || HttpProbe::Other("connect failed".to_string()),
+            probe_error,
+        );
+    };
+    if let Err(e) = stream.set_read_timeout(Some(timeout)) {
+        return probe_error(&e);
+    }
+    if let Err(e) = stream.set_write_timeout(Some(timeout)) {
+        return probe_error(&e);
+    }
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         authority(host, port)
@@ -223,10 +436,24 @@ pub fn http_get(host: &str, port: u16, path: &str, headers: &[(&str, &str)], tim
         let _ = write!(req, "{k}: {v}\r\n");
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        return probe_error(&e);
+    }
     let mut raw = String::new();
-    stream.take(256 * 1024).read_to_string(&mut raw).ok()?;
-    parse_response(&raw)
+    if let Err(e) = stream.take(256 * 1024).read_to_string(&mut raw) {
+        return probe_error(&e);
+    }
+    match parse_response(&raw) {
+        Some(resp) => HttpProbe::Response(resp),
+        None => HttpProbe::Other("unparseable HTTP response".to_string()),
+    }
+}
+
+pub fn http_get(host: &str, port: u16, path: &str, headers: &[(&str, &str)], timeout: Duration) -> Option<HttpResponse> {
+    match http_probe(host, port, path, headers, timeout) {
+        HttpProbe::Response(resp) => Some(resp),
+        _ => None,
+    }
 }
 
 pub fn parse_response(raw: &str) -> Option<HttpResponse> {
@@ -504,6 +731,166 @@ fn is_qbit_version(body: &str) -> bool {
         && matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Diagnosed qBit row from loopback + entered-host probes. Pure, so
+/// the exact user fixture is a unit test: entered 192.168.100.46:8080
+/// (stale, host now .50), loopback 200 version, entered timeout,
+/// proxy env set with no_proxy covering localhost only -> WARN
+/// stale-IP-healed, never a bare timeout FAIL. Entered also
+/// answering is PASS (healthy; a LAN IP is fragile, not stale).
+/// Down, ban (403), bind/firewall (own LAN IP answers, loopback
+/// refused; or loopback timeout) and proxy hijack (still-ours LAN
+/// IP timing out even bypassing the proxy, proxy env not bypassing
+/// it for curl) are distinct.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+pub fn qbit_diagnosis_outcome(
+    target: &QbitTarget,
+    loopback: &HttpProbe,
+    entered: Option<&HttpProbe>,
+    entered_is_own: bool,
+    proxy_env: bool,
+    no_proxy_covers_entered: bool,
+) -> Outcome {
+    let entered_authority = authority(&target.entered_host, target.port);
+    let loopback_authority = authority("127.0.0.1", target.port);
+    match loopback {
+        HttpProbe::Response(r) if r.status == 403 => Outcome::fail(
+            "api.qbit",
+            S,
+            "qBittorrent answered 403 on 127.0.0.1 (IP-banned after failed logins, or auth required)",
+            "restart qBittorrent to clear ban, fix credentials in .env first; logins are not retried",
+        ),
+        HttpProbe::Response(r) if r.status == 200 && is_qbit_version(r.body.trim()) => {
+            if !target.entered_private_ip {
+                return Outcome::pass(
+                    "api.qbit",
+                    S,
+                    format!("qBittorrent {} at {}", r.body.trim(), target.probe_authority()),
+                );
+            }
+            // Entered also answers: healthy endpoint (own LAN
+            // spelling or another machine), not a stale address.
+            // PASS, with the LAN-IP fragility noted — never a
+            // stale-healed WARN or a rewrite suggestion.
+            if let Some(HttpProbe::Response(_)) = entered {
+                return Outcome::pass(
+                    "api.qbit",
+                    S,
+                    format!(
+                        "qBittorrent {} at {entered_authority} (also up on {loopback_authority});                          entered LAN IP is fragile — DHCP can renumber it, a hostname is sturdier",
+                        r.body.trim()
+                    ),
+                );
+            }
+            let entered_note = match entered {
+                Some(HttpProbe::Timeout) if entered_is_own && proxy_env && !no_proxy_covers_entered => {
+                    format!(
+                        "{entered_authority} times out even bypassing the proxy (doctor                          probes bypass it; firewall/bind on the LAN interface), and a proxy                          environment variable is set whose no_proxy does not cover {}, so the                          proxy may also hijack curl/browser requests to it",
+                        target.entered_host
+                    )
+                }
+                Some(HttpProbe::Timeout) => format!(
+                    "{entered_authority} times out (stale LAN IP after DHCP renumbering, or firewall)"
+                ),
+                Some(HttpProbe::Refused) => {
+                    format!("{entered_authority} refuses connections (stale LAN IP)")
+                }
+                _ => format!("stored LAN address {entered_authority} does not answer"),
+            };
+            Outcome::warn(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent {} up on {loopback_authority}; stale LAN IP healed: {entered_note};                      Arr uses host.containers.internal:{}",
+                    r.body.trim(),
+                    target.port
+                ),
+                format!(
+                    "nyams start rewrites QBITTORRENT_EXTERNAL_URL to http://127.0.0.1:{}                      (or set it manually); never store a LAN IP for an own service",
+                    target.port
+                ),
+            )
+        }
+        HttpProbe::Response(r) if r.status == 200 => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "port {} answered 200 on {loopback_authority} but not a qBittorrent version;                  another service is on the qBittorrent WebUI port",
+                target.port
+            ),
+            "check port assignments in dashboard Configuration",
+        ),
+        HttpProbe::Response(r) => Outcome::warn(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent HTTP {} on version probe at {loopback_authority} (auth required?)",
+                r.status
+            ),
+            "enable bypass-auth-for-localhost in qBittorrent Web UI settings",
+        ),
+        HttpProbe::Refused => match entered {
+            // Entered answers and it is not our address: another
+            // machine's qBittorrent, healthy as entered (loopback
+            // refusing is expected — nothing of ours is there).
+            Some(HttpProbe::Response(r))
+                if r.status == 200 && is_qbit_version(r.body.trim()) && !entered_is_own =>
+            {
+                Outcome::pass(
+                    "api.qbit",
+                    S,
+                    format!(
+                        "qBittorrent {} at {entered_authority}; entered LAN IP is fragile                          — DHCP can renumber it, a hostname is sturdier",
+                        r.body.trim()
+                    ),
+                )
+            }
+            Some(HttpProbe::Response(r)) if r.status == 200 && is_qbit_version(r.body.trim()) => {
+                Outcome::fail(
+                    "api.qbit",
+                    S,
+                    format!(
+                        "qBittorrent answers at {entered_authority} but connection refused on                          {loopback_authority}: bound to the LAN interface only"
+                    ),
+                    "set the qBittorrent Web UI bind address to * (all interfaces), then nyams start",
+                )
+            }
+            Some(HttpProbe::Response(r)) if r.status == 403 => Outcome::fail(
+                "api.qbit",
+                S,
+                format!("qBittorrent answered 403 at {entered_authority} (IP-banned or auth required)"),
+                "restart qBittorrent to clear ban, fix credentials in .env first",
+            ),
+            _ => Outcome::fail(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent not reachable on {loopback_authority} (connection refused):                      qBittorrent is down or its Web UI port is not {}",
+                    target.port
+                ),
+                format!("start qBittorrent, check Web UI port {}", target.port),
+            ),
+        },
+        HttpProbe::Timeout => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent probe times out even on {loopback_authority}: firewall dropping                  loopback, or qBittorrent bound to another interface only"
+            ),
+            format!(
+                "check `ss -tlnp` shows qBittorrent on *:{}, set Web UI bind to *, check firewall",
+                target.port
+            ),
+        ),
+        HttpProbe::Other(detail) => Outcome::fail(
+            "api.qbit",
+            S,
+            format!("qBittorrent probe at {loopback_authority} failed: {detail}"),
+            "nyams start; check qBittorrent is running and the Web UI port in dashboard Configuration",
+        ),
+    }
+}
+
 pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
     let target = match qbit_target(ctx) {
         Ok(None) => {
@@ -536,15 +923,49 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
             ),
         )];
     }
-    vec![qbit_outcome_for(
-        http_get(
+    if !target.entered_private_ip {
+        let probe = http_probe(
             &target.probe_host,
             target.port,
             &target.version_path(),
             &[],
             ctx.probe_timeout,
-        ),
+        );
+        let resp = match probe {
+            HttpProbe::Response(r) => Some(r),
+            _ => None,
+        };
+        return vec![qbit_outcome_for(resp, &target)];
+    }
+    // Private-IP candidate: probe loopback and the entered address
+    // separately and let the evidence classify stale vs healthy
+    // other-machine vs proxy-hijack vs bind. (probe_host already
+    // encodes the gate for wiring; diagnosis needs both answers.)
+    let loopback = http_probe(
+        "127.0.0.1",
+        target.port,
+        &target.version_path(),
+        &[],
+        ctx.probe_timeout,
+    );
+    let entered = http_probe(
+        &target.entered_host,
+        target.port,
+        &target.version_path(),
+        &[],
+        ctx.probe_timeout,
+    );
+    let entered_is_own = target
+        .entered_host
+        .parse::<IpAddr>()
+        .is_ok_and(ip_is_own);
+    vec![qbit_diagnosis_outcome(
         &target,
+        &loopback,
+        Some(&entered),
+        entered_is_own,
+        proxy_env_present(),
+        proxy_bypasses_host(&no_proxy_value(), &target.entered_host),
     )]
 }
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 struct Fake {
     replies: Mutex<VecDeque<(u16, Vec<u8>)>>,
     seen: Mutex<Vec<(String, String)>>,
+    bodies: Mutex<Vec<Option<Vec<u8>>>>,
 }
 impl Fake {
     fn new(replies: Vec<(u16, &str)>) -> Arc<Self> {
@@ -19,6 +20,7 @@ impl Fake {
                 replies.into_iter().map(|(s, b)| (s, b.as_bytes().to_vec())).collect(),
             ),
             seen: Mutex::new(Vec::new()),
+            bodies: Mutex::new(Vec::new()),
         })
     }
 }
@@ -29,10 +31,11 @@ impl Transport for Fake {
         method: &str,
         url: &str,
         _headers: &[(&str, &str)],
-        _body: Option<&[u8]>,
+        body: Option<&[u8]>,
         _timeout: Duration,
     ) -> ApiResult<Response> {
         self.seen.lock().unwrap().push((method.into(), url.into()));
+        self.bodies.lock().unwrap().push(body.map(|b| b.to_vec()));
         let (status, body) = self.replies.lock().unwrap().pop_front().unwrap();
         Ok(Response { status, headers: vec![], body })
     }
@@ -244,8 +247,17 @@ fn qbit_login_body_checked_and_ban_typed() {
 fn resolve_host_mode_aware() {
     assert_eq!(resolve_qbit_host("host.containers.internal", true), "127.0.0.1");
     assert_eq!(resolve_qbit_host("127.0.0.1", false), "host.containers.internal");
+    // Private IP is only a candidate, not proof (fresh-eyes P1: it
+    // may be a NAS): verbatim here; the evidence-gated caller that
+    // proved the stale-LAN-IP case passes gateway/loopback itself.
     assert_eq!(resolve_qbit_host("192.168.1.50", true), "192.168.1.50");
+    assert_eq!(resolve_qbit_host("192.168.1.50", false), "192.168.1.50");
+    // Proven-only check for other services is unchanged, and a
+    // hostname / public IP qBit is another machine, as entered.
     assert!(is_this_machine("localhost") && !is_this_machine("192.168.1.50"));
+    assert!(is_qbit_this_machine_candidate("192.168.1.50"));
+    assert_eq!(resolve_qbit_host("nas.local", false), "nas.local");
+    assert_eq!(resolve_qbit_host("203.0.113.9", false), "203.0.113.9");
 }
 
 #[test]
@@ -371,6 +383,8 @@ fn own_lan_ip_counts_as_this_machine() {
         resolve_qbit_host_with_own_ips("192.168.100.46", true, &own),
         "127.0.0.1"
     );
+    // A different private address is a candidate only (stale DHCP
+    // address or another machine): verbatim without probe evidence.
     assert_eq!(
         resolve_qbit_host_with_own_ips("192.168.100.47", false, &own),
         "192.168.100.47"
@@ -408,11 +422,17 @@ fn adoption_recognizes_own_lan_ip_client_and_mapping() {
         }
         other => panic!("{other:?}"),
     }
-    // Without own-IP knowledge the same client is foreign: create.
-    assert!(matches!(
-        plan_download_client(ArrKind::Sonarr, &d, &[existing]),
-        Action::CreateClient { .. }
-    ));
+    // Even without own-IP knowledge the private-IP client is
+    // adopted when its port matches the desired qBit port (8080):
+    // corroborating evidence, not the address alone.
+    match plan_download_client(ArrKind::Sonarr, &d, &[existing]) {
+        Action::UpdateClient { payload, adopted, .. } => {
+            assert!(adopted);
+            let m = payload.as_object().unwrap();
+            assert_eq!(field_value(m, "host").unwrap(), "host.containers.internal");
+        }
+        other => panic!("{other:?}"),
+    }
 
     let mapping = DesiredMapping {
         host: "host.containers.internal".into(),
@@ -452,7 +472,12 @@ fn host_proxy_loopback_rewritten_for_bridge_preserving_user_proxy() {
             assert_eq!(payload["proxyType"], "socks5");
             assert_eq!(payload["proxyUsername"], "u");
             assert_eq!(payload["proxyPassword"], "proxy-pass-xyz");
-            assert_eq!(payload["proxyBypassFilter"], "example.com");
+            // User filter term preserved, local bypass merged in.
+            let filter = payload["proxyBypassFilter"].as_str().unwrap();
+            assert!(filter.contains("example.com"), "{filter}");
+            for needle in ["host", "containers", "192", "168", "localhost", "127"] {
+                assert!(filter.contains(needle), "{filter} missing {needle}");
+            }
             assert_eq!(payload["unknownFutureField"], json!({"x": 1}));
             assert!(description.contains("127.0.0.1 -> host.containers.internal"), "{description}");
             assert!(!description.contains("proxy-pass-xyz"), "{description}");
@@ -481,9 +506,14 @@ fn host_proxy_loopback_rewritten_for_bridge_preserving_user_proxy() {
         }
         other => panic!("{other:?}"),
     }
-    // Already correct on bridge: noop (idempotent).
+    // Bridge name + bypass on, but filter does not cover local
+    // hosts yet: one update merges it, then re-planning is noop.
+    let healed = match plan_host_proxy_fix(&bridge_name, false) {
+        HostProxyPlan::Update { payload, .. } => payload.as_object().unwrap().clone(),
+        other => panic!("{other:?}"),
+    };
     assert!(matches!(
-        plan_host_proxy_fix(&bridge_name, false),
+        plan_host_proxy_fix(&healed, false),
         HostProxyPlan::Noop { .. }
     ));
 }
@@ -506,6 +536,15 @@ fn host_proxy_non_loopback_preserved_and_disabled_untouched() {
     }
     let mut correct = actual.clone();
     correct.insert("proxyBypassLocalAddresses".into(), json!(true));
+    // Bypass bool on but no bypass filter covering local hosts:
+    // still one healing update, then noop (idempotent).
+    match plan_host_proxy_fix(&correct, false) {
+        HostProxyPlan::Update { payload, .. } => {
+            correct = payload.as_object().unwrap().clone();
+            assert_eq!(correct["proxyHostname"], "proxy.example.com");
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(matches!(
         plan_host_proxy_fix(&correct, false),
         HostProxyPlan::Noop { .. }
@@ -681,11 +720,26 @@ fn proxy_env_ignored_for_service_calls() {
             );
         }
     });
-    let vars = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+    // Exact user fixture: proxy on 127.0.0.1:7897, no_proxy covers
+    // localhost/127.0.0.1 but NOT the LAN range — the combination
+    // that hijacked LAN-IP requests in proxy-respecting clients.
+    assert!(!proxy_bypasses_host("localhost,127.0.0.1", "192.168.100.46"));
+    assert!(proxy_bypasses_host("localhost,127.0.0.1", "127.0.0.1"));
+    assert!(proxy_bypasses_host("192.168.*", "192.168.100.46"));
+    assert!(proxy_bypasses_host("192.168.0.0/16", "192.168.100.46"));
+    let vars = [
+        "http_proxy", "https_proxy", "all_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "no_proxy", "NO_PROXY",
+    ];
     let saved: Vec<(&str, Option<String>)> =
         vars.iter().map(|v| (*v, std::env::var(v).ok())).collect();
     for var in vars {
-        std::env::set_var(var, "http://127.0.0.1:9");
+        if var.eq_ignore_ascii_case("no_proxy") {
+            std::env::set_var(var, "localhost,127.0.0.1");
+        } else {
+            std::env::set_var(var, "http://127.0.0.1:7897");
+        }
     }
     let client = ArrClient::new(
         Arc::new(UreqTransport::new()),
@@ -701,4 +755,410 @@ fn proxy_env_ignored_for_service_calls() {
         }
     }
     assert_eq!(result.unwrap()["version"], "4.0.0");
+}
+
+// ---- Lidarr root folder: Name + default profile ids are required ----
+
+#[test]
+fn lidarr_root_folder_payload_builder() {
+    // Name from basename (trailing slash tolerated), first valid id of
+    // each profile kind wins (id 0 / missing id skipped).
+    let payload = lidarr_root_folder_payload(
+        "/data/Music/",
+        &[obj(json!({"id": 0, "name": "Broken"})), obj(json!({"id": 2, "name": "Standard"}))],
+        &[obj(json!({"name": "NoId"})), obj(json!({"id": 3, "name": "Any"}))],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        payload,
+        json!({
+            "name": "Music",
+            "path": "/data/Music/",
+            "defaultMetadataProfileId": 2,
+            "defaultQualityProfileId": 3,
+            "defaultTags": [],
+        })
+    );
+    // No profile of a kind: typed error naming the fix, no guessed id.
+    let err = lidarr_root_folder_payload("/data/music", &[], &[obj(json!({"id": 1}))], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no metadata profile"), "{err}");
+    let err = lidarr_root_folder_payload("/data/music", &[obj(json!({"id": 1}))], &[], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no quality profile"), "{err}");
+    // Name collision with an existing root (different path): -2,
+    // then -3, case-insensitively.
+    let meta = [obj(json!({"id": 2}))];
+    let qual = [obj(json!({"id": 3}))];
+    let payload = lidarr_root_folder_payload(
+        "/data/Music", &meta, &qual, &["Music".to_string()],
+    ).unwrap();
+    assert_eq!(payload["name"], "Music-2");
+    let payload = lidarr_root_folder_payload(
+        "/data/Music", &meta, &qual,
+        &["music".to_string(), "Music-2".to_string()],
+    ).unwrap();
+    assert_eq!(payload["name"], "Music-3");
+}
+
+#[test]
+fn lidarr_create_root_folder_fetches_profiles_then_posts() {
+    let fake = Fake::new(vec![
+        (200, "[]"), // GET rootfolder: none yet
+        (200, r#"[{"id":2,"name":"Standard"}]"#), // GET metadataprofile
+        (200, r#"[{"id":3,"name":"Any"}]"#), // GET qualityprofile
+        (201, "{}"), // POST rootfolder
+    ]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8686", Secret::new("k"), ArrKind::Lidarr);
+    c.create_root_folder("/data/Music").unwrap();
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("GET".into(), "http://127.0.0.1:8686/api/v1/rootfolder".into()),
+            ("GET".into(), "http://127.0.0.1:8686/api/v1/metadataprofile".into()),
+            ("GET".into(), "http://127.0.0.1:8686/api/v1/qualityprofile".into()),
+            ("POST".into(), "http://127.0.0.1:8686/api/v1/rootfolder".into()),
+        ]
+    );
+    let bodies = fake.bodies.lock().unwrap().clone();
+    let posted: Value = serde_json::from_slice(bodies[3].as_deref().unwrap()).unwrap();
+    assert_eq!(posted["name"], "Music");
+    assert_eq!(posted["path"], "/data/Music");
+    assert_eq!(posted["defaultMetadataProfileId"], 2);
+    assert_eq!(posted["defaultQualityProfileId"], 3);
+}
+
+#[test]
+fn lidarr_create_root_folder_idempotent_if_exists() {
+    // Existing root (trailing-slash variant): success, no profile
+    // fetch, no POST.
+    let fake = Fake::new(vec![(200, r#"[{"id":1,"name":"music","path":"/data/music/"}]"#)]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8686", Secret::new("k"), ArrKind::Lidarr);
+    c.create_root_folder("/data/music").unwrap();
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn lidarr_create_root_folder_no_profiles_no_post() {
+    let fake = Fake::new(vec![
+        (200, "[]"),
+        (200, "[]"), // no metadata profiles
+        (200, r#"[{"id":1,"name":"Any"}]"#),
+    ]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8686", Secret::new("k"), ArrKind::Lidarr);
+    let err = c.create_root_folder("/data/music").unwrap_err().to_string();
+    assert!(err.contains("no metadata profile"), "{err}");
+    assert!(
+        fake.seen.lock().unwrap().iter().all(|(m, _)| m == "GET"),
+        "must not POST an invalid payload"
+    );
+}
+
+#[test]
+fn sonarr_radarr_root_folder_payload_unchanged() {
+    for (kind, port) in [(ArrKind::Sonarr, 8989), (ArrKind::Radarr, 7878)] {
+        let fake = Fake::new(vec![(201, "{}")]);
+        let c = ArrClient::new(
+            fake.clone(),
+            &format!("http://127.0.0.1:{port}"),
+            Secret::new("k"),
+            kind,
+        );
+        c.create_root_folder("/data/Series").unwrap();
+        let seen = fake.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{kind:?}: bare POST only, no profile fetch");
+        assert_eq!(seen[0].0, "POST");
+        let bodies = fake.bodies.lock().unwrap().clone();
+        let posted: Value = serde_json::from_slice(bodies[0].as_deref().unwrap()).unwrap();
+        assert_eq!(posted, json!({"path": "/data/Series"}), "{kind:?}");
+    }
+}
+
+// ---- 0.2.2: stale LAN IP (DHCP renumber) + proxy hijack healing ----
+
+#[test]
+fn stale_lan_ip_qbit_healed_to_loopback_and_bridge() {
+    // Exact fixture: stored http://192.168.100.46:8080, host now
+    // 192.168.100.50, qBit up on loopback (ss *:8080, 127 = 200,
+    // stored LAN address times out).
+    let own: Vec<std::net::IpAddr> = vec!["192.168.100.50".parse().unwrap()];
+    assert!(!is_this_machine_with_own_ips("192.168.100.46", &own));
+    assert!(is_qbit_this_machine_candidate_with_own_ips("192.168.100.46", &own));
+    // Pure helpers do NOT decide this case (fresh-eyes P1): a
+    // private IP alone is verbatim, so another machine's
+    // credentials can never be redirected to loopback. Reconcile's
+    // evidence gate (entered probe fails + loopback answers, see
+    // reconcile tests) is what earns gateway/loopback treatment
+    // for this fixture.
+    assert_eq!(
+        resolve_qbit_host_with_own_ips("192.168.100.46", false, &own),
+        "192.168.100.46"
+    );
+    assert_eq!(resolve_qbit_host("192.168.100.46", true), "192.168.100.46");
+    assert_eq!(
+        qbit_verify_base("192.168.100.46", 8080, false, ""),
+        "http://192.168.100.46:8080"
+    );
+    assert_eq!(heal_qbit_base("http://192.168.100.46:8080"), "http://192.168.100.46:8080");
+    assert_eq!(heal_qbit_base("http://192.168.100.46:8080/qbit"), "http://192.168.100.46:8080/qbit");
+    // Proven alias still normalizes to loopback.
+    assert_eq!(heal_qbit_base("http://localhost:8080"), "http://127.0.0.1:8080");
+    assert_eq!(qbit_verify_base("localhost", 8080, false, ""), "http://127.0.0.1:8080");
+    assert_eq!(
+        healed_external_qbit_url("http://192.168.100.46:8080", true).as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    // No loopback proof -> no config rewrite; already-loopback and
+    // hostname/https URLs are never rewritten.
+    assert_eq!(healed_external_qbit_url("http://192.168.100.46:8080", false), None);
+    assert_eq!(healed_external_qbit_url("http://127.0.0.1:8080", true), None);
+    assert_eq!(healed_external_qbit_url("https://192.168.100.46:8443", true), None);
+    assert_eq!(heal_qbit_base("https://192.168.100.46:8443"), "https://192.168.100.46:8443");
+    assert_eq!(heal_qbit_base("http://nas.local:8080"), "http://nas.local:8080");
+
+    // QbitClient uses the base verbatim (caller decided from
+    // evidence): a private-IP base is never silently redirected
+    // to loopback with another machine's credentials.
+    struct Recording(Mutex<Vec<String>>);
+    impl Transport for Recording {
+        fn request(&self, _: &'static str, _: &str, url: &str, _: &[(&str, &str)],
+                   _: Option<&[u8]>, _: Duration) -> ApiResult<Response> {
+            self.0.lock().unwrap().push(url.to_string());
+            Ok(Response {
+                status: 200,
+                headers: vec![("Set-Cookie".into(), "SID=abc; path=/".into())],
+                body: b"Ok.".to_vec(),
+            })
+        }
+    }
+    let fake = Arc::new(Recording(Mutex::new(Vec::new())));
+    let client = QbitClient::new(fake.clone(), "http://192.168.100.46:8080");
+    assert_eq!(client.base(), "http://192.168.100.46:8080");
+    assert_eq!(client.verify_login("pedi", &Secret::new("x")).unwrap(), "SID=abc");
+    assert_eq!(
+        fake.0.lock().unwrap().as_slice(),
+        ["http://192.168.100.46:8080/api/v2/auth/login"]
+    );
+}
+
+#[test]
+fn qbit_diagnosis_distinguishes_stale_proxy_down_ban_bind() {
+    let own_now: Vec<std::net::IpAddr> = vec!["192.168.100.50".parse().unwrap()];
+    let up = QbitProbe::Qbit("v5.0.0".into());
+    // Stale .46 (not ours any more), loopback up, entered timeout,
+    // proxy env set + no_proxy not covering LAN: stale-healed wins
+    // (the address itself is wrong, proxy or not).
+    let d = diagnose_qbit(
+        "192.168.100.46", 8080, &own_now, &up,
+        Some(&QbitProbe::Timeout), true, false,
+    );
+    assert!(matches!(d, QbitDiagnosis::StaleLanIpHealed { .. }), "{d:?}");
+    assert!(d.message().contains("192.168.100.46:8080"), "{}", d.message());
+    assert!(d.message().contains("http://127.0.0.1:8080"), "{}", d.message());
+    // Still-ours LAN IP timing out under the same proxy env:
+    // proxy hijack, named as such.
+    let d = diagnose_qbit(
+        "192.168.100.50", 8080, &own_now, &up,
+        Some(&QbitProbe::Timeout), true, false,
+    );
+    assert!(matches!(d, QbitDiagnosis::ProxyHijack { .. }), "{d:?}");
+    assert!(d.message().contains("no_proxy"), "{}", d.message());
+    assert!(d.message().contains("even bypassing"), "{}", d.message());
+    assert!(d.message().contains("may also hijack curl"), "{}", d.message());
+    // Entered also answers: healthy, not stale-healed.
+    let d = diagnose_qbit(
+        "192.168.100.46", 8080, &own_now, &up,
+        Some(&up), true, false,
+    );
+    assert!(matches!(d, QbitDiagnosis::Healthy { .. }), "{d:?}");
+    // Down: loopback refused. Ban: 403. Bind: entered answers,
+    // loopback refused. Healthy: loopback entered host.
+    let d = diagnose_qbit(
+        "192.168.100.46", 8080, &own_now, &QbitProbe::Refused,
+        Some(&QbitProbe::Timeout), true, false,
+    );
+    assert!(matches!(d, QbitDiagnosis::Down { port: 8080 }), "{d:?}");
+    assert!(d.message().contains("connection refused"), "{}", d.message());
+    assert!(matches!(
+        diagnose_qbit("127.0.0.1", 8080, &own_now, &QbitProbe::Forbidden, None, false, true),
+        QbitDiagnosis::Banned
+    ));
+    let d = diagnose_qbit(
+        "192.168.100.50", 8080, &own_now, &QbitProbe::Refused,
+        Some(&up), false, true,
+    );
+    assert!(matches!(d, QbitDiagnosis::BindOrFirewall { .. }), "{d:?}");
+    assert!(d.message().contains("bound"), "{}", d.message());
+    assert!(matches!(
+        diagnose_qbit("127.0.0.1", 8080, &own_now, &up, None, false, true),
+        QbitDiagnosis::Healthy { .. }
+    ));
+}
+
+#[test]
+fn host_proxy_private_ip_preserved_and_bypass_list_merged() {
+    // Fresh-eyes P2: a private-IP proxy host may be a deliberate
+    // LAN proxy on another machine — preserved verbatim (only
+    // loopback aliases heal to the gateway). Bypass merge stays.
+    let actual = obj(json!({
+        "id": 1, "proxyEnabled": true, "proxyType": "http",
+        "proxyHostname": "192.168.100.46", "proxyPort": 7897,
+        "proxyUsername": "u", "proxyPassword": "proxy-pass-xyz",
+        "proxyBypassLocalAddresses": false,
+        "proxyIgnoredAddresses": "example.com"
+    }));
+    match plan_host_proxy_fix(&actual, false) {
+        HostProxyPlan::Update { payload, description } => {
+            assert_eq!(payload["proxyHostname"], "192.168.100.46");
+            assert_eq!(payload["proxyPort"], 7897);
+            assert_eq!(payload["proxyBypassLocalAddresses"], true);
+            let filter = payload["proxyBypassFilter"].as_str().unwrap();
+            assert!(filter.contains("containers"), "{filter}");
+            let ignored = payload["proxyIgnoredAddresses"].as_str().unwrap();
+            for host in PROXY_BYPASS_HOSTS {
+                assert!(ignored.contains(host), "{ignored} missing {host}");
+            }
+            assert!(ignored.contains("example.com"), "{ignored}");
+            assert!(!description.contains("192.168.100.46 ->"), "{description}");
+            assert!(!description.contains("proxy-pass-xyz"), "{description}");
+            // Idempotent: healed config re-plans to noop.
+            let healed = payload.as_object().unwrap().clone();
+            assert!(matches!(
+                plan_host_proxy_fix(&healed, false),
+                HostProxyPlan::Noop { .. }
+            ));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Host-net: private-IP proxy host likewise preserved.
+    match plan_host_proxy_fix(&actual, true) {
+        HostProxyPlan::Update { payload, .. } => {
+            assert_eq!(payload["proxyHostname"], "192.168.100.46");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn adoption_private_ip_needs_port_or_remote_path_evidence() {
+    let mut d = desired(true);
+    d.host = "host.containers.internal".into();
+    let client = |host: &str, port: u64| obj(json!({
+        "id": 7, "name": "Foreign qBit", "enable": true,
+        "implementation": "QBittorrent",
+        "fields": [
+            {"name": "host", "value": host},
+            {"name": "port", "value": port},
+            {"name": "useSsl", "value": false},
+            {"name": "urlBase", "value": ""},
+            {"name": "tvCategory", "value": "tv"}
+        ]
+    }));
+    // Foreign NAS qBittorrent, different port: never hijacked.
+    assert!(matches!(
+        plan_download_client(ArrKind::Sonarr, &d, &[client("192.168.1.99", 9999)]),
+        Action::CreateClient { .. }
+    ));
+    // Same port: stale-LAN-IP spelling, adopted.
+    assert!(matches!(
+        plan_download_client(ArrKind::Sonarr, &d, &[client("192.168.1.99", 8080)]),
+        Action::UpdateClient { adopted: true, .. }
+    ));
+    // Mapping: private host + different remotePath = foreign, create.
+    let mapping = DesiredMapping {
+        host: "host.containers.internal".into(),
+        remote_path: "/data/downloads".into(),
+        local_path: "/data/downloads".into(),
+        this_machine: true,
+    };
+    let foreign = obj(json!({
+        "id": 8, "host": "192.168.1.99",
+        "remotePath": "/nas/downloads", "localPath": "/nas/downloads"
+    }));
+    assert!(matches!(
+        plan_remote_path_mapping(&mapping, &[foreign]),
+        Action::CreateMapping { .. }
+    ));
+    // Same remotePath: adopted and host corrected.
+    let stale = obj(json!({
+        "id": 8, "host": "192.168.1.99",
+        "remotePath": "/data/downloads/", "localPath": "/old"
+    }));
+    match plan_remote_path_mapping(&mapping, &[stale]) {
+        Action::UpdateMapping { payload, .. } => {
+            assert_eq!(payload["host"], "host.containers.internal");
+            assert_eq!(payload["localPath"], "/data/downloads");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn proxy_bypass_filter_anchored_and_covers_strict() {
+    // Anchored, with service DNS + ::1 + CGNAT range.
+    assert!(PROXY_BYPASS_FILTER.starts_with("^("), "{PROXY_BYPASS_FILTER}");
+    assert!(PROXY_BYPASS_FILTER.ends_with(")$"), "{PROXY_BYPASS_FILTER}");
+    for needle in [
+        "sonarr", "radarr", "lidarr", "prowlarr", "qbittorrent",
+        "bazarr", "jellyfin", "seerr", "flaresolverr", "::1",
+        r"100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*",
+    ] {
+        assert!(PROXY_BYPASS_FILTER.contains(needle), "missing {needle}");
+    }
+    // A loose substring filter (old unanchored shape, or terms
+    // embedded in other patterns) must NOT count as covering:
+    // planning merges our anchored filter in.
+    let loose = obj(json!({
+        "id": 1, "proxyEnabled": true, "proxyType": "http",
+        "proxyHostname": "proxy.example.com", "proxyPort": 3128,
+        "proxyBypassLocalAddresses": true,
+        "proxyBypassFilter": "notlocalhost.evil|192.168.evil|10.evil|172.evil|host.containers.internal.evil|127.0.0.1.evil"
+    }));
+    match plan_host_proxy_fix(&loose, false) {
+        HostProxyPlan::Update { payload, .. } => {
+            let filter = payload["proxyBypassFilter"].as_str().unwrap();
+            assert!(filter.contains(PROXY_BYPASS_FILTER), "{filter}");
+            assert!(filter.contains("notlocalhost.evil"), "user terms kept: {filter}");
+            // Idempotent once merged.
+            let healed = payload.as_object().unwrap().clone();
+            assert!(matches!(plan_host_proxy_fix(&healed, false), HostProxyPlan::Noop { .. }));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Each alternative in anchored form also counts as covering.
+    let anchored_terms = [
+        r"^host\.containers\.internal$", r"^192\.168\..*$", r"^10\..*$",
+        r"^172\.(1[6-9]|2[0-9]|3[01])\..*$", r"^localhost$", r"^127\.0\.0\.1$",
+        r"^::1$", r"^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*$",
+        "^sonarr$", "^radarr$", "^lidarr$", "^prowlarr$", "^qbittorrent$",
+        "^bazarr$", "^jellyfin$", "^seerr$", "^flaresolverr$",
+    ].join("|");
+    let covered = obj(json!({
+        "id": 1, "proxyEnabled": true, "proxyType": "http",
+        "proxyHostname": "proxy.example.com", "proxyPort": 3128,
+        "proxyBypassLocalAddresses": true,
+        "proxyBypassFilter": anchored_terms
+    }));
+    assert!(matches!(plan_host_proxy_fix(&covered, false), HostProxyPlan::Noop { .. }));
+}
+
+#[test]
+fn lidarr_root_name_collision_via_create() {
+    // Existing root "Music" at another path: POST name is Music-2.
+    let fake = Fake::new(vec![
+        (200, r#"[{"id":1,"name":"Music","path":"/data/old-music"}]"#),
+        (200, r#"[{"id":2,"name":"Standard"}]"#),
+        (200, r#"[{"id":3,"name":"Any"}]"#),
+        (201, "{}"),
+    ]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8686", Secret::new("k"), ArrKind::Lidarr);
+    c.create_root_folder("/data/Music").unwrap();
+    let bodies = fake.bodies.lock().unwrap().clone();
+    let posted: Value = serde_json::from_slice(bodies[3].as_deref().unwrap()).unwrap();
+    assert_eq!(posted["name"], "Music-2");
+    assert_eq!(posted["path"], "/data/Music");
 }

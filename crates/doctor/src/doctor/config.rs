@@ -4,7 +4,8 @@ const S: Section = Section::Config;
 
 /// Every known `.env` key, from the config crate's schema table (the
 /// single source that also drives parse/render) plus its extra known
-/// keys (`NYAMS_ADMIN_USERNAME`, `NYAMS_DASHBOARD_AUTOSTART`). Doctor
+/// keys (`NYAMS_ADMIN_USERNAME`, `NYAMS_DASHBOARD_AUTOSTART`, and the
+/// legacy derived `QBITTORRENT_LOCAL_ENABLED`). Doctor
 /// used to keep a hand-copied list here; it went stale and flagged
 /// legitimate legacy/external keys as typos. Never reintroduce a
 /// local copy.

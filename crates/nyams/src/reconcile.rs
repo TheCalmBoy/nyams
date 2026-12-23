@@ -41,9 +41,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nyams_arr::{
-    build_create_application, build_create_client, is_this_machine, own_interface_ips,
-    plan_application, plan_download_client_with_hosts, plan_host_proxy_fix,
-    plan_remote_path_mapping_with_hosts, resolve_qbit_host, retry_connection_refused,
+    build_create_application, build_create_client, healed_external_qbit_url,
+    is_private_or_local_ip, is_this_machine, own_interface_ips, plan_application,
+    plan_download_client_with_hosts, plan_host_proxy_fix,
+    plan_remote_path_mapping_with_hosts, retry_connection_refused,
     translate_container_path_to_host, translate_host_path_to_container, Action, ApiError,
     ArrClient, ArrKind, DesiredApplication, DesiredClient, DesiredMapping, HostProxyPlan,
     QbitClient, Secret, Transport, UreqTransport,
@@ -381,11 +382,12 @@ struct QbitTarget {
 }
 
 /// Base URL nyams itself verifies the qBittorrent login against.
-/// External qBit on this machine entered by LAN IP
-/// (http://192.168.100.46:8080) is verified via loopback
-/// (http://127.0.0.1:8080): same service, no LAN hairpin/firewall in
-/// the way. HTTPS is left as entered (the certificate names the
-/// entered host, not 127.0.0.1).
+/// Only an evidence-proven this-machine external qBit (see
+/// [`external_qbit_this_machine`]) is verified via loopback;
+/// anything else — including a private IP that answers, i.e.
+/// another machine — is verified at the entered URL verbatim, so
+/// its credentials are never sent to loopback. HTTPS is always
+/// left as entered (the certificate names the entered host).
 fn verify_base_for(parsed: &ParsedUrl, entered_url: &str, this_machine: bool) -> String {
     if this_machine && parsed.scheme == "http" {
         let port = parsed.port.unwrap_or(80);
@@ -397,6 +399,61 @@ fn verify_base_for(parsed: &ParsedUrl, entered_url: &str, this_machine: bool) ->
     } else {
         entered_url.trim().trim_end_matches('/').to_string()
     }
+}
+
+/// TCP connect probe for the evidence gate: does anything answer
+/// at `host:port`? Raw socket, so no proxy env can hijack it.
+/// IP literals only (the candidate check already ensured that for
+/// the entered host; loopback is a literal too).
+fn tcp_answers(host: &str, port: u16) -> bool {
+    use std::net::{IpAddr, SocketAddr, TcpStream};
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(1500))
+        .is_ok()
+}
+
+/// Evidence gate for private-IP external qBittorrent. This-machine
+/// treatment (loopback verification, gateway wiring, `.env` heal)
+/// only when (a) the host is proven this machine (loopback alias /
+/// own interface IP / own hostname) over http, or (b) it is an
+/// http private-IP candidate whose entered host:port TCP probe
+/// FAILS while loopback:port answers — the stale-DHCP-address
+/// case (stored 192.168.100.46, host now .50, qBit up on loopback
+/// 8080, entered times out). An entered address that answers is
+/// another machine (NAS): verbatim, credentials never loopback.
+/// HTTPS is never rewritten. Pure core: probes are injected.
+fn external_qbit_this_machine(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    proven_this_machine: bool,
+    entered_answers: impl FnOnce(&str, u16) -> bool,
+    loopback_answers: impl FnOnce(&str, u16) -> bool,
+) -> bool {
+    if scheme != "http" {
+        return false;
+    }
+    if proven_this_machine {
+        return true;
+    }
+    if !is_private_or_local_ip(host) {
+        return false;
+    }
+    if entered_answers(host, port) {
+        return false;
+    }
+    let loopback = if host.contains(':') { "::1" } else { "127.0.0.1" };
+    loopback_answers(loopback, port)
+}
+
+/// `.env` stale-LAN-IP heal gate: external mode only (never a
+/// dormant URL in local mode), evidence-proven this machine, and
+/// not the local container target.
+fn heal_env_allowed(mode: Mode, this_machine: bool, local: bool) -> bool {
+    mode == Mode::External && this_machine && !local
 }
 
 fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> {
@@ -444,7 +501,14 @@ fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> 
             } else {
                 Ok((remote.to_string(), local.to_string()))
             };
-            let this_machine = is_this_machine(&parsed.host);
+            let this_machine = external_qbit_this_machine(
+                &parsed.scheme,
+                &parsed.host,
+                port,
+                is_this_machine(&parsed.host),
+                tcp_answers,
+                tcp_answers,
+            );
             Ok(QbitTarget {
                 this_machine,
                 verify_base: verify_base_for(
@@ -762,7 +826,14 @@ fn reconcile_arr(
                         false
                     }
                 };
-                resolve_qbit_host(&target.entered_host, host_network)
+                // this_machine is evidence-proven (see qbit_target):
+                // gateway on bridge, loopback on host-net — never
+                // the entered (possibly stale) LAN IP.
+                if host_network {
+                    "127.0.0.1".to_string()
+                } else {
+                    "host.containers.internal".to_string()
+                }
             } else {
                 target.entered_host.clone()
             };
@@ -1293,6 +1364,29 @@ pub fn reconcile_all(app: &App) -> String {
         ),
     };
 
+    // Auto-heal stale own-LAN-IP external qBit URL in .env once the
+    // evidence gate proved this machine and loopback login verified.
+    // External mode only: a dormant external URL in local mode is
+    // the user's saved config, not ours to rewrite. An entered
+    // address that answered (another machine) is never healed.
+    let heal_env = matches!(&qbit, Ok(t) if heal_env_allowed(
+        app.cfg.qbittorrent_mode, t.this_machine, t.local));
+    let qbit_line = if heal_env && qbit_line.contains("login verified") {
+        match healed_external_qbit_url(&app.cfg.qbittorrent_external_url, true) {
+            Some(healed) => {
+                let mut cfg = app.cfg.clone();
+                cfg.qbittorrent_external_url = healed.clone();
+                match cfg.save(&app.env_path) {
+                    Ok(_) => format!("{qbit_line}; stale LAN IP healed in .env -> {healed}"),
+                    Err(e) => format!("{qbit_line}; stale LAN IP heal save failed: {e}"),
+                }
+            }
+            None => qbit_line,
+        }
+    } else {
+        qbit_line
+    };
+
     // Per-app work in parallel; results collected in fixed app order.
     let specs = arr_specs(app);
     let (arr_lines, prowlarr_lines) = std::thread::scope(|scope| {
@@ -1462,6 +1556,64 @@ mod tests {
         assert_eq!(layout.paths().0, "/data/Series");
         assert_eq!(layout.paths().1, "/data/Movies");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_qbit_this_machine_evidence_gate() {
+        use std::cell::Cell;
+        // User case: stored .46 stale (entered probe fails), own
+        // host now .50, qBit loopback 8080 up -> this machine.
+        assert!(external_qbit_this_machine(
+            "http", "192.168.100.46", 8080, false,
+            |h, p| { assert_eq!((h, p), ("192.168.100.46", 8080)); false },
+            |h, p| { assert_eq!((h, p), ("127.0.0.1", 8080)); true },
+        ));
+        // Entered answers (NAS qBit): other machine, verbatim;
+        // loopback is not even probed, credentials stay entered.
+        let loopback_probed = Cell::new(false);
+        assert!(!external_qbit_this_machine(
+            "http", "192.168.100.99", 8080, false,
+            |_, _| true,
+            |_, _| { loopback_probed.set(true); true },
+        ));
+        assert!(!loopback_probed.get());
+        // Entered fails and loopback fails: no evidence, no heal.
+        assert!(!external_qbit_this_machine(
+            "http", "192.168.100.46", 8080, false, |_, _| false, |_, _| false,
+        ));
+        // Proven own address over http: this machine, no probes.
+        assert!(external_qbit_this_machine(
+            "http", "192.168.100.50", 8080, true,
+            |_, _| panic!("proven host must not be probed"),
+            |_, _| panic!("proven host must not be probed"),
+        ));
+        // HTTPS never rewritten, proven or candidate.
+        for proven in [true, false] {
+            assert!(!external_qbit_this_machine(
+                "https", "192.168.100.46", 8443, proven,
+                |_, _| panic!("https must not be probed"),
+                |_, _| panic!("https must not be probed"),
+            ));
+        }
+        // Hostname / public IP: other machine, no probes.
+        for host in ["nas.local", "203.0.113.9"] {
+            assert!(!external_qbit_this_machine(
+                "http", host, 8080, false,
+                |_, _| panic!("non-candidate must not be probed"),
+                |_, _| panic!("non-candidate must not be probed"),
+            ));
+        }
+    }
+
+    #[test]
+    fn heal_env_only_external_this_machine() {
+        assert!(heal_env_allowed(Mode::External, true, false));
+        // Dormant external URL in local mode: never healed.
+        assert!(!heal_env_allowed(Mode::Local, true, false));
+        assert!(!heal_env_allowed(Mode::Local, true, true));
+        // Answered entered address (other machine): never healed.
+        assert!(!heal_env_allowed(Mode::External, false, false));
+        assert!(!heal_env_allowed(Mode::External, true, true));
     }
 
     #[test]
