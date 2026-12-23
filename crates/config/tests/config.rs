@@ -659,3 +659,15 @@ fn qbittorrent_password_canonical_unifies_legacy_alias() {
         cfg.warnings
     );
 }
+
+// Doctor reuses this parser and reads duplicates structurally
+// instead of re-parsing warning text or keeping its own grammar.
+#[test]
+fn parse_env_duplicate_keys_structured() {
+    let outcome = nyams_config::parse_env("A=1\nB=2\nA=3\nA=4\n", ".env");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.duplicate_keys, vec!["A".to_string(), "A".to_string()]);
+    // Last wins in the entries, as before.
+    let a = outcome.entries.iter().find(|e| e.key == "A").unwrap();
+    assert_eq!(a.value, "4");
+}

@@ -15,25 +15,47 @@ pub fn known_keys() -> Vec<&'static str> {
     keys
 }
 
-/// Parse .env text -> (map, duplicate keys). No interpolation, no
-/// `$$` rewriting: the value written is the value used.
+/// Parse .env text -> (map, duplicate keys), using the config
+/// crate's parser — the exact grammar config load uses. Doctor used
+/// to keep its own trim-and-unquote parser here; it diverged on
+/// special-character passwords (double-quoted `$$`/`\"`/`\\` escapes
+/// were left in the value, single-quoted literals and inline
+/// comments were mangled), so doctor logged in with a different
+/// password than the stack and reported auth failure on a correct
+/// setup. Never reintroduce a local parser: one grammar, one place.
+/// Malformed lines are dropped from the map (as config load rejects
+/// them) and reported by [`env_lint`] as `env.parse`.
 pub fn parse_env(raw: &str) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
-    let mut map = std::collections::BTreeMap::new();
-    let mut dups = Vec::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    let outcome = nyams_config::parse_env(raw, ".env");
+    let map = outcome
+        .entries
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    (map, outcome.duplicate_keys)
+}
+
+/// `.env:LINE` or `.env:LINE:KEY` prefix of a config parse error,
+/// with the message dropped: parse messages can echo trailing value
+/// text, and doctor output must never carry a secret fragment.
+fn parse_error_location(error: &str) -> String {
+    let mut parts = error.splitn(4, ':');
+    let source = parts.next().unwrap_or(".env");
+    let Some(line) = parts.next() else {
+        return source.to_string();
+    };
+    match parts.next() {
+        // `source:line:KEY: message` — KEY is a valid env key.
+        Some(key)
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            format!("{source}:{line}:{key}")
         }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim().to_string();
-            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            if map.insert(k.clone(), v).is_some() {
-                dups.push(k);
-            }
-        }
+        _ => format!("{source}:{line}"),
     }
-    (map, dups)
 }
 
 pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
@@ -45,6 +67,31 @@ pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
             ".env missing or empty",
             "run nyams install to create configuration",
         )];
+    }
+    // Same parser as config load: a line config load would reject
+    // (unterminated quote, `${...}` interpolation, control chars)
+    // is a doctor FAIL with its location, not silently dropped —
+    // a dropped password line otherwise surfaces as a bogus
+    // "credentials not configured / login failed" downstream.
+    let parsed = nyams_config::parse_env(&ctx.env_raw, ".env");
+    if !parsed.errors.is_empty() {
+        let locations: Vec<String> = parsed
+            .errors
+            .iter()
+            .take(5)
+            .map(|e| parse_error_location(e))
+            .collect();
+        out.push(Outcome::fail(
+            "env.parse",
+            S,
+            format!(
+                ".env has {} parse error(s) config load would reject: {}",
+                parsed.errors.len(),
+                locations.join(", ")
+            ),
+            "fix those .env lines (quote special-character values; \
+             single-quote a literal ${...}), then nyams start",
+        ));
     }
     let (_, dups) = parse_env(&ctx.env_raw);
     for d in dups {

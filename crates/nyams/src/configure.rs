@@ -435,6 +435,12 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
         note.push_str(orphan_note);
     }
     for provision_note in &provision_notes {
+        // The password-unify note gets its own sentence below;
+        // provision's `info:`-prefixed copy would duplicate it
+        // mid-paragraph.
+        if provision_note.starts_with("info: Unified the qBittorrent password") {
+            continue;
+        }
         note.push(' ');
         note.push_str(provision_note);
     }
@@ -577,6 +583,13 @@ mod tests {
         let (app, dir) = tmp_app("resave", DUP_ENV);
         let out = save_json(&app, b"{}").unwrap();
         assert!(out.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "note: {out}");
+        // Said once: provision's info note is not duplicated here.
+        assert_eq!(
+            out.matches("password unified under QBITTORRENT_PASSWORD").count()
+                + out.matches("Unified the qBittorrent password").count(),
+            1,
+            "note: {out}"
+        );
         assert!(!out.contains("same-secret-1"), "secret leaked: {out}");
         let env = std::fs::read_to_string(&app.env_path).unwrap();
         assert!(!env.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{env}");

@@ -39,6 +39,12 @@ pub struct ParseOutcome {
     pub errors: Vec<String>,
     /// Non-fatal problems (duplicate key: last wins, as in Python).
     pub warnings: Vec<String>,
+    /// Keys assigned more than once, in the order the duplicate
+    /// assignment was seen (one entry per duplicate assignment).
+    /// Structured form of the duplicate warnings, so consumers
+    /// (doctor) never re-parse warning text or re-implement the
+    /// grammar to find duplicates.
+    pub duplicate_keys: Vec<String>,
 }
 
 fn valid_key(k: &str) -> bool {
@@ -114,6 +120,7 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
                     continue;
                 }
                 if let Some(first) = duplicate_of {
+                    out.duplicate_keys.push(key.to_string());
                     out.warnings.push(format!(
                         "{source}:{lineno}: duplicate key {key} (first set on line {first}); \
                          last value wins"

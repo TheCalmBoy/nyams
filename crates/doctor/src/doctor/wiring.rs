@@ -1,5 +1,6 @@
 use super::api::{
-    authority, is_qbit_banned_body, qbit_target, QbitTarget, QBIT_BAN_FIX, QBIT_WEBUI_PORT,
+    authority, is_qbit_banned_body, qbit_conf_hints, qbit_login_verdict, qbit_target,
+    QbitTarget, QBIT_BAN_FIX, QBIT_WEBUI_PORT,
 };
 use super::host::run_timeout;
 use super::{Ctx, Outcome, Section};
@@ -57,6 +58,25 @@ pub fn wiring_outcome_body(
     port: u16,
     code_body: Option<(&str, &str)>,
 ) -> Outcome {
+    wiring_outcome_body_verified(app, host, port, code_body, false)
+}
+
+/// [`wiring_outcome_body`] with api.qbit's login verdict for the
+/// same target: when doctor's one login was verified (200 `Ok.`
+/// or 204) against this qBittorrent, a container-side 401/403 is
+/// proven identity + auth-required from a reachable container —
+/// PASS, not a permanent "identity unproven" WARN on every
+/// correct auth-required setup. A banned body still FAILs (the
+/// container's source IP can be banned while the host's is not),
+/// and no answer still FAILs (bind/firewall can block the bridge
+/// while loopback login works).
+pub fn wiring_outcome_body_verified(
+    app: &str,
+    host: &str,
+    port: u16,
+    code_body: Option<(&str, &str)>,
+    login_verified: bool,
+) -> Outcome {
     let id = format!("wiring.{app}_qbit");
     let target = authority(host, port);
     match code_body {
@@ -79,6 +99,14 @@ pub fn wiring_outcome_body(
                  (403 banned after too many failed logins); Arr login will fail"
             ),
             QBIT_BAN_FIX,
+        ),
+        Some((code @ ("403" | "401"), _)) if login_verified => Outcome::pass(
+            id,
+            S,
+            format!(
+                "{app} reaches qBittorrent at {target} (answered {code}, auth \
+                 required; identity and credentials verified by api.qbit login)"
+            ),
         ),
         Some((code @ ("403" | "401"), _)) => Outcome::warn(
             id,
@@ -203,6 +231,19 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
         }
     };
     let scheme = if target.use_ssl { "https" } else { "http" };
+    // api.qbit's verified-login verdict for this same target
+    // (run_all sequences api.qbit first and hands it over): a
+    // container-side 401/403 then PASSes instead of WARNing
+    // "identity unproven" about a proven qBittorrent.
+    let login_verified = qbit_login_verdict().is_some_and(|v| v.covers(&target));
+    // Host-local qBittorrent.conf mismatch hints (username / port
+    // / bind / localhost bypass; never the password hash) for
+    // non-PASS rows, external this-machine qBittorrent only.
+    let conf = if target.external && target.this_machine {
+        nyams_config::detect_qbittorrent_local_config()
+    } else {
+        None
+    };
     running
         .iter()
         .map(|(app, row)| {
@@ -226,7 +267,24 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
                     Some((code, body.trim()))
                 }
             });
-            wiring_outcome_body(app, &host, target.port, parsed)
+            let mut outcome =
+                wiring_outcome_body_verified(app, &host, target.port, parsed, login_verified);
+            if outcome.status != super::Status::Pass {
+                if let Some(conf) = &conf {
+                    let auth = matches!(parsed, Some(("401" | "403", _)));
+                    let hints = qbit_conf_hints(
+                        conf,
+                        &target,
+                        ctx.get("QBITTORRENT_EXTERNAL_USERNAME"),
+                        auth,
+                    );
+                    if !hints.is_empty() {
+                        outcome.detail.push_str("; ");
+                        outcome.detail.push_str(&hints.join("; "));
+                    }
+                }
+            }
+            outcome
         })
         .collect()
 }

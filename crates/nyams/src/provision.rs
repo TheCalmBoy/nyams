@@ -82,8 +82,12 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
     // Unconditional — external/disabled installs carry it too.
     if cfg.legacy_qbittorrent_password_present {
         changed = true;
+        // Info, not an error: unification succeeding is the expected
+        // upgrade path. The `info:` prefix also keeps CLI error
+        // rendering from labelling it `error:` when a later step in
+        // the same command fails (see app::format_error).
         notes.push(
-            "Unified the qBittorrent password under QBITTORRENT_PASSWORD \
+            "info: Unified the qBittorrent password under QBITTORRENT_PASSWORD \
              (the one canonical field, both modes) and removed the legacy \
              QBITTORRENT_EXTERNAL_PASSWORD duplicate from .env."
                 .to_string(),
@@ -559,6 +563,22 @@ fn provision_qbittorrent(
 // the workspace deliberately carries no crypto dependency for one
 // password hash); it is pinned by known-answer tests below.
 
+/// Domain-separated SHA-512 fingerprint of secret-bearing parts
+/// (login credentials, desired download-client fields), for the
+/// persisted qBit state file: equality checks without storing the
+/// secret itself. Parts are length-prefixed so boundaries can
+/// never blur (`("ab", "c")` != `("a", "bc")`).
+pub(crate) fn secret_fingerprint(domain: &str, parts: &[&str]) -> String {
+    let mut data = Vec::new();
+    data.extend_from_slice(domain.as_bytes());
+    for part in parts {
+        data.push(0);
+        data.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        data.extend_from_slice(part.as_bytes());
+    }
+    sha512(&data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn qbit_password_hash(password: &str) -> Result<String, String> {
     let salt: [u8; 16] = nyams_config::random_bytes()
         .map_err(|e| format!("cannot generate qBittorrent password salt: {e}"))?;
@@ -929,6 +949,15 @@ mod tests {
             assert!(!app.cfg.legacy_qbittorrent_password_present, "{tag}");
             assert!(
                 notes.iter().any(|n| n.contains("QBITTORRENT_EXTERNAL_PASSWORD")),
+                "{tag}: {notes:?}"
+            );
+            // Info-level: a later failure in the same `nyams start`
+            // must not relabel this note `error:` (app::format_error
+            // keys off the leading `info:`).
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("info: Unified the qBittorrent password")),
                 "{tag}: {notes:?}"
             );
             for note in &notes {

@@ -376,10 +376,13 @@ fn qbit_login_classification_distinguishes_all_cases() {
         classify_qbit_login_response(403, b"Forbidden"),
         QbitLoginOutcome::Forbidden
     );
+    // 5.2+: 401 at login = wrong credentials (was 200 Fails.).
     assert_eq!(
         classify_qbit_login_response(401, b"Unauthorized"),
-        QbitLoginOutcome::Forbidden
+        QbitLoginOutcome::WrongCredentials
     );
+    // 5.2+: 204 empty body = success (was 200 Ok.).
+    assert_eq!(classify_qbit_login_response(204, b""), QbitLoginOutcome::Ok);
     assert_eq!(
         classify_qbit_login_response(500, b"boom"),
         QbitLoginOutcome::Unexpected { status: 500 }
@@ -1304,52 +1307,110 @@ fn adoption_private_ip_needs_port_or_remote_path_evidence() {
 }
 
 #[test]
-fn proxy_bypass_filter_anchored_and_covers_strict() {
-    // Anchored, with service DNS + ::1 + CGNAT range.
-    assert!(PROXY_BYPASS_FILTER.starts_with("^("), "{PROXY_BYPASS_FILTER}");
-    assert!(PROXY_BYPASS_FILTER.ends_with(")$"), "{PROXY_BYPASS_FILTER}");
+fn proxy_bypass_filter_is_comma_wildcard_list_and_heals_old_regex() {
+    // Servarr's proxyBypassFilter is "Ignored Addresses": a
+    // comma-separated wildcard list, NOT a regex. The old anchored
+    // regex matched no host in Servarr, so Sonarr/Radarr (persisted
+    // proxy) sent their save-time qBittorrent test through the
+    // proxy and failed "Unable to connect", while Lidarr (no
+    // proxy) updated host.containers.internal:8080 fine.
+    assert!(!PROXY_BYPASS_FILTER.contains('\\'), "{PROXY_BYPASS_FILTER}");
+    assert!(!PROXY_BYPASS_FILTER.contains('^'), "{PROXY_BYPASS_FILTER}");
+    let entries: Vec<&str> = PROXY_BYPASS_FILTER.split(',').collect();
     for needle in [
-        "sonarr", "radarr", "lidarr", "prowlarr", "qbittorrent",
-        "bazarr", "jellyfin", "seerr", "flaresolverr", "::1",
-        r"100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*",
+        "host.containers.internal", "host.docker.internal", "192.168.*",
+        "10.*", "localhost", "127.0.0.1", "::1", "sonarr", "radarr",
+        "lidarr", "prowlarr", "qbittorrent", "bazarr", "jellyfin",
+        "seerr", "flaresolverr",
     ] {
-        assert!(PROXY_BYPASS_FILTER.contains(needle), "missing {needle}");
+        assert!(entries.contains(&needle), "missing entry {needle}");
     }
-    // A loose substring filter (old unanchored shape, or terms
-    // embedded in other patterns) must NOT count as covering:
-    // planning merges our anchored filter in.
+
+    // Exact user fixture shape: Sonarr/Radarr proxy already
+    // "corrected" by an earlier nyams (gateway host, bypass-local
+    // on, old regex in proxyBypassFilter). That must NOT plan to
+    // noop — it heals to the wildcard list, preserving the proxy
+    // host/port/credentials, then re-plans to noop.
+    const OLD_REGEX: &str = r"^(host\.containers\.internal|192\.168\..*|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|localhost|127\.0\.0\.1|::1|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*|sonarr|radarr|lidarr|prowlarr|qbittorrent|bazarr|jellyfin|seerr|flaresolverr)$";
+    for shape in [
+        OLD_REGEX.to_string(),
+        format!("(example.com)|({OLD_REGEX})"),
+        format!("({OLD_REGEX})"),
+    ] {
+        let actual = obj(json!({
+            "id": 1, "proxyEnabled": true, "proxyType": "http",
+            "proxyHostname": "host.containers.internal", "proxyPort": 7897,
+            "proxyUsername": "u", "proxyPassword": "proxy-pass-xyz",
+            "proxyBypassLocalAddresses": true,
+            "proxyBypassFilter": shape
+        }));
+        match plan_host_proxy_fix(&actual, false) {
+            HostProxyPlan::Update { payload, description } => {
+                assert_eq!(payload["proxyHostname"], "host.containers.internal");
+                assert_eq!(payload["proxyPort"], 7897);
+                assert_eq!(payload["proxyPassword"], "proxy-pass-xyz");
+                let filter = payload["proxyBypassFilter"].as_str().unwrap();
+                assert!(!filter.contains('\\') && !filter.contains('^'), "{filter}");
+                let got: Vec<&str> = filter.split(',').collect();
+                for needle in [
+                    "host.containers.internal", "192.168.*", "10.*",
+                    "172.16.*", "172.31.*", "100.64.*", "100.127.*",
+                    "localhost", "127.0.0.1", "::1", "sonarr", "qbittorrent",
+                ] {
+                    assert!(got.contains(&needle), "{filter} missing {needle}");
+                }
+                // Ranges are enumerated, not over-broad wildcards
+                // that would bypass public 172.32+/100.128+ hosts.
+                assert!(!got.contains(&"172.*") && !got.contains(&"172.32.*"), "{filter}");
+                assert!(!got.contains(&"100.*") && !got.contains(&"100.128.*"), "{filter}");
+                assert!(description.contains("regex"), "{description}");
+                assert!(!description.contains("proxy-pass-xyz"), "{description}");
+                let healed = payload.as_object().unwrap().clone();
+                assert!(
+                    matches!(plan_host_proxy_fix(&healed, false), HostProxyPlan::Noop { .. }),
+                    "healed config must re-plan to noop"
+                );
+            }
+            other => panic!("old regex must heal, got {other:?}"),
+        }
+    }
+    // User terms merged with the old regex survive the heal.
+    let merged_old = obj(json!({
+        "id": 1, "proxyEnabled": true, "proxyType": "http",
+        "proxyHostname": "host.containers.internal", "proxyPort": 7897,
+        "proxyBypassLocalAddresses": true,
+        "proxyBypassFilter": format!("(example.com,*.local)|({OLD_REGEX})")
+    }));
+    match plan_host_proxy_fix(&merged_old, false) {
+        HostProxyPlan::Update { payload, .. } => {
+            let filter = payload["proxyBypassFilter"].as_str().unwrap();
+            let got: Vec<&str> = filter.split(',').collect();
+            assert!(got.contains(&"example.com"), "{filter}");
+            assert!(got.contains(&"*.local"), "{filter}");
+            assert!(got.contains(&"host.containers.internal"), "{filter}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A loose substring list does NOT count as covering: planning
+    // merges the required entries in, preserving user entries.
     let loose = obj(json!({
         "id": 1, "proxyEnabled": true, "proxyType": "http",
         "proxyHostname": "proxy.example.com", "proxyPort": 3128,
         "proxyBypassLocalAddresses": true,
-        "proxyBypassFilter": "notlocalhost.evil|192.168.evil|10.evil|172.evil|host.containers.internal.evil|127.0.0.1.evil"
+        "proxyBypassFilter": "notlocalhost.evil,192.168.evil,host.containers.internal.evil"
     }));
     match plan_host_proxy_fix(&loose, false) {
         HostProxyPlan::Update { payload, .. } => {
             let filter = payload["proxyBypassFilter"].as_str().unwrap();
-            assert!(filter.contains(PROXY_BYPASS_FILTER), "{filter}");
-            assert!(filter.contains("notlocalhost.evil"), "user terms kept: {filter}");
-            // Idempotent once merged.
+            let got: Vec<&str> = filter.split(',').collect();
+            assert!(got.contains(&"host.containers.internal"), "{filter}");
+            assert!(got.contains(&"notlocalhost.evil"), "user entries kept: {filter}");
             let healed = payload.as_object().unwrap().clone();
             assert!(matches!(plan_host_proxy_fix(&healed, false), HostProxyPlan::Noop { .. }));
         }
         other => panic!("{other:?}"),
     }
-    // Each alternative in anchored form also counts as covering.
-    let anchored_terms = [
-        r"^host\.containers\.internal$", r"^192\.168\..*$", r"^10\..*$",
-        r"^172\.(1[6-9]|2[0-9]|3[01])\..*$", r"^localhost$", r"^127\.0\.0\.1$",
-        r"^::1$", r"^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*$",
-        "^sonarr$", "^radarr$", "^lidarr$", "^prowlarr$", "^qbittorrent$",
-        "^bazarr$", "^jellyfin$", "^seerr$", "^flaresolverr$",
-    ].join("|");
-    let covered = obj(json!({
-        "id": 1, "proxyEnabled": true, "proxyType": "http",
-        "proxyHostname": "proxy.example.com", "proxyPort": 3128,
-        "proxyBypassLocalAddresses": true,
-        "proxyBypassFilter": anchored_terms
-    }));
-    assert!(matches!(plan_host_proxy_fix(&covered, false), HostProxyPlan::Noop { .. }));
 }
 
 #[test]
@@ -1367,4 +1428,327 @@ fn lidarr_root_name_collision_via_create() {
     let posted: Value = serde_json::from_slice(bodies[3].as_deref().unwrap()).unwrap();
     assert_eq!(posted["name"], "Music-2");
     assert_eq!(posted["path"], "/data/Music");
+}
+
+// ---- 0.2.4: qBittorrent 5.2+ login, masked/no-op PUT, redaction ----
+
+#[test]
+fn qbit_login_204_empty_body_is_success_fixture() {
+    // Exact new-qBittorrent fixture: POST /api/v2/auth/login ->
+    // 204 No Content, empty body, QBT_SID_<port> cookie. The old
+    // code called this malformed ("expected Ok./Fails.").
+    struct NewQbit {
+        status: u16,
+        body: &'static str,
+        cookies: Vec<String>,
+        calls: Mutex<usize>,
+    }
+    impl Transport for NewQbit {
+        fn request(&self, _: &'static str, _: &str, _: &str, _: &[(&str, &str)],
+                   _: Option<&[u8]>, _: Duration) -> ApiResult<Response> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(Response {
+                status: self.status,
+                headers: self
+                    .cookies
+                    .iter()
+                    .map(|c| ("Set-Cookie".to_string(), c.clone()))
+                    .collect(),
+                body: self.body.as_bytes().to_vec(),
+            })
+        }
+    }
+    let attempt = |status: u16, body: &'static str, cookies: Vec<String>| {
+        let fake = Arc::new(NewQbit { status, body, cookies, calls: Mutex::new(0) });
+        let client = QbitClient::new(fake.clone(), "http://127.0.0.1:8080");
+        let result = client.verify_login("pedi", &Secret::new("canary-pass-204"));
+        assert_eq!(*fake.calls.lock().unwrap(), 1, "exactly one login attempt");
+        result
+    };
+
+    // 204 + QBT_SID_8080: success, session pair replayed verbatim.
+    assert_eq!(
+        attempt(204, "", vec!["QBT_SID_8080=abc123; HttpOnly; path=/".into()]).unwrap(),
+        "QBT_SID_8080=abc123"
+    );
+    // 204 + no cookie (auth bypass / whitelisted subnet): still a
+    // proven login, empty pair — not malformed.
+    assert_eq!(attempt(204, "", vec![]).unwrap(), "");
+    // Session cookie preferred over a decoy cookie riding along.
+    assert_eq!(
+        attempt(204, "", vec![
+            "other=decoy; path=/".into(),
+            "QBT_SID_8080=real; HttpOnly".into(),
+        ])
+        .unwrap(),
+        "QBT_SID_8080=real"
+    );
+    // Legacy contract still works both ways.
+    assert_eq!(
+        attempt(200, "Ok.", vec!["SID=legacy; path=/".into()]).unwrap(),
+        "SID=legacy"
+    );
+    let err = attempt(200, "Fails.", vec![]).unwrap_err();
+    assert!(matches!(err, ApiError::LoginFailed), "{err:?}");
+    // New contract wrong credentials: 401, same typed error, and
+    // the message names both contracts without leaking the password.
+    let err = attempt(401, "Unauthorized", vec![]).unwrap_err();
+    assert!(matches!(err, ApiError::LoginFailed), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("401") && msg.contains("Fails."), "{msg}");
+    assert!(msg.contains("not an IP ban") && msg.contains("not unreachable"), "{msg}");
+    assert!(!msg.contains("canary-pass-204"), "{msg}");
+    // 403 ban body vs 403 other stay split on the new contract too.
+    let err = attempt(
+        403,
+        "Your IP address has been banned after too many failed authentication attempts.",
+        vec![],
+    )
+    .unwrap_err();
+    assert!(matches!(err, ApiError::Banned), "{err:?}");
+    let err = attempt(403, "Forbidden", vec![]).unwrap_err();
+    assert!(matches!(err, ApiError::QbitForbidden { .. }), "{err:?}");
+    // Classifier table, cumulative.
+    assert_eq!(classify_qbit_login_response(204, b""), QbitLoginOutcome::Ok);
+    assert_eq!(classify_qbit_login_response(200, b"Ok."), QbitLoginOutcome::Ok);
+    assert_eq!(
+        classify_qbit_login_response(200, b"Fails."),
+        QbitLoginOutcome::WrongCredentials
+    );
+    assert_eq!(
+        classify_qbit_login_response(401, b""),
+        QbitLoginOutcome::WrongCredentials
+    );
+    assert_eq!(
+        classify_qbit_login_response(403, b"Your IP address has been banned"),
+        QbitLoginOutcome::Banned
+    );
+    assert_eq!(
+        classify_qbit_login_response(403, b"Forbidden"),
+        QbitLoginOutcome::Forbidden
+    );
+}
+
+#[test]
+fn qbit_verify_gate_only_proven_may_put_credentials() {
+    // Generic verify errors must not write unproven credentials
+    // to Arr (the 204-malformed path did exactly that).
+    assert_eq!(qbit_verify_gate(&Ok("SID=x".to_string())), QbitVerifyGate::Proven);
+    assert_eq!(qbit_verify_gate(&Ok(String::new())), QbitVerifyGate::Proven);
+    assert_eq!(
+        qbit_verify_gate(&Err(ApiError::LoginFailed)),
+        QbitVerifyGate::Rejected
+    );
+    assert_eq!(qbit_verify_gate(&Err(ApiError::Banned)), QbitVerifyGate::Banned);
+    for err in [
+        ApiError::Unreachable {
+            service: "qBittorrent",
+            url: "http://127.0.0.1:8080".into(),
+            source: "Connection refused".into(),
+        },
+        ApiError::QbitForbidden {
+            url: "http://127.0.0.1:8080".into(),
+            status: 403,
+            body: "Forbidden".into(),
+        },
+        ApiError::Malformed {
+            service: "qBittorrent",
+            what: "login",
+            detail: "unexpected body".into(),
+        },
+        ApiError::Http { service: "qBittorrent", status: 500, body: "boom".into() },
+        ApiError::Redirect { service: "qBittorrent", status: 302 },
+    ] {
+        assert_eq!(qbit_verify_gate(&Err(err)), QbitVerifyGate::Unproven);
+    }
+}
+
+#[test]
+fn planner_masked_managed_password_is_noop_not_put_every_start() {
+    // Servarr GET masks the stored password as ********. Literal
+    // comparison "drifted" every start -> PUT every start ->
+    // Servarr save-time test every start. Masked + everything
+    // else correct (incl. representation variants) is a noop for
+    // Sonarr, Radarr, and Lidarr alike.
+    for (kind, cat_field, category) in [
+        (ArrKind::Sonarr, "tvCategory", "tv"),
+        (ArrKind::Radarr, "movieCategory", "movies"),
+        (ArrKind::Lidarr, "musicCategory", "music"),
+    ] {
+        let mut d = desired(true);
+        d.host = "host.containers.internal".into();
+        d.category = category.into();
+        let managed = obj(json!({
+            "id": 3, "name": "qBittorrent (NYAMS)", "enable": true,
+            "implementation": "QBittorrent",
+            "fields": [
+                {"name": "host", "value": "HOST.CONTAINERS.INTERNAL"},
+                {"name": "port", "value": "8080"},
+                {"name": "useSsl", "value": "false"},
+                {"name": "urlBase", "value": "/"},
+                {"name": cat_field, "value": category},
+                {"name": "username", "value": "pedi"},
+                {"name": "password", "value": "********"}
+            ]
+        }));
+        assert!(
+            matches!(
+                plan_download_client(kind, &d, std::slice::from_ref(&managed)),
+                Action::Noop { .. }
+            ),
+            "{kind:?}: masked managed client must noop"
+        );
+        // Real drift still updates, and the payload carries the
+        // real desired password (never the mask).
+        let mut drifted = managed.clone();
+        drifted["fields"][0]["value"] = json!("192.168.100.46");
+        match plan_download_client(kind, &d, &[drifted]) {
+            Action::UpdateClient { payload, adopted, .. } => {
+                assert!(!adopted);
+                let m = payload.as_object().unwrap();
+                assert_eq!(field_value(m, "host").unwrap(), "host.containers.internal");
+                assert_eq!(field_value(m, "password").unwrap(), "hunter2#&\"");
+            }
+            other => panic!("{kind:?}: {other:?}"),
+        }
+        // Username drift is not hidden by the masked password.
+        let mut user_drift = managed;
+        user_drift["fields"][5]["value"] = json!("someone-else");
+        assert!(matches!(
+            plan_download_client(kind, &d, &[user_drift]),
+            Action::UpdateClient { .. }
+        ));
+    }
+    assert!(is_masked_secret("********"));
+    assert!(!is_masked_secret("hunter2"));
+    assert!(!is_masked_secret("**"));
+    // Prowlarr application with masked apiKey likewise noops.
+    let app = DesiredApplication {
+        kind: ArrKind::Sonarr,
+        app_url: "http://sonarr:8989".into(),
+        prowlarr_url: "http://prowlarr:9696/".into(),
+        api_key: Secret::new("real-key"),
+    };
+    let existing = obj(json!({
+        "id": 2, "name": "Sonarr (NYAMS)", "implementation": "Sonarr",
+        "syncLevel": "fullSync",
+        "fields": [
+            {"name": "prowlarrUrl", "value": "http://prowlarr:9696"},
+            {"name": "baseUrl", "value": "http://sonarr:8989"},
+            {"name": "apiKey", "value": "********"},
+            {"name": "syncCategories", "value": ArrKind::Sonarr.sync_categories()}
+        ]
+    }));
+    assert!(matches!(plan_application(&app, &[existing]), Action::Noop { .. }));
+}
+
+#[test]
+fn planner_normalizes_host_urlbase_and_empty_category() {
+    // Desired host in URL spelling / urlBase without slash / empty
+    // category: the Servarr fields are bare host, /qbit, and the
+    // kind default category, for every kind.
+    for (kind, cat_field, category) in [
+        (ArrKind::Sonarr, "tvCategory", "tv"),
+        (ArrKind::Radarr, "movieCategory", "movies"),
+        (ArrKind::Lidarr, "musicCategory", "music"),
+    ] {
+        let mut d = desired(true);
+        d.host = "http://host.containers.internal:8080/".into();
+        d.url_base = "qbit/".into();
+        d.category = String::new();
+        match plan_download_client(kind, &d, &[]) {
+            Action::CreateClient { fields } => {
+                let get = |n: &str| {
+                    fields.iter().find(|(name, _)| name == n).map(|(_, v)| v.clone())
+                };
+                assert_eq!(get("host"), Some(json!("host.containers.internal")), "{kind:?}");
+                assert_eq!(get("port"), Some(json!(8080)), "{kind:?}");
+                assert_eq!(get("urlBase"), Some(json!("/qbit")), "{kind:?}");
+                assert_eq!(get(cat_field), Some(json!(category)), "{kind:?}");
+                assert_eq!(get("useSsl"), Some(json!(false)), "{kind:?}");
+            }
+            other => panic!("{kind:?}: {other:?}"),
+        }
+    }
+    assert_eq!(normalize_qbit_host_field("host.containers.internal:8080"), "host.containers.internal");
+    assert_eq!(normalize_qbit_host_field("https://user:pass@nas.local:8443/qbit"), "nas.local");
+    assert_eq!(normalize_qbit_host_field("[::1]:8080"), "::1");
+    assert_eq!(normalize_qbit_host_field("::1"), "::1");
+    assert_eq!(normalize_qbit_host_field("127.0.0.1"), "127.0.0.1");
+}
+
+#[test]
+fn errors_redact_url_userinfo_and_labelled_secrets() {
+    const CANARY: &str = "canary-userinfo-pass-7f3";
+    // Unreachable with a userinfo base + transport echo: Display
+    // and Debug both scrubbed.
+    let err = ApiError::Unreachable {
+        service: "Sonarr",
+        url: format!("https://pedi:{CANARY}@sonarr.example.com:8989"),
+        source: format!("error sending request for url (https://pedi:{CANARY}@sonarr.example.com/)"),
+    };
+    for dump in [err.to_string(), format!("{err:?}")] {
+        assert!(!dump.contains(CANARY), "{dump}");
+        assert!(dump.contains("<redacted>@sonarr.example.com"), "{dump}");
+    }
+    // QbitForbidden likewise.
+    let err = ApiError::QbitForbidden {
+        url: format!("http://admin:{CANARY}@127.0.0.1:8080"),
+        status: 403,
+        body: format!("Forbidden for http://admin:{CANARY}@127.0.0.1:8080/"),
+    };
+    for dump in [err.to_string(), format!("{err:?}")] {
+        assert!(!dump.contains(CANARY), "{dump}");
+    }
+    assert_eq!(
+        redact_url_userinfo("http://host.containers.internal:8080/api"),
+        "http://host.containers.internal:8080/api"
+    );
+    // Servarr errorMessage echoing a userinfo URL / bearer token /
+    // quoted password with spaces: summarized without secrets.
+    let body = format!(
+        r#"[{{"propertyName":"Host","errorMessage":"Unable to connect to http://admin:{CANARY}@host.containers.internal:8080"}}]"#
+    );
+    let summary = summarize_error_body(body.as_bytes());
+    assert!(summary.contains("Unable to connect"), "{summary}");
+    assert!(!summary.contains(CANARY), "{summary}");
+    let summary = summarize_error_body(
+        format!(r#"{{"message":"Authorization: Bearer {CANARY}"}}"#).as_bytes(),
+    );
+    assert!(!summary.contains(CANARY), "{summary}");
+    let summary = summarize_error_body(
+        br#"{"message":"bad \"password\": \"correct horse battery\" end"}"#,
+    );
+    assert!(!summary.contains("correct horse"), "{summary}");
+    let summary = summarize_error_body(
+        format!("login failed SID={CANARY}; path=/").as_bytes(),
+    );
+    assert!(!summary.contains(CANARY), "{summary}");
+    // Innocent prose is not mangled.
+    assert_eq!(
+        summarize_error_body(b"tokenCount considered fine"),
+        "tokenCount considered fine"
+    );
+}
+
+#[test]
+fn download_client_test_and_force_save_endpoints() {
+    // Servarr test-before-save is explicit, and forceSave is a
+    // separate opt-in path (caller gates on proven login).
+    let fake = Fake::new(vec![(200, "{}"), (200, "{}"), (201, r#"{"id":9}"#)]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8989", Secret::new("k"), ArrKind::Sonarr);
+    let payload = json!({"name": "qBittorrent (NYAMS)", "fields": []});
+    c.test_download_client(&payload).unwrap();
+    c.update_download_client_force_save(3, &payload).unwrap();
+    let created = c.create_download_client_force_save(&payload).unwrap();
+    assert_eq!(created["id"], 9);
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("POST".into(), "http://127.0.0.1:8989/api/v3/downloadclient/test".into()),
+            ("PUT".into(), "http://127.0.0.1:8989/api/v3/downloadclient/3?forceSave=true".into()),
+            ("POST".into(), "http://127.0.0.1:8989/api/v3/downloadclient?forceSave=true".into()),
+        ]
+    );
 }

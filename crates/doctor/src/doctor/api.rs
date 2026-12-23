@@ -75,6 +75,17 @@ impl QbitTarget {
         }
     }
 
+    /// WebUI root, for the unauthenticated identity probe: the
+    /// login page qBittorrent serves there carries qBittorrent
+    /// markers a bare 401/403 from some other service does not.
+    pub fn root_path(&self) -> String {
+        if self.url_base.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}/", self.url_base)
+        }
+    }
+
     /// Referer for the one login POST to `host`: qBittorrent's
     /// CSRF/host validation rejects logins whose Referer host does
     /// not match the Host header, so it is built from the exact
@@ -444,6 +455,15 @@ pub fn http_post_form(
         form_encode(username),
         form_encode(password)
     );
+    // Origin is scheme://authority of the Referer (same host:port
+    // being posted to): qBittorrent's CSRF check compares both
+    // against the Host header and rejects logins missing either.
+    let origin = referer
+        .split_once("://")
+        .map(|(scheme, rest)| {
+            format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest))
+        })
+        .unwrap_or_default();
     http_request(
         "POST",
         host,
@@ -452,6 +472,7 @@ pub fn http_post_form(
         &[
             ("Content-Type", "application/x-www-form-urlencoded"),
             ("Referer", referer),
+            ("Origin", &origin),
         ],
         Some(&form),
         timeout,
@@ -530,18 +551,145 @@ fn http_request(
     if let Err(e) = stream.write_all(req.as_bytes()) {
         return probe_error(&e);
     }
-    let mut raw = String::new();
-    if let Err(e) = stream.take(256 * 1024).read_to_string(&mut raw) {
-        return probe_error(&e);
+    read_response(&mut stream)
+}
+
+/// Read one HTTP response, honouring its framing instead of
+/// waiting for EOF. The old read-to-EOF probe reported a false
+/// timeout against a healthy qBittorrent: its 204 login success
+/// (and other keep-alive answers) carries `Content-Length: 0`, so
+/// curl returns at once, but the connection stays open and the
+/// read blocked until the probe timeout discarded the complete
+/// response already received. A response is complete at its
+/// headers for 204/304, after `Content-Length` body bytes, or at
+/// the terminal chunk; only an unframed body needs EOF. A timeout
+/// after complete headers still yields the response — the status
+/// was received, reporting "timeout" would be a lie.
+fn read_response(stream: &mut TcpStream) -> HttpProbe {
+    const CAP: usize = 256 * 1024;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if response_complete(&raw) || raw.len() >= CAP {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break, // EOF: whatever arrived is the response
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) => {
+                // Salvage a response whose headers fully arrived
+                // before the error/timeout; only a probe with no
+                // complete header block is a transport failure.
+                if header_end(&raw).is_some() {
+                    break;
+                }
+                if raw.is_empty() {
+                    return probe_error(&e);
+                }
+                break;
+            }
+        }
     }
     if raw.is_empty() {
         // Connected, then closed without a byte: no response was
         // received, but it is not a refusal either.
         return HttpProbe::Other("connection closed without a response".to_string());
     }
-    match parse_response(&raw) {
+    match parse_response(&String::from_utf8_lossy(&raw)) {
         Some(resp) => HttpProbe::Response(resp),
         None => HttpProbe::Unparseable,
+    }
+}
+
+/// Byte offset just past the header block (`\r\n\r\n` or `\n\n`).
+/// Byte search, not lossy-text search: replacement characters
+/// would shift offsets on a non-UTF-8 body.
+fn header_end(raw: &[u8]) -> Option<usize> {
+    let find = |needle: &[u8]| {
+        raw.windows(needle.len())
+            .position(|w| w == needle)
+            .map(|i| i + needle.len())
+    };
+    match (find(b"\r\n\r\n"), find(b"\n\n")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Is a complete response already buffered, per its own framing?
+fn response_complete(raw: &[u8]) -> bool {
+    let Some(end) = header_end(raw) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..end]);
+    let Some(status) = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    // No body by definition, whatever Content-Length claims.
+    if status == 204 || status == 304 || (100..200).contains(&status) {
+        return true;
+    }
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => content_length = value.trim().parse().ok(),
+            "transfer-encoding" => {
+                chunked = value.to_ascii_lowercase().contains("chunked");
+            }
+            _ => {}
+        }
+    }
+    let body = &raw[end..];
+    if chunked {
+        return chunked_complete(body);
+    }
+    match content_length {
+        Some(len) => body.len() >= len,
+        // Unframed body: only EOF (or the cap) ends it.
+        None => false,
+    }
+}
+
+/// Terminal `0` chunk (plus optional trailers) fully buffered?
+fn chunked_complete(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let mut rest: &str = &text;
+    loop {
+        let Some((size_line, after)) = rest.split_once('\n') else {
+            return false;
+        };
+        let Ok(size) =
+            usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("").trim(), 16)
+        else {
+            return false;
+        };
+        if size == 0 {
+            // Trailers end at a blank line; a bare final CRLF is
+            // the common no-trailer form.
+            return after.is_empty()
+                || after.starts_with('\n')
+                || after.starts_with("\r\n")
+                || after.contains("\n\n")
+                || after.contains("\r\n\r\n");
+        }
+        if after.get(..size).is_none() {
+            return false;
+        }
+        let Some(next) = after[size..]
+            .strip_prefix("\r\n")
+            .or_else(|| after[size..].strip_prefix('\n'))
+        else {
+            return false;
+        };
+        rest = next;
     }
 }
 
@@ -561,6 +709,15 @@ pub fn parse_response(raw: &str) -> Option<HttpResponse> {
         },
     };
     let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    // 204/304 carry no body by definition (qBittorrent 5.2+ login
+    // success is a bare 204); anything buffered past the headers
+    // is not part of this response.
+    if status == 204 || status == 304 {
+        return Some(HttpResponse {
+            status,
+            body: String::new(),
+        });
+    }
     // A chunked `Fails.`/`Ok.` login body must classify as itself,
     // not as chunk framing around it.
     let chunked = head.lines().any(|line| {
@@ -570,7 +727,22 @@ pub fn parse_response(raw: &str) -> Option<HttpResponse> {
     let body = if chunked {
         dechunk(body).unwrap_or_else(|| body.to_string())
     } else {
-        body.to_string()
+        // Honour Content-Length: bytes past it belong to the next
+        // response on a keep-alive connection, not this body.
+        let content_length = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        });
+        match content_length {
+            Some(len) => body
+                .get(..len.min(body.len()))
+                .unwrap_or(body)
+                .to_string(),
+            None => body.to_string(),
+        }
     };
     Some(HttpResponse { status, body })
 }
@@ -797,6 +969,173 @@ pub fn is_qbit_banned_body(body: &str) -> bool {
     body.to_ascii_lowercase().contains("banned")
 }
 
+/// Identity proof from the unauthenticated WebUI root: qBittorrent
+/// serves its login page there (`<title>qBittorrent Web UI</title>`,
+/// `login.css`/`login.js`, `id="loginform"`). A bare 401/403 on
+/// the version endpoint is NOT identity — any squatter service can
+/// answer that, and doctor must not send the qBittorrent password
+/// to an unproven service. Require the qBittorrent name plus a
+/// login-page marker, so a page merely mentioning qBittorrent
+/// does not qualify.
+pub fn is_qbit_login_page(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("qbittorrent")
+        && (lower.contains("loginform")
+            || lower.contains("login.css")
+            || lower.contains("login.js")
+            || lower.contains("/api/v2/auth/login"))
+}
+
+/// Did this root probe prove the service is qBittorrent's WebUI?
+pub fn qbit_identity_proven(probe: &HttpProbe) -> bool {
+    matches!(probe, HttpProbe::Response(r) if r.status == 200 && is_qbit_login_page(&r.body))
+}
+
+/// A login doctor verified this run (200 `Ok.` or 204), recorded
+/// so the wiring check can PASS its unauthenticated 401/403
+/// instead of WARNing "identity unproven" about a service whose
+/// identity and credentials api.qbit just proved. The two checks
+/// run in parallel with no shared context field (adding one would
+/// break every `Ctx` literal), so the verdict lives in a
+/// thread-local: `run_all` runs wiring after api.qbit and hands
+/// the verdict to the wiring threads; direct sequential callers on one
+/// thread see it too. It is reset at the start of every doctor
+/// run and matched against the wiring target, so a stale verdict
+/// from another target/run never PASSes wiring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QbitLoginVerdict {
+    pub entered_host: String,
+    pub port: u16,
+    pub url_base: String,
+    pub this_machine: bool,
+}
+
+impl QbitLoginVerdict {
+    fn of(target: &QbitTarget) -> Self {
+        QbitLoginVerdict {
+            entered_host: target.entered_host.clone(),
+            port: target.port,
+            url_base: target.url_base.clone(),
+            this_machine: target.this_machine,
+        }
+    }
+
+    /// Does this verdict cover `target` (same configured qBit)?
+    pub fn covers(&self, target: &QbitTarget) -> bool {
+        self.port == target.port
+            && self.url_base == target.url_base
+            && (self.entered_host == target.entered_host
+                || (self.this_machine && target.this_machine))
+    }
+}
+
+thread_local! {
+    static QBIT_LOGIN_VERDICT: std::cell::RefCell<Option<QbitLoginVerdict>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn reset_qbit_login_verdict() {
+    QBIT_LOGIN_VERDICT.with(|v| *v.borrow_mut() = None);
+}
+
+pub fn qbit_login_verdict() -> Option<QbitLoginVerdict> {
+    QBIT_LOGIN_VERDICT.with(|v| v.borrow().clone())
+}
+
+pub fn set_qbit_login_verdict(verdict: Option<QbitLoginVerdict>) {
+    QBIT_LOGIN_VERDICT.with(|v| *v.borrow_mut() = verdict);
+}
+
+fn record_login_verified(target: &QbitTarget) {
+    set_qbit_login_verdict(Some(QbitLoginVerdict::of(target)));
+}
+
+/// Mismatch hints from a host-local `qBittorrent.conf` (detected
+/// by nyams-config; the password hash is never extracted there,
+/// so it cannot appear here) against what nyams is configured
+/// with. Only meaningful for an external qBittorrent on this
+/// machine — a local container's or another machine's qBittorrent
+/// has its own conf, and comparing against this host's file would
+/// mislead — so callers gate on that and this returns no hints
+/// otherwise. `auth_required` is the version probe's evidence,
+/// for the localhost-bypass comparison. Malformed conf values
+/// (recorded as warnings by the parser) suppress the hint for
+/// that key: the effective value would be a guessed default.
+pub fn qbit_conf_hints(
+    conf: &nyams_config::QbittorrentLocalConfig,
+    target: &QbitTarget,
+    configured_username: Option<&str>,
+    auth_required: bool,
+) -> Vec<String> {
+    if !target.external || !target.this_machine {
+        return Vec::new();
+    }
+    let malformed = |key: &str| conf.warnings.iter().any(|w| w.contains(key));
+    let at = conf.path.display();
+    let mut hints = Vec::new();
+    if let Some(user) = configured_username.map(str::trim).filter(|u| !u.is_empty()) {
+        if !malformed("WebUI\\Username") && !conf.username_matches(user) {
+            hints.push(format!(
+                "qBittorrent.conf at {at} expects WebUI username {:?} but nyams is \
+                 configured with {user:?} (QBITTORRENT_EXTERNAL_USERNAME)",
+                conf.effective_username()
+            ));
+        }
+    }
+    if !malformed("WebUI\\Port") && !conf.port_matches(target.port) {
+        hints.push(format!(
+            "qBittorrent.conf at {at} sets WebUI port {} but nyams probes {} \
+             (QBITTORRENT_EXTERNAL_URL)",
+            conf.effective_port(),
+            target.port
+        ));
+    }
+    if !malformed("WebUI\\Address") {
+        let bind = conf.effective_address();
+        if matches!(bind, "127.0.0.1" | "::1" | "localhost") {
+            hints.push(format!(
+                "qBittorrent.conf at {at} binds the WebUI to loopback only ({bind}); \
+                 Arr containers reaching it via host.containers.internal cannot \
+                 connect — set the WebUI bind address to *"
+            ));
+        } else if !matches!(bind, "*" | "0.0.0.0" | "::") {
+            hints.push(format!(
+                "qBittorrent.conf at {at} binds the WebUI to {bind} only; loopback \
+                 and Arr-container (host.containers.internal) probes may not reach \
+                 it — set the WebUI bind address to *"
+            ));
+        }
+    }
+    if auth_required && !malformed("WebUI\\LocalHostAuth") {
+        if conf.bypass_localhost_auth() {
+            hints.push(format!(
+                "qBittorrent.conf at {at} has localhost auth bypass ON \
+                 (WebUI\\LocalHostAuth=false) but the probe still got \
+                 auth-required; the conf may not be applied yet (restart \
+                 qBittorrent) or the answering service is a different instance"
+            ));
+        } else {
+            hints.push(format!(
+                "qBittorrent.conf at {at} requires auth even from localhost \
+                 (localhost bypass off), so the configured credentials must \
+                 match qBittorrent's"
+            ));
+        }
+    }
+    hints
+}
+
+/// Append conf hints to a non-PASS outcome's detail. PASS rows
+/// stay clean: a stale conf next to a verified login is not a
+/// finding, and doctor has no permanent-noise rows.
+fn append_conf_hints(outcome: &mut Outcome, hints: &[String]) {
+    if outcome.status == super::Status::Pass || hints.is_empty() {
+        return;
+    }
+    outcome.detail.push_str("; ");
+    outcome.detail.push_str(&hints.join("; "));
+}
+
 /// Credentials doctor may use for its one login attempt, derived
 /// exactly as reconcile derives them: ONE canonical password,
 /// QBITTORRENT_PASSWORD, in both modes — local qBit user is `admin`,
@@ -863,6 +1202,10 @@ enum QbitCreds<'a> {
     /// Credentials exist (or are unknown to this probe) but must
     /// not be sent here; the phrase says why.
     NotAttempted(&'a str),
+    /// The service answered 401/403 but its qBittorrent identity
+    /// is unproven (no login-page fingerprint): credentials must
+    /// not be sent to it, whatever is configured.
+    UnprovenIdentity,
 }
 
 /// Classify the single login attempt's result. Every arm says
@@ -878,14 +1221,25 @@ fn qbit_login_outcome(
         HttpProbe::Response(r) if r.status == 403 && is_qbit_banned_body(&r.body) => {
             qbit_banned_outcome(at)
         }
-        HttpProbe::Response(r) if r.status == 200 && r.body.trim() == "Ok." => Outcome::pass(
-            "api.qbit",
-            S,
-            format!(
-                "qBittorrent reachable at {at}; login verified \
-                 (one attempt; version probe answered {version_status}, auth required)"
-            ),
-        ),
+        // Login success, both contracts: pre-5.2 answers 200
+        // `Ok.`, 5.2+ answers a bare 204 No Content (empty body,
+        // session cookie). Treating 204 as unverified was the
+        // false-WARN/timeout against a healthy qBittorrent.
+        HttpProbe::Response(r)
+            if r.status == 204 || (r.status == 200 && r.body.trim() == "Ok.") =>
+        {
+            record_login_verified(target);
+            Outcome::pass(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent reachable at {at}; login verified \
+                     (one attempt, HTTP {}; version probe answered \
+                     {version_status}, auth required)",
+                    r.status
+                ),
+            )
+        }
         HttpProbe::Response(r) if r.status == 200 && r.body.trim() == "Fails." => {
             Outcome::fail(
                 "api.qbit",
@@ -962,14 +1316,15 @@ fn qbit_login_outcome(
 
 /// Core qBit classification from a diagnosed version probe.
 /// Reachable+ban (403 banned body), reachable+auth-failed (login
-/// `Fails.`/401), reachable+auth-ok (login `Ok.`), down (refused),
-/// timeout/bind, squatter and unparseable are distinct rows; a
-/// received HTTP response is never reported as "not reachable".
-/// The login closure is invoked AT MOST ONCE, and only when the
-/// version probe proves auth is required (401, or 403 without a
-/// ban body) and complete credentials are configured — never on a
-/// ban, a version answer, or a squatter (credentials are not sent
-/// to an unproven service).
+/// `Fails.`/401), reachable+auth-ok (login `Ok.` or 204), down
+/// (refused), timeout/bind, squatter and unparseable are distinct
+/// rows; a received HTTP response is never reported as "not
+/// reachable". The login closure is invoked AT MOST ONCE, and
+/// only when the version probe proves auth is required (401, or
+/// 403 without a ban body), complete credentials are configured,
+/// AND the service's qBittorrent identity is proven — never on a
+/// ban, a version answer, or a bare 401/403 from an unproven
+/// service (credentials are not sent to it).
 #[allow(clippy::too_many_lines)]
 fn qbit_outcome_inner(
     target: &QbitTarget,
@@ -1038,6 +1393,22 @@ fn qbit_outcome_inner(
                     qbit_cred_env_names(target)
                 ),
             ),
+            QbitCreds::UnprovenIdentity => Outcome::warn(
+                "api.qbit",
+                S,
+                format!(
+                    "something reachable at {at} answered HTTP {} on the \
+                     qBittorrent version probe, but its identity is unproven \
+                     (no qBittorrent login page at the WebUI root); login not \
+                     attempted and credentials were not sent to an unproven \
+                     service",
+                    r.status
+                ),
+                "check QBITTORRENT_EXTERNAL_URL / port assignments in dashboard \
+                 Configuration points at qBittorrent's WebUI (an alternative \
+                 WebUI or reverse proxy that hides the login page also blocks \
+                 this proof), then nyams start",
+            ),
         },
         HttpProbe::Response(r) => Outcome::warn(
             "api.qbit",
@@ -1101,19 +1472,26 @@ fn qbit_outcome_inner(
 
 /// [`qbit_outcome_inner`] with credentials as an Option: `None`
 /// means not completely configured (login never attempted).
+/// `identity_proven` is the caller's root-login-page evidence
+/// ([`qbit_identity_proven`]); without it a 401/403 service never
+/// receives the credentials, however complete they are.
 /// `login(username, password)` performs the one POST; it is called
-/// at most once. Pure apart from that closure, so the one-attempt
-/// guarantee is a unit test with a counting closure.
+/// at most once. Pure apart from that closure (and recording a
+/// verified-login verdict for wiring), so the one-attempt and
+/// no-creds-to-unproven guarantees are unit tests with a counting
+/// closure.
 pub fn qbit_outcome_with_login(
     target: &QbitTarget,
     at: &str,
     version: &HttpProbe,
     creds: Option<(&str, &str)>,
+    identity_proven: bool,
     login: &dyn Fn(&str, &str) -> HttpProbe,
 ) -> Outcome {
-    let creds = match creds {
-        Some((user, pass)) => QbitCreds::Configured(user, pass),
-        None => QbitCreds::Missing,
+    let creds = match (creds, identity_proven) {
+        (Some((user, pass)), true) => QbitCreds::Configured(user, pass),
+        (Some(_), false) => QbitCreds::UnprovenIdentity,
+        (None, _) => QbitCreds::Missing,
     };
     qbit_outcome_inner(target, at, version, &creds, login)
 }
@@ -1179,6 +1557,7 @@ pub fn qbit_diagnosis_outcome(
         proxy_env,
         no_proxy_covers_entered,
         None,
+        &|_| false,
         &|_, _, _| HttpProbe::Refused,
         false,
     )
@@ -1198,6 +1577,9 @@ pub fn qbit_diagnosis_outcome(
 /// loopback when this-machine is proven (or the entered IP is
 /// still ours), otherwise the entered host as configured — an
 /// unproven loopback service never receives the credentials.
+/// `identity_proven(host)` is the root-login-page evidence for
+/// that host, consulted only when a login would otherwise be
+/// spent; without it the credentials are not sent at all.
 #[allow(clippy::too_many_arguments)]
 pub fn qbit_diagnosis_outcome_with_login(
     target: &QbitTarget,
@@ -1207,6 +1589,7 @@ pub fn qbit_diagnosis_outcome_with_login(
     proxy_env: bool,
     no_proxy_covers_entered: bool,
     creds: Option<(&str, &str)>,
+    identity_proven: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str, &str, &str) -> HttpProbe,
 ) -> Outcome {
     qbit_diagnosis_inner(
@@ -1217,6 +1600,7 @@ pub fn qbit_diagnosis_outcome_with_login(
         proxy_env,
         no_proxy_covers_entered,
         creds,
+        identity_proven,
         login,
         true,
     )
@@ -1237,6 +1621,7 @@ fn qbit_diagnosis_inner(
     proxy_env: bool,
     no_proxy_covers_entered: bool,
     creds: Option<(&str, &str)>,
+    identity_proven: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str, &str, &str) -> HttpProbe,
     creds_known: bool,
 ) -> Outcome {
@@ -1356,7 +1741,18 @@ fn qbit_diagnosis_inner(
             QbitCreds::NotAttempted("no credentials available to this probe")
         } else if sanctioned {
             match creds {
-                Some((user, pass)) => QbitCreds::Configured(user, pass),
+                // Identity proof is consulted only when a login
+                // would actually be spent (not on a proven ban).
+                Some((user, pass))
+                    if matches!(
+                        loopback,
+                        HttpProbe::Response(r)
+                            if r.status == 403 && is_qbit_banned_body(&r.body)
+                    ) || identity_proven("127.0.0.1") =>
+                {
+                    QbitCreds::Configured(user, pass)
+                }
+                Some(_) => QbitCreds::UnprovenIdentity,
                 None => QbitCreds::Missing,
             }
         } else {
@@ -1407,7 +1803,16 @@ fn qbit_diagnosis_inner(
         }
         let creds = if creds_known {
             match creds {
-                Some((user, pass)) => QbitCreds::Configured(user, pass),
+                Some((user, pass))
+                    if matches!(
+                        entered_probe,
+                        HttpProbe::Response(r)
+                            if r.status == 403 && is_qbit_banned_body(&r.body)
+                    ) || identity_proven(&target.entered_host) =>
+                {
+                    QbitCreds::Configured(user, pass)
+                }
+                Some(_) => QbitCreds::UnprovenIdentity,
                 None => QbitCreds::Missing,
             }
         } else {
@@ -1497,6 +1902,20 @@ fn qbit_diagnosis_inner(
 }
 
 pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
+    // Host-local qBittorrent.conf, for mismatch hints when the
+    // configured qBittorrent is the host app (external, this
+    // machine). Detection never extracts the password hash.
+    let conf = nyams_config::detect_qbittorrent_local_config();
+    qbit_with_local_config(ctx, conf.as_ref())
+}
+
+/// [`qbit`] with the detected local config injected, for tests.
+#[allow(clippy::too_many_lines)] // one linear diagnosis flow, splitting obscures it
+pub fn qbit_with_local_config(
+    ctx: &Ctx,
+    conf: Option<&nyams_config::QbittorrentLocalConfig>,
+) -> Vec<Outcome> {
+    reset_qbit_login_verdict();
     let target = match qbit_target(ctx) {
         Ok(None) => {
             return vec![Outcome::skip(
@@ -1531,12 +1950,38 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
     // Doctor's one login attempt for the whole run lives here (and
     // only here: wiring probes unauthenticated, so parallel checks
     // can never double-spend it). It fires only when the version
-    // probe proves auth is required without a ban, against the
-    // proven primary host, with completely-configured credentials.
+    // probe proves auth is required without a ban, the WebUI root
+    // proves qBittorrent identity (a bare 401/403 service never
+    // receives the credentials), against the proven primary host,
+    // with completely-configured credentials.
     let creds = qbit_credentials(ctx, &target);
     let creds_ref = creds
         .as_ref()
         .map(|(user, pass)| (user.as_str(), pass.as_str()));
+    let identity_proven = |host: &str| {
+        qbit_identity_proven(&http_probe(
+            host,
+            target.port,
+            &target.root_path(),
+            &[],
+            ctx.probe_timeout,
+        ))
+    };
+    let auth_required = |probe: &HttpProbe| {
+        matches!(probe, HttpProbe::Response(r) if r.status == 401 || r.status == 403)
+    };
+    let finish = |mut outcome: Outcome, auth: bool| {
+        if let Some(conf) = conf {
+            let hints = qbit_conf_hints(
+                conf,
+                &target,
+                ctx.get("QBITTORRENT_EXTERNAL_USERNAME"),
+                auth,
+            );
+            append_conf_hints(&mut outcome, &hints);
+        }
+        vec![outcome]
+    };
     if !target.entered_private_ip {
         let probe = http_probe(
             &target.probe_host,
@@ -1546,11 +1991,23 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
             ctx.probe_timeout,
         );
         let at = target.probe_authority();
-        return vec![qbit_outcome_with_login(
+        // Identity is probed only when a login would be spent:
+        // auth required, no ban notice, credentials configured.
+        let proven = creds_ref.is_some()
+            && auth_required(&probe)
+            && !matches!(
+                &probe,
+                HttpProbe::Response(r)
+                    if r.status == 403 && is_qbit_banned_body(&r.body)
+            )
+            && identity_proven(&target.probe_host);
+        let auth = auth_required(&probe);
+        let outcome = qbit_outcome_with_login(
             &target,
             &at,
             &probe,
             creds_ref,
+            proven,
             &|user, pass| {
                 http_post_form(
                     &target.probe_host,
@@ -1562,7 +2019,8 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
                     ctx.probe_timeout,
                 )
             },
-        )];
+        );
+        return finish(outcome, auth);
     }
     // Private-IP candidate: probe loopback and the entered address
     // separately and let the evidence classify stale vs healthy
@@ -1587,7 +2045,8 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
         .entered_host
         .parse::<IpAddr>()
         .is_ok_and(ip_is_own);
-    vec![qbit_diagnosis_outcome_with_login(
+    let auth = auth_required(&loopback) || auth_required(&entered);
+    let outcome = qbit_diagnosis_outcome_with_login(
         &target,
         &loopback,
         Some(&entered),
@@ -1595,6 +2054,7 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
         proxy_env_present(),
         proxy_bypasses_host(&no_proxy_value(), &target.entered_host),
         creds_ref,
+        &identity_proven,
         &|host, user, pass| {
             http_post_form(
                 host,
@@ -1606,7 +2066,8 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
                 ctx.probe_timeout,
             )
         },
-    )]
+    );
+    finish(outcome, auth)
 }
 
 /// Dashboard identity, not just any HTTP 200 on the port: the login

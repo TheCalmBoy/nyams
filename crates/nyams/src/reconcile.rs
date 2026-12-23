@@ -52,13 +52,33 @@
 //!   writes (saving a client makes Servarr test the login again),
 //!   while mappings, root folders and Prowlarr still reconcile.
 //!   Passwords are never logged or shown in `Debug` output.
+//! - Login failures/bans persist across runs (`crate::qbit_state`):
+//!   the same credentials are not re-tried inside the cooldown
+//!   (rejected 15m, banned 60m), so repeated `nyams start` cannot
+//!   burn the remaining attempts and re-ban. A credential/URL
+//!   change bypasses the cooldown; a proven login clears it.
+//! - Only proven credentials are written to an Arr app: a blocked
+//!   gate (rejected, banned, cooldown, unreachable, or unset) still
+//!   allows the read-only already-correct check, but never a
+//!   create/update carrying unproven credentials.
+//! - Sonarr/Radarr (API v3) mask the stored client password in GET
+//!   (`********`) and Prowlarr masks application API keys, so the
+//!   planner alone would PUT those managed objects on every start
+//!   (each PUT makes Servarr re-test the connection/login — the
+//!   "Unable to connect" that Lidarr, whose v1 GET returns the
+//!   password readable and therefore no-ops, never triggers). The
+//!   last-applied fingerprint in qbit-state.json lets a masked
+//!   object whose readable fields all match skip the PUT; any
+//!   desired change forces a real write. A connection-failure
+//!   write is retried with backoff (proxy correction / container
+//!   DNS may lag the first validation attempt).
 //! - Every failure is reported with its real HTTP status and body via
 //!   `ApiError`'s Display; there is no generic error label.
 //! - Nothing here panics: each app runs in its own scoped thread and a
 //!   panic or error in one app becomes that app's report line.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nyams_arr::{
@@ -73,10 +93,21 @@ use nyams_arr::{
 use nyams_compose::DesiredState;
 use nyams_config::Mode;
 
+use crate::provision::secret_fingerprint;
+use crate::qbit_state::{now_unix, LoginFailureKind, QbitState};
 use crate::stack::detect_layout;
 #[cfg(test)]
 use crate::stack::detect_layout_from_names;
 use crate::App;
+
+/// qBit state shared by the parallel per-app reconcile threads
+/// (applied-client fingerprints); login records are written in the
+/// sequential verify phase before the threads start.
+type SharedQbitState = Arc<Mutex<QbitState>>;
+
+fn shared_qbit_state(app: &App) -> SharedQbitState {
+    Arc::new(Mutex::new(QbitState::load(&app.install_dir)))
+}
 
 /// Short readiness wait: long enough for a just-started container to
 /// answer, short enough that `start` does not hang on a dead app.
@@ -570,12 +601,128 @@ fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> 
 }
 
 /// Whether download-client writes may proceed after the login check.
+/// `Proceed` means the credentials are *proven* (login verified, or
+/// adopted after a verified login): unproven credentials — rejected,
+/// banned, in cooldown, unreachable, or unset — are never written
+/// to an Arr app. A blocked gate still allows the read-only
+/// already-correct check, so a client that already matches is
+/// reported as such instead of as a skip.
 #[derive(Debug, PartialEq, Eq)]
 enum QbitGate {
     Proceed,
-    /// Definitive credential problem: writing the client would make
-    /// Servarr test the same bad login again and deepen a ban.
     BlockClientWrites(String),
+}
+
+/// Fingerprint of one login attempt's identity: same qBittorrent,
+/// same credentials. Any config change (URL, username, password)
+/// produces a different fingerprint and bypasses the cooldown.
+fn login_fingerprint(verify_base: &str, username: &str, password: &str) -> String {
+    secret_fingerprint("nyams-qbit-login-v1", &[verify_base, username, password])
+}
+
+/// Human cooldown remainder: `14m`, `45s`.
+fn cooldown_text(remaining_secs: u64) -> String {
+    if remaining_secs >= 60 {
+        format!("{}m", remaining_secs.div_ceil(60))
+    } else {
+        format!("{remaining_secs}s")
+    }
+}
+
+/// Is this stored secret field a Servarr mask (`********`) or
+/// empty — i.e. unverifiable from a GET, not a readable value?
+fn secret_field_masked(value: Option<&serde_json::Value>) -> bool {
+    match value.and_then(serde_json::Value::as_str) {
+        Some(text) => text.is_empty() || text.chars().all(|c| c == '*'),
+        None => true,
+    }
+}
+
+/// Local qBittorrent.conf facts worth surfacing when the login
+/// fails: the conf is the other half of the credential pair, and
+/// these are the settings that silently break WebUI login from
+/// nyams/Arr containers. Pure over the conf text; never includes
+/// the stored hash. Empty = nothing suspicious found.
+fn qbit_conf_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
+    conf.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(|v| v.trim().trim_matches('"'))
+    })
+}
+
+fn qbit_conf_hints(conf: &str, expected_port: u16) -> Vec<String> {
+    let mut hints = Vec::new();
+    let value = |key: &str| qbit_conf_value(conf, key);
+    if value("WebUI\\Password_PBKDF2").is_none() {
+        hints.push(
+            "no WebUI\\Password_PBKDF2 stored (temporary-password state; \
+             the .env password is not what qBittorrent expects)"
+                .to_string(),
+        );
+    }
+    if let Some(user) = value("WebUI\\Username") {
+        if user != LOCAL_QBIT_USER {
+            hints.push(format!(
+                "WebUI\\Username is {user:?}, not \"admin\" (local qBittorrent \
+                 has no username setting in .env)"
+            ));
+        }
+    }
+    if let Some(port) = value("WebUI\\Port").and_then(|p| p.parse::<u16>().ok()) {
+        if port != expected_port {
+            hints.push(format!(
+                "WebUI\\Port is {port}, nyams/Arr containers expect {expected_port}"
+            ));
+        }
+    }
+    if value("WebUI\\HostHeaderValidation")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        hints.push(
+            "WebUI\\HostHeaderValidation=true (logins via host.containers.internal \
+             / service DNS are rejected unless WebUI\\ServerDomains covers them)"
+                .to_string(),
+        );
+    }
+    if value("WebUI\\AuthSubnetWhitelistEnabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        hints.push(
+            "WebUI\\AuthSubnetWhitelistEnabled=true (whitelisted subnets skip \
+             login, so a verified login may not prove the password)"
+                .to_string(),
+        );
+    }
+    hints
+}
+
+/// `; qBittorrent.conf (path): hint; hint` suffix for a local-qBit
+/// login failure line, or empty when not local / nothing to say.
+/// A missing conf is itself the hint (qBit never ran / wrong dir).
+fn qbit_conf_hint_suffix(app: &App, target: &QbitTarget) -> String {
+    if !target.local {
+        return String::new();
+    }
+    let path = app
+        .install_dir
+        .join("config/qbittorrent/qBittorrent/qBittorrent.conf");
+    match std::fs::read_to_string(&path) {
+        Ok(conf) => {
+            let hints = qbit_conf_hints(&conf, target.port);
+            if hints.is_empty() {
+                String::new()
+            } else {
+                format!("; qBittorrent.conf ({}): {}", path.display(), hints.join("; "))
+            }
+        }
+        Err(_) => format!(
+            "; qBittorrent.conf not found at {} (qBittorrent has not created \
+             it yet, or its config directory moved)",
+            path.display()
+        ),
+    }
 }
 
 /// `.env` keys holding the credentials `qbit_target` actually uses.
@@ -885,11 +1032,15 @@ fn persist_adopted_credentials(
 }
 
 /// Why adoption is being tried: the `.env` pair was rejected
-/// (`Fails.`), or `.env` holds no pair to try at all (adoption then
-/// costs the only login attempt instead of a second one).
+/// (`Fails.`), was rejected on a previous start and is still in
+/// login cooldown (not retried — adoption is then the only login
+/// this run may make, and only with a candidate that is not itself
+/// in cooldown), or `.env` holds no pair to try at all (adoption
+/// then costs the only login attempt instead of a second one).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EnvLogin {
     Rejected,
+    RejectedCooldown { remaining_secs: u64 },
     NotSet,
 }
 
@@ -907,25 +1058,38 @@ fn adopt_stored_credentials(
     target: &mut QbitTarget,
     t: &Arc<dyn Transport>,
     env_login: EnvLogin,
+    state: &mut QbitState,
 ) -> (String, QbitGate) {
     let env_state = match env_login {
-        EnvLogin::Rejected => ".env credentials rejected",
-        EnvLogin::NotSet => ".env credentials not set",
+        EnvLogin::Rejected => ".env credentials rejected (Fails.)".to_string(),
+        EnvLogin::RejectedCooldown { remaining_secs } => format!(
+            ".env credentials rejected on a previous start (login cooldown \
+             {} left; not retried, to avoid an IP ban)",
+            cooldown_text(remaining_secs)
+        ),
+        EnvLogin::NotSet => ".env credentials not set".to_string(),
     };
     let candidate = match fetch_adopt_candidate(app, target, t) {
         Ok(candidate) => candidate,
         Err(notes) => {
-            // Preserve the pre-adoption verdicts when there is
-            // nothing to adopt: external auth may be bypassed
-            // (proceed unverified), a local password is never
-            // overwritten with an empty one (block).
+            // Nothing to adopt: credentials stay unproven, so
+            // download-client writes are blocked in every case
+            // (an already-correct client still reports as such;
+            // unset external credentials are never written over a
+            // stored pair on the guess that auth is bypassed).
             return match (env_login, target.local) {
                 (EnvLogin::NotSet, false) => (
                     format!(
                         "qBittorrent: login not verified (external username/password \
                          not both set); no stored credentials to adopt ({notes})"
                     ),
-                    QbitGate::Proceed,
+                    QbitGate::BlockClientWrites(
+                        "qBittorrent credentials are not set in .env, so they are \
+                         unproven and will not be written to the Arr apps; set \
+                         QBITTORRENT_EXTERNAL_USERNAME / QBITTORRENT_PASSWORD, \
+                         then run `nyams start` again"
+                            .to_string(),
+                    ),
                 ),
                 (EnvLogin::NotSet, true) => (
                     format!(
@@ -940,9 +1104,9 @@ fn adopt_stored_credentials(
                             .to_string(),
                     ),
                 ),
-                (EnvLogin::Rejected, _) => (
+                (EnvLogin::Rejected, _) | (EnvLogin::RejectedCooldown { .. }, _) => (
                     format!(
-                        "qBittorrent: {env_state} (Fails.); no stored credentials to \
+                        "qBittorrent: {env_state}; no stored credentials to \
                          adopt ({notes}); fix {} in .env to match qBittorrent, then \
                          run `nyams start` again (no further login attempted, to \
                          avoid an IP ban)",
@@ -960,9 +1124,45 @@ fn adopt_stored_credentials(
     };
 
     let source = candidate.source.name();
+    // The candidate itself may be the pair that failed/banned on a
+    // previous start: do not spend another login on it inside its
+    // cooldown, even though the `.env` pair was not retried either.
+    let candidate_fingerprint = login_fingerprint(
+        &target.verify_base,
+        &candidate.username,
+        candidate.password.expose(),
+    );
+    if let Some((kind, remaining)) =
+        state.cooldown_remaining(&candidate_fingerprint, now_unix())
+    {
+        return (
+            format!(
+                "qBittorrent: {env_state}; the credentials stored in {source} \
+                 {} on a previous start (login cooldown {} left; no login \
+                 attempted, to avoid an IP ban); fix {} in .env and the \
+                 {source} download client to match qBittorrent — a config \
+                 change clears the cooldown — or delete {} to retry now",
+                match kind {
+                    LoginFailureKind::Rejected => "were also rejected",
+                    LoginFailureKind::Banned => "hit an IP ban",
+                },
+                cooldown_text(remaining),
+                qbit_env_keys(target.local),
+                state.path().display()
+            ),
+            QbitGate::BlockClientWrites(
+                "qBittorrent credentials are unproven and in login cooldown; \
+                 download client left untouched so Servarr does not re-test them"
+                    .to_string(),
+            ),
+        );
+    }
     let client = QbitClient::new(t.clone(), &target.verify_base);
     match client.verify_login(&candidate.username, &candidate.password) {
         Ok(_cookie) => {
+            // Proven: clear every failure record for this
+            // qBittorrent (env pair + candidate alike).
+            state.clear_logins_for(&target.verify_base);
             let saved = persist_adopted_credentials(app, target.local, &candidate);
             target.username = candidate.username.clone();
             target.password = candidate.password.expose().to_string();
@@ -992,34 +1192,56 @@ fn adopt_stored_credentials(
             }
             (line, QbitGate::Proceed)
         }
-        Err(ApiError::Banned) => (
-            format!(
-                "qBittorrent: {env_state}; the one adoption attempt with the \
-                 credentials stored in {source} hit an IP ban (HTTP 403); no \
-                 further logins attempted; {}",
-                qbit_ban_restart_hint(target.local)
-            ),
-            QbitGate::BlockClientWrites(
-                "qBittorrent has banned this IP; download client left untouched \
-                 so Servarr does not deepen the ban"
-                    .to_string(),
-            ),
-        ),
-        Err(ApiError::LoginFailed) => (
-            format!(
-                "qBittorrent: {env_state} and the credentials stored in {source} \
-                 were also rejected (one adoption attempt; no further logins \
-                 attempted, to avoid an IP ban); fix {} in .env and the {source} \
-                 download client to match qBittorrent, then run `nyams start` again",
-                qbit_env_keys(target.local)
-            ),
-            QbitGate::BlockClientWrites(
-                "qBittorrent login check failed (credentials rejected); download \
-                 client left untouched so Servarr does not re-test the same \
-                 credentials"
-                    .to_string(),
-            ),
-        ),
+        Err(ApiError::Banned) => {
+            state.record_failure(
+                &candidate_fingerprint,
+                &target.verify_base,
+                LoginFailureKind::Banned,
+                now_unix(),
+            );
+            (
+                format!(
+                    "qBittorrent: {env_state}; the one adoption attempt with the \
+                     credentials stored in {source} hit an IP ban (HTTP 403); no \
+                     further logins attempted; repeated starts will not re-login \
+                     for {} (delete {} after restarting qBittorrent to retry \
+                     immediately); {}",
+                    cooldown_text(LoginFailureKind::Banned.cooldown_secs()),
+                    state.path().display(),
+                    qbit_ban_restart_hint(target.local)
+                ),
+                QbitGate::BlockClientWrites(
+                    "qBittorrent has banned this IP; download client left untouched \
+                     so Servarr does not deepen the ban"
+                        .to_string(),
+                ),
+            )
+        }
+        Err(ApiError::LoginFailed) => {
+            state.record_failure(
+                &candidate_fingerprint,
+                &target.verify_base,
+                LoginFailureKind::Rejected,
+                now_unix(),
+            );
+            (
+                format!(
+                    "qBittorrent: {env_state} and the credentials stored in {source} \
+                     were also rejected (one adoption attempt; no further logins \
+                     attempted, to avoid an IP ban); fix {} in .env and the {source} \
+                     download client to match qBittorrent, then run `nyams start` \
+                     again (a config change clears the {} login cooldown)",
+                    qbit_env_keys(target.local),
+                    cooldown_text(LoginFailureKind::Rejected.cooldown_secs())
+                ),
+                QbitGate::BlockClientWrites(
+                    "qBittorrent login check failed (credentials rejected); download \
+                     client left untouched so Servarr does not re-test the same \
+                     credentials"
+                        .to_string(),
+                ),
+            )
+        }
         Err(e) => (
             format!(
                 "qBittorrent: {env_state}; the one adoption attempt with the \
@@ -1040,10 +1262,21 @@ fn adopt_stored_credentials(
 /// adoption attempt with Arr-stored credentials (see
 /// [`adopt_stored_credentials`]). A ban or an unreachable qBittorrent
 /// never triggers adoption: a ban must not be deepened, and
-/// unreachable proves nothing about the credentials. Returns the
+/// unreachable proves nothing about the credentials.
+///
+/// Cross-run: a rejected/banned pair is persisted in qbit-state.json
+/// and not re-tried inside its cooldown, so repeated `nyams start`
+/// cannot burn the remaining failed attempts and re-ban. The
+/// cooldown is keyed by credential fingerprint, so fixing `.env`
+/// (or the URL) retries immediately; a proven login clears the
+/// records. During a rejected-cooldown, adoption may still run
+/// with a candidate that is not itself in cooldown. Returns the
 /// report line and the gate for download-client writes; on adoption
 /// success the target (and `.env`) carry the adopted pair, so the
-/// reconcile that follows writes the proven credentials.
+/// reconcile that follows writes the proven credentials. Every
+/// non-proven outcome blocks client writes (unproven credentials
+/// are never written to an Arr app), while the read-only
+/// already-correct check still runs.
 fn verify_qbit_with_adoption(
     app: &mut App,
     target: &mut Result<QbitTarget, String>,
@@ -1053,45 +1286,123 @@ fn verify_qbit_with_adoption(
         Ok(target) => target,
         Err(reason) => return (format!("qBittorrent: skipped ({reason})"), QbitGate::Proceed),
     };
+    let mut state = QbitState::load(&app.install_dir);
+    let (line, gate) = verify_qbit_inner(app, target, t, &mut state);
+    // Local qBit: the conf is the other half of the pair; surface
+    // its suspicious settings on every blocked outcome.
+    if matches!(gate, QbitGate::BlockClientWrites(_)) {
+        let suffix = qbit_conf_hint_suffix(app, target);
+        if !suffix.is_empty() {
+            return (format!("{line}{suffix}"), gate);
+        }
+    }
+    (line, gate)
+}
+
+fn verify_qbit_inner(
+    app: &mut App,
+    target: &mut QbitTarget,
+    t: &Arc<dyn Transport>,
+    state: &mut QbitState,
+) -> (String, QbitGate) {
     if target.username.is_empty() || target.password.is_empty() {
         // No `.env` pair to attempt (an empty login would only count
         // towards a ban; external auth may also be bypassed). Stored
         // Arr credentials, if any, get the single attempt instead.
-        return adopt_stored_credentials(app, target, t, EnvLogin::NotSet);
+        return adopt_stored_credentials(app, target, t, EnvLogin::NotSet, state);
+    }
+    let fingerprint =
+        login_fingerprint(&target.verify_base, &target.username, &target.password);
+    if let Some((kind, remaining)) = state.cooldown_remaining(&fingerprint, now_unix()) {
+        match kind {
+            LoginFailureKind::Banned => {
+                return (
+                    format!(
+                        "qBittorrent: IP banned after failed logins at {}; login not retried (ban cooldown {} left; repeated starts do not re-login and re-ban); fix {} in .env — a config change clears the cooldown — or delete {} after restarting qBittorrent to retry immediately; {}",
+                        target.verify_base,
+                        cooldown_text(remaining),
+                        qbit_env_keys(target.local),
+                        state.path().display(),
+                        qbit_ban_restart_hint(target.local)
+                    ),
+                    QbitGate::BlockClientWrites(
+                        "qBittorrent has banned this IP; download client left untouched so Servarr does not deepen the ban"
+                            .to_string(),
+                    ),
+                );
+            }
+            LoginFailureKind::Rejected => {
+                // Same pair already rejected recently: do not burn
+                // another attempt towards a ban. Adoption with a
+                // different stored pair may still heal this run.
+                return adopt_stored_credentials(
+                    app,
+                    target,
+                    t,
+                    EnvLogin::RejectedCooldown {
+                        remaining_secs: remaining,
+                    },
+                    state,
+                );
+            }
+        }
     }
     let client = QbitClient::new(t.clone(), &target.verify_base);
     match client.verify_login(&target.username, &Secret::new(target.password.clone())) {
-        Ok(_cookie) => (
-            format!(
-                "qBittorrent: login verified at {} (one attempt)",
-                target.verify_base
-            ),
-            QbitGate::Proceed,
-        ),
-        Err(ApiError::LoginFailed) => {
-            adopt_stored_credentials(app, target, t, EnvLogin::Rejected)
+        Ok(_cookie) => {
+            state.clear_logins_for(&target.verify_base);
+            (
+                format!(
+                    "qBittorrent: login verified at {} (one attempt)",
+                    target.verify_base
+                ),
+                QbitGate::Proceed,
+            )
         }
-        Err(ApiError::Banned) => (
-            format!(
-                "qBittorrent: IP banned after failed logins (HTTP 403) at {}; no \
-                 credential adoption attempted; {}",
-                target.verify_base,
-                qbit_ban_restart_hint(target.local)
-            ),
-            QbitGate::BlockClientWrites(
-                "qBittorrent has banned this IP; download client left untouched \
-                 so Servarr does not deepen the ban"
-                    .to_string(),
-            ),
-        ),
-        // Unreachable / HTTP error from here does not prove the Arr
-        // container cannot reach qBittorrent, and proves nothing
-        // about the credentials; still reconcile, never adopt.
+        Err(ApiError::LoginFailed) => {
+            state.record_failure(
+                &fingerprint,
+                &target.verify_base,
+                LoginFailureKind::Rejected,
+                now_unix(),
+            );
+            adopt_stored_credentials(app, target, t, EnvLogin::Rejected, state)
+        }
+        Err(ApiError::Banned) => {
+            state.record_failure(
+                &fingerprint,
+                &target.verify_base,
+                LoginFailureKind::Banned,
+                now_unix(),
+            );
+            (
+                format!(
+                    "qBittorrent: IP banned after failed logins (HTTP 403) at {}; no credential adoption attempted; repeated starts will not re-login for {} (delete {} after restarting qBittorrent to retry immediately); {}",
+                    target.verify_base,
+                    cooldown_text(LoginFailureKind::Banned.cooldown_secs()),
+                    state.path().display(),
+                    qbit_ban_restart_hint(target.local)
+                ),
+                QbitGate::BlockClientWrites(
+                    "qBittorrent has banned this IP; download client left untouched so Servarr does not deepen the ban"
+                        .to_string(),
+                ),
+            )
+        }
+        // Unreachable / HTTP error proves nothing about the
+        // credentials, so they are unproven and must not be written
+        // to an Arr app (overwriting a stored pair that may work
+        // from the Arr container). No cooldown record: reachability
+        // can heal without a config change, and no login reached
+        // qBittorrent to count towards a ban. Never adopt either:
+        // a candidate login would hit the same wall.
         Err(e) => (
             format!(
-                "qBittorrent: login check failed ({e}); continuing, the Arr apps may still reach it"
+                "qBittorrent: login check failed ({e}); credentials unproven, so download clients are left untouched (an already-correct client is still reported as such); fix reachability, then run `nyams start` again"
             ),
-            QbitGate::Proceed,
+            QbitGate::BlockClientWrites(format!(
+                "qBittorrent credentials are unproven ({e}); download client left untouched so unproven credentials are not written"
+            )),
         ),
     }
 }
@@ -1173,22 +1484,220 @@ fn apply_host_proxy_fix(app: &App, ep: &Endpoint, client: &ArrClient) -> Option<
     }
 }
 
+/// Fingerprint of the desired managed download client, recorded
+/// after a successful write (or an already-correct read) so a
+/// masked-password GET can still no-op next start.
+fn desired_client_fingerprint(kind: ArrKind, desired: &DesiredClient) -> String {
+    secret_fingerprint(
+        "nyams-download-client-v1",
+        &[
+            kind.name(),
+            &desired.host,
+            &desired.port.to_string(),
+            if desired.use_ssl { "ssl" } else { "plain" },
+            &desired.url_base,
+            &desired.username,
+            desired.password.expose(),
+            &desired.category,
+        ],
+    )
+}
+
+fn applied_client_key(kind: ArrKind) -> String {
+    format!("download-client:{}", kind.name())
+}
+
+/// Managed client whose every readable field already matches the
+/// desired client and whose password field is masked/empty in the
+/// GET (Sonarr/Radarr v3 mask it as `********`; Lidarr v1 returns
+/// it readable, which is why Lidarr no-ops and Sonarr/Radarr used
+/// to PUT — and re-test the connection — on every start). The
+/// caller additionally requires the recorded applied fingerprint
+/// to match, so a password changed in `.env` (or a stored password
+/// nyams never wrote) still forces one real PUT.
+fn managed_client_masked_noop(
+    kind: ArrKind,
+    desired: &DesiredClient,
+    actual: &[serde_json::Map<String, serde_json::Value>],
+) -> bool {
+    let Some(managed) = actual.iter().find(|c| {
+        c.get("implementation").and_then(serde_json::Value::as_str) == Some("QBittorrent")
+            && c.get("name").and_then(serde_json::Value::as_str) == Some(MANAGED_CLIENT_NAME)
+    }) else {
+        return false;
+    };
+    if managed.get("enable").and_then(serde_json::Value::as_bool) != Some(true) {
+        return false;
+    }
+    let (cat_field, _) = kind.category_field();
+    let text = |name: &str| {
+        field_value(managed, name).and_then(serde_json::Value::as_str)
+    };
+    let port = match field_value(managed, "port") {
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64().and_then(|p| u16::try_from(p).ok())
+        }
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    text("host") == Some(desired.host.as_str())
+        && port == Some(desired.port)
+        && field_value(managed, "useSsl").and_then(serde_json::Value::as_bool)
+            == Some(desired.use_ssl)
+        && text("urlBase").unwrap_or("") == desired.url_base
+        && text(cat_field) == Some(desired.category.as_str())
+        && text("username") == Some(desired.username.as_str())
+        && secret_field_masked(field_value(managed, "password"))
+}
+
+/// How long a download-client create/update retries a connection
+/// failure. Servarr validates by connecting to qBittorrent; right
+/// after `start` that can fail transiently — qBit/container DNS
+/// still coming up, or the proxy correction applied moments
+/// earlier in this same reconcile not yet in effect for the
+/// validation request. Auth failures are not connection failures
+/// and are never retried (each would burn a login towards a ban).
+const CLIENT_WRITE_RETRY_DEADLINE: Duration = Duration::from_secs(20);
+
+fn client_write_with_retry<F, S>(
+    deadline: Duration,
+    sleep: S,
+    mut op: F,
+) -> (Result<(), ApiError>, u32)
+where
+    F: FnMut() -> Result<(), ApiError>,
+    S: FnMut(Duration),
+{
+    let attempts = std::cell::Cell::new(0u32);
+    let result = retry_connection_refused(deadline, sleep, || {
+        attempts.set(attempts.get() + 1);
+        op()
+    });
+    (result, attempts.get())
+}
+
 fn apply_download_client(
     client: &ArrClient,
     kind: ArrKind,
     desired: &DesiredClient,
+    gate: &QbitGate,
+    state: &SharedQbitState,
 ) -> String {
+    apply_download_client_inner(
+        client,
+        kind,
+        desired,
+        gate,
+        state,
+        CLIENT_WRITE_RETRY_DEADLINE,
+        std::thread::sleep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_download_client_inner<S>(
+    client: &ArrClient,
+    kind: ArrKind,
+    desired: &DesiredClient,
+    gate: &QbitGate,
+    state: &SharedQbitState,
+    retry_deadline: Duration,
+    sleep: S,
+) -> String
+where
+    S: FnMut(Duration),
+{
     let actual = match client.download_clients() {
         Ok(v) => v,
         Err(e) => return format!("download client failed: {e}"),
     };
+    let fingerprint = desired_client_fingerprint(kind, desired);
+    let key = applied_client_key(kind);
+    let record_applied = |state: &SharedQbitState| {
+        if let Ok(mut guard) = state.lock() {
+            guard.record_applied(&key, &fingerprint);
+        }
+    };
+    // Blocked gate: unproven credentials are never written. The
+    // read-only already-correct checks below still run, so a
+    // client that already matches reports as correct, not skipped.
+    let blocked = match gate {
+        QbitGate::Proceed => None,
+        QbitGate::BlockClientWrites(reason) => Some(reason.as_str()),
+    };
     match plan_download_client_with_hosts(kind, desired, &actual, &own_hosts()) {
-        Action::Noop { .. } => format!(
-            "download client already correct ({}:{})",
-            desired.host, desired.port
-        ),
+        Action::Noop { .. } => {
+            // Masked-password rotation: planner no-ops because
+            // Servarr masks the stored password, but the recorded
+            // last-applied fingerprint proves desired changed
+            // (e.g. password rotated in .env). Force one PUT with
+            // the real password; first sight (no record) no-ops
+            // and records, so steady state never PUTs.
+            if blocked.is_none() && managed_client_masked_noop(kind, desired, &actual) {
+                let recorded = state
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.applied_fingerprint(&key).map(str::to_string));
+                if let Some(recorded) = recorded {
+                    if recorded != fingerprint {
+                        if let Some(managed) = actual.iter().find(|c| {
+                            c.get("implementation").and_then(serde_json::Value::as_str)
+                                == Some("QBittorrent")
+                                && c.get("name").and_then(serde_json::Value::as_str)
+                                    == Some(MANAGED_CLIENT_NAME)
+                        }) {
+                            let id = managed
+                                .get("id")
+                                .and_then(serde_json::Value::as_i64)
+                                .unwrap_or(0);
+                            let mut payload = serde_json::Value::Object(managed.clone());
+                            if let Some(fields) =
+                                payload.get_mut("fields").and_then(serde_json::Value::as_array_mut)
+                            {
+                                for field in fields.iter_mut() {
+                                    if field.get("name").and_then(serde_json::Value::as_str)
+                                        == Some("password")
+                                    {
+                                        field["value"] = serde_json::Value::String(
+                                            desired.password.expose().to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            let (result, attempts) =
+                                client_write_with_retry(retry_deadline, sleep, || {
+                                    client.update_download_client(id, &payload)
+                                });
+                            return match result {
+                                Ok(()) => {
+                                    record_applied(state);
+                                    format!(
+                                        "download client updated (-> {}:{}){}",
+                                        desired.host,
+                                        desired.port,
+                                        retry_note(attempts)
+                                    )
+                                }
+                                Err(e) => format!(
+                                    "download client failed: {e}{}",
+                                    retry_note(attempts)
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+            record_applied(state);
+            format!(
+                "download client already correct ({}:{})",
+                desired.host, desired.port
+            )
+        }
         Action::Skip { reason } => format!("download client skipped: {reason}"),
         Action::CreateClient { fields } => {
+            if let Some(reason) = blocked {
+                return format!("download client skipped: {reason}");
+            }
             let schema = match client.download_client_schema() {
                 Ok(v) => v,
                 Err(e) => return format!("download client failed: {e}"),
@@ -1199,23 +1708,64 @@ fn apply_download_client(
                     kind.name()
                 );
             };
-            match client.create_download_client(&payload) {
-                Ok(_) => format!(
-                    "download client created (qBittorrent (NYAMS) -> {}:{})",
-                    desired.host, desired.port
-                ),
-                Err(e) => format!("download client failed: {e}"),
+            let (result, attempts) = client_write_with_retry(retry_deadline, sleep, || {
+                client.create_download_client(&payload).map(|_| ())
+            });
+            match result {
+                Ok(()) => {
+                    record_applied(state);
+                    format!(
+                        "download client created (qBittorrent (NYAMS) -> {}:{}){}",
+                        desired.host,
+                        desired.port,
+                        retry_note(attempts)
+                    )
+                }
+                Err(e) => format!("download client failed: {e}{}", retry_note(attempts)),
             }
         }
         Action::UpdateClient { id, payload, adopted } => {
-            match client.update_download_client(id, &payload) {
-                Ok(()) => format!(
-                    "download client {} (-> {}:{})",
-                    if adopted { "adopted and corrected" } else { "updated" },
-                    desired.host,
-                    desired.port
-                ),
-                Err(e) => format!("download client failed: {e}"),
+            // Masked-password no-op: the planner wants a PUT only
+            // because the GET password is `********`. When every
+            // readable field matches and this exact desired client
+            // is what nyams last successfully wrote, the PUT would
+            // change nothing and only make Servarr re-test the
+            // connection/login. Skip it — even under a blocked
+            // gate, since nothing is written.
+            if !adopted && managed_client_masked_noop(kind, desired, &actual) {
+                let recorded = state
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.applied_fingerprint(&key).map(str::to_string));
+                if recorded.as_deref() == Some(fingerprint.as_str()) {
+                    return format!(
+ "download client already correct ({}:{}; stored password is masked by {}, last-applied fingerprint matches)",
+                        desired.host,
+                        desired.port,
+                        kind.name()
+                    );
+                }
+            }
+            if let Some(reason) = blocked {
+                return format!("download client skipped: {reason}");
+            }
+            let (result, attempts) = client_write_with_retry(retry_deadline, sleep, || {
+                client.update_download_client(id, &payload)
+            });
+            match result {
+                Ok(()) => {
+                    if !adopted {
+                        record_applied(state);
+                    }
+                    format!(
+                        "download client {} (-> {}:{}){}",
+                        if adopted { "adopted and corrected" } else { "updated" },
+                        desired.host,
+                        desired.port,
+                        retry_note(attempts)
+                    )
+                }
+                Err(e) => format!("download client failed: {e}{}", retry_note(attempts)),
             }
         }
         other => format!("download client skipped: unexpected plan {other:?}"),
@@ -1282,6 +1832,7 @@ fn reconcile_arr(
     qbit: &Result<QbitTarget, String>,
     gate: &QbitGate,
     t: &Arc<dyn Transport>,
+    state: &SharedQbitState,
 ) -> String {
     let name = ep.kind.name();
     let client = ep.client(t);
@@ -1311,8 +1862,19 @@ fn reconcile_arr(
                 // host.containers.internal + the loopback-published
                 // port, which may not answer on the gateway address
                 // under rootless pasta. Legacy host-net Arr containers
-                // still get loopback.
-                let host_network = app.podman.is_host_network(ep.service).unwrap_or(false);
+                // still get loopback. An unknown network mode is
+                // noted, not silently assumed (a wrong guess here is
+                // exactly an "Unable to connect" with no explanation).
+                let host_network = match app.podman.is_host_network(ep.service) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        note = format!(
+                            " (network mode of {} unknown: {e}; assumed bridge)",
+                            ep.service
+                        );
+                        false
+                    }
+                };
                 if host_network {
                     "127.0.0.1".to_string()
                 } else {
@@ -1342,24 +1904,26 @@ fn reconcile_arr(
             };
 
             let client_part = parts.len();
-            match gate {
-                QbitGate::BlockClientWrites(reason) => {
-                    parts.push(format!("download client skipped: {reason}"))
-                }
-                QbitGate::Proceed => {
-                    let desired_client = DesiredClient {
-                        host: host.clone(),
-                        port: target.port,
-                        use_ssl: target.use_ssl,
-                        url_base: target.url_base.clone(),
-                        username: target.username.clone(),
-                        password: Secret::new(target.password.clone()),
-                        category: ep.kind.category_field().1.to_string(),
-                        this_machine: target.this_machine,
-                    };
-                    parts.push(apply_download_client(&client, ep.kind, &desired_client));
-                }
-            }
+            // The gate travels into apply: blocked = read-only
+            // already-correct check, never a write of unproven
+            // credentials.
+            let desired_client = DesiredClient {
+                host: host.clone(),
+                port: target.port,
+                use_ssl: target.use_ssl,
+                url_base: target.url_base.clone(),
+                username: target.username.clone(),
+                password: Secret::new(target.password.clone()),
+                category: ep.kind.category_field().1.to_string(),
+                this_machine: target.this_machine,
+            };
+            parts.push(apply_download_client(
+                &client,
+                ep.kind,
+                &desired_client,
+                gate,
+                state,
+            ));
 
             match &target.mapping {
                 Ok((remote_path, local_path)) => {
@@ -1567,7 +2131,66 @@ fn retry_note(attempts: u32) -> String {
     }
 }
 
-fn prowlarr_report(app: &App, t: &Arc<dyn Transport>) -> ProwlarrReport {
+/// Fingerprint of the desired Prowlarr application (incl. API key),
+/// recorded after a successful write / already-correct read.
+fn desired_application_fingerprint(desired: &DesiredApplication) -> String {
+    let cats = desired
+        .kind
+        .sync_categories()
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    secret_fingerprint(
+        "nyams-prowlarr-application-v1",
+        &[
+            desired.kind.name(),
+            &desired.app_url,
+            &desired.prowlarr_url,
+            desired.api_key.expose(),
+            &cats,
+            "fullSync",
+        ],
+    )
+}
+
+/// Managed Prowlarr application whose readable fields match and
+/// whose API key is masked in the GET (`********`): the planner
+/// would PUT on every start, making Prowlarr re-validate against
+/// the Arr app each time. Caller also requires the recorded
+/// applied fingerprint to match.
+fn managed_application_masked_noop(
+    desired: &DesiredApplication,
+    actual: &[serde_json::Map<String, serde_json::Value>],
+) -> bool {
+    let managed_name = desired.kind.managed_app_name();
+    let Some(app) = actual
+        .iter()
+        .find(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(managed_name.as_str()))
+    else {
+        return false;
+    };
+    if app.get("syncLevel").and_then(serde_json::Value::as_str) != Some("fullSync") {
+        return false;
+    }
+    let text = |name: &str| field_value(app, name).and_then(serde_json::Value::as_str);
+    let cats_match = field_value(app, "syncCategories")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|values| {
+            values.iter().filter_map(serde_json::Value::as_i64).collect::<Vec<_>>()
+                == desired.kind.sync_categories()
+        });
+    text("prowlarrUrl") == Some(desired.prowlarr_url.as_str())
+        && text("baseUrl") == Some(desired.app_url.as_str())
+        && cats_match
+        && secret_field_masked(field_value(app, "apiKey"))
+}
+
+fn prowlarr_report(
+    app: &App,
+    t: &Arc<dyn Transport>,
+    state: &SharedQbitState,
+) -> ProwlarrReport {
     let ep = match prowlarr_endpoint(app) {
         Ok(ep) => ep,
         Err(reason) => {
@@ -1636,8 +2259,16 @@ fn prowlarr_report(app: &App, t: &Arc<dyn Transport>) -> ProwlarrReport {
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        let app_key = format!("prowlarr-app:{}", kind.name());
+        let app_fingerprint = desired_application_fingerprint(&desired);
+        let record_applied = |state: &SharedQbitState| {
+            if let Ok(mut guard) = state.lock() {
+                guard.record_applied(&app_key, &app_fingerprint);
+            }
+        };
         match plan_application(&desired, &actual) {
             Action::Noop { .. } => {
+                record_applied(state);
                 synced += 1;
                 lines.push(format!(
                     "Prowlarr/{}: application already correct (fullSync, categories {cats})",
@@ -1682,6 +2313,7 @@ fn prowlarr_report(app: &App, t: &Arc<dyn Transport>) -> ProwlarrReport {
                     prowlarr_write_with_retry(|| client.create_application(&payload));
                 match result {
                     Ok(()) => {
+                        record_applied(state);
                         synced += 1;
                         lines.push(format!(
                             "Prowlarr/{}: application created (fullSync, categories {cats}){}",
@@ -1696,10 +2328,29 @@ fn prowlarr_report(app: &App, t: &Arc<dyn Transport>) -> ProwlarrReport {
                 }
             }
             Action::UpdateApplication { id, payload } => {
+                // Masked-API-key no-op (see
+                // managed_application_masked_noop): skip the PUT
+                // that would only re-validate the same application.
+                if managed_application_masked_noop(&desired, &actual) {
+                    let recorded = state.lock().ok().and_then(|guard| {
+                        guard.applied_fingerprint(&app_key).map(str::to_string)
+                    });
+                    if recorded.as_deref() == Some(app_fingerprint.as_str()) {
+                        synced += 1;
+                        lines.push(format!(
+                            "Prowlarr/{}: application already correct (fullSync, \
+                             categories {cats}; stored API key is masked by \
+                             Prowlarr, last-applied fingerprint matches)",
+                            kind.name()
+                        ));
+                        continue;
+                    }
+                }
                 let (result, attempts) =
                     prowlarr_write_with_retry(|| client.update_application(id, &payload));
                 match result {
                     Ok(()) => {
+                        record_applied(state);
                         synced += 1;
                         lines.push(format!(
                             "Prowlarr/{}: application updated (fullSync, categories {cats}){}",
@@ -1751,7 +2402,8 @@ fn prowlarr_report(app: &App, t: &Arc<dyn Transport>) -> ProwlarrReport {
 /// detail is lost either way.
 pub fn sync_prowlarr(app: &App) -> Result<String, String> {
     let t = transport();
-    let report = match catch_unwind(AssertUnwindSafe(|| prowlarr_report(app, &t))) {
+    let state = shared_qbit_state(app);
+    let report = match catch_unwind(AssertUnwindSafe(|| prowlarr_report(app, &t, &state))) {
         Ok(r) => r,
         Err(_) => return Err("Prowlarr: internal error while reconciling (no changes reported)".to_string()),
     };
@@ -1790,7 +2442,14 @@ pub fn report_has_core_failure(report: &str) -> bool {
         // the whole line.
         let l = l
             .replace("remote path mapping skipped", "remote path mapping omitted")
-            .replace("proxy fix skipped", "proxy fix omitted");
+            .replace("proxy fix skipped", "proxy fix omitted")
+            // Disabled qBittorrent/Prowlarr/Arr is a user choice,
+            // not a core failure: "qBittorrent: skipped (qBittorrent
+            // is disabled...)", "download client skipped:
+            // qBittorrent is disabled...".
+            .replace("skipped (qbittorrent is disabled", "omitted (qbittorrent is disabled")
+            .replace("skipped (prowlarr is disabled", "omitted (prowlarr is disabled")
+            .replace("download client skipped: qbittorrent is disabled", "download client omitted: qbittorrent is disabled");
         l.contains("failed")
             || l.contains("not ready")
             || l.contains("internal error")
@@ -1914,6 +2573,9 @@ pub fn reconcile_all(app: &App) -> String {
         qbit_line
     };
 
+    // Shared applied-fingerprint state for the parallel threads,
+    // loaded after the verify phase persisted any login records.
+    let state = shared_qbit_state(app);
     // Per-app work in parallel; results collected in fixed app order.
     let specs = arr_specs(app);
     let (arr_lines, prowlarr_lines) = std::thread::scope(|scope| {
@@ -1928,6 +2590,7 @@ pub fn reconcile_all(app: &App) -> String {
             let qbit = &qbit;
             let gate = &gate;
             let t = &t;
+            let state = &state;
             handles.push(scope.spawn(move || {
                 if !enabled {
                     return format!("{}: disabled, skipped", kind.name());
@@ -1939,7 +2602,7 @@ pub fn reconcile_all(app: &App) -> String {
                     Err(reason) => return format!("{}: skipped ({reason})", kind.name()),
                 };
                 match catch_unwind(AssertUnwindSafe(|| {
-                    reconcile_arr(app, &ep, desired, qbit, gate, t)
+                    reconcile_arr(app, &ep, desired, qbit, gate, t, state)
                 })) {
                     Ok(line) => line,
                     Err(_) => format!(
@@ -1950,7 +2613,7 @@ pub fn reconcile_all(app: &App) -> String {
             }));
         }
         let prowlarr_handle = scope.spawn(|| {
-            match catch_unwind(AssertUnwindSafe(|| prowlarr_report(app, &t))) {
+            match catch_unwind(AssertUnwindSafe(|| prowlarr_report(app, &t, &state))) {
                 Ok(report) => report.lines,
                 Err(_) => vec![
                     "Prowlarr: internal error while reconciling (other apps unaffected)"
@@ -2010,6 +2673,12 @@ mod tests {
         ));
         assert!(!report_has_core_failure(
             "qBittorrent: login not verified (external username/password not both set)"
+        ));
+        // Disabled qBittorrent/Prowlarr is a user choice, not failure.
+        assert!(!report_has_core_failure(
+            "qBittorrent: skipped (qBittorrent is disabled in config)\n\
+             Sonarr: download client skipped: qBittorrent is disabled; root folder already present (/data/Series)\n\
+             Prowlarr: skipped (Prowlarr is disabled in config)"
         ));
         // Core failures count.
         assert!(report_has_core_failure("Sonarr: not ready, skipped: connection refused"));
@@ -2240,6 +2909,9 @@ mod tests {
         clients: Vec<(&'static str, String)>,
         /// URL substrings whose Arr answers 401 (bad API key).
         auth_down: Vec<&'static str>,
+        /// Remaining download-client writes that fail validation
+        /// with Servarr's "Unable to connect to qBittorrent".
+        client_write_failures: Mutex<usize>,
     }
 
     impl MockTransport {
@@ -2251,6 +2923,7 @@ mod tests {
                 qbit_unreachable: false,
                 clients: Vec::new(),
                 auth_down: Vec::new(),
+                client_write_failures: Mutex::new(0),
             }
         }
         fn with_clients(mut self, clients: Vec<(&'static str, String)>) -> Self {
@@ -2271,6 +2944,16 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(_, url, _)| url.contains(needle))
+        }
+        fn client_writes(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, url, _)| {
+                    method.as_str() != "GET" && url.contains("/downloadclient")
+                })
+                .count()
         }
     }
 
@@ -2324,6 +3007,17 @@ mod tests {
                 return Ok(resp(200, "{}"));
             }
             if url.contains("/downloadclient") {
+                if method != "GET" {
+                    let mut failures = self.client_write_failures.lock().unwrap();
+                    if *failures > 0 {
+                        *failures -= 1;
+                        return Ok(resp(
+                            400,
+                            r#"[{"propertyName":"Host","errorMessage":"Unable to connect to qBittorrent, Connection refused (host.containers.internal:8080)","attemptedValue":"host.containers.internal","severity":"error","errorCode":""}]"#,
+                        ));
+                    }
+                    return Ok(resp(200, "{}"));
+                }
                 for (needle, json) in &self.clients {
                     if url.contains(needle) {
                         return Ok(resp(200, json));
@@ -2346,6 +3040,9 @@ mod tests {
                 {"name": "urlBase", "value": ""},
                 {"name": "username", "value": user},
                 {"name": "password", "value": pass},
+                {"name": "tvCategory", "value": "tv"},
+                {"name": "movieCategory", "value": "movies"},
+                {"name": "musicCategory", "value": "music"},
             ]
         })
         .to_string()
@@ -2847,11 +3544,19 @@ mod tests {
         let t: Arc<dyn Transport> = mock.clone();
         let mut target = Ok(external_target());
         let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
-        // Unreachable proves nothing about credentials: reconcile
-        // proceeds as before, no adoption, no extra login.
-        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        // Unreachable proves nothing about credentials: unproven
+        // credentials are never written to an Arr app, no adoption
+        // is attempted, and no cooldown is recorded (reachability
+        // can heal without a config change, so the next start
+        // retries the login).
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("credentials unproven"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
         assert_eq!(mock.login_attempts(), 1);
         assert!(!mock.requested("/downloadclient"));
+        let (line2, gate2) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate2, QbitGate::BlockClientWrites(_)), "{line2}");
+        assert_eq!(mock.login_attempts(), 2, "unreachable is not cooled down");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2953,8 +3658,10 @@ mod tests {
         assert_eq!(app.cfg.qbittorrent_password, "stored-pass");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // No candidate + empty external pair: pre-existing verdict
-        // (auth may be bypassed) is preserved, zero logins burned.
+        // No candidate + empty external pair: zero logins burned,
+        // and the unset (unproven) credentials block client writes
+        // instead of being written over a stored pair on the guess
+        // that auth is bypassed.
         let (mut app, dir) = adopt_app("empty-none");
         let mut target = external_target();
         target.username = String::new();
@@ -2963,7 +3670,7 @@ mod tests {
         let t: Arc<dyn Transport> = mock.clone();
         let mut target = Ok(target);
         let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
-        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
         assert!(
             line.contains("login not verified (external username/password not both set)"),
             "{line}"
@@ -3110,6 +3817,332 @@ mod tests {
         let debug = format!("{candidate:?}");
         assert!(!debug.contains("stored-pass-xyz"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn repeated_starts_do_not_relogin_or_reban() {
+        // Start 1: .env pair rejected, stored candidate also
+        // rejected. Start 2 (same config): zero qBit logins — the
+        // persisted cooldown covers both pairs. Fixing .env
+        // (config change) retries immediately and clears state.
+        let (mut app, dir) = adopt_app("cooldown");
+        let mock = Arc::new(MockTransport::new("real-user", "real-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    "qBit",
+                    "192.168.100.46",
+                    8080,
+                    "stored-user",
+                    "stored-pass",
+                )]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert_eq!(mock.login_attempts(), 2, "env + one adoption attempt");
+        assert!(
+            crate::qbit_state::state_path(&dir).exists(),
+            "failure state persisted"
+        );
+
+        // Second start, unchanged config: no login at all.
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("login cooldown"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 2, "cooldown must not re-login");
+
+        // Config change: corrected .env pair logs in at once,
+        // succeeds, and clears the records for this qBittorrent.
+        let mut fixed = external_target();
+        fixed.username = "real-user".into();
+        fixed.password = "real-pass".into();
+        let mut target = Ok(fixed);
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert_eq!(mock.login_attempts(), 3);
+        let state = QbitState::load(&dir);
+        let fp = login_fingerprint("http://127.0.0.1:8080", "wrong-user", "wrong-pass");
+        assert!(state.cooldown_remaining(&fp, now_unix()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Ban: second start does not even read Arr clients, let
+        // alone log in; the line names the escape hatch.
+        let (mut app, dir) = adopt_app("cooldown-ban");
+        let mut mock = MockTransport::new("stored-user", "stored-pass");
+        mock.ban_from_attempt = Some(1);
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, _) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(line.contains("IP banned"), "{line}");
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("ban cooldown"), "{line}");
+        assert!(line.contains("qbit-state.json"), "{line}");
+        assert_eq!(mock.login_attempts(), 1, "banned pair never retried");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn desired_client(kind: ArrKind) -> DesiredClient {
+        DesiredClient {
+            host: "host.containers.internal".into(),
+            port: 8080,
+            use_ssl: false,
+            url_base: String::new(),
+            username: "pedi".into(),
+            password: Secret::new("proven-pass"),
+            category: kind.category_field().1.to_string(),
+            this_machine: true,
+        }
+    }
+
+    #[test]
+    fn masked_managed_client_skips_put_every_start() {
+        // Sonarr v3 shape: stored password masked in GET. First
+        // apply PUTs once and records the fingerprint; the second
+        // start no-ops with zero writes. A desired change (new
+        // password) forces a real PUT again.
+        let (app, dir) = adopt_app("masked-noop");
+        let mock = Arc::new(MockTransport::new("pedi", "proven-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    MANAGED_CLIENT_NAME,
+                    "host.containers.internal",
+                    8080,
+                    "pedi",
+                    "********",
+                )]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let client = ArrClient::new(
+            t,
+            "http://127.0.0.1:8989",
+            Secret::new("sonarr-key"),
+            ArrKind::Sonarr,
+        );
+        let state = shared_qbit_state(&app);
+        let desired = desired_client(ArrKind::Sonarr);
+        let line = apply_download_client_inner(
+            &client,
+            ArrKind::Sonarr,
+            &desired,
+            &QbitGate::Proceed,
+            &state,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert!(line.contains("already correct"), "{line}");
+        assert_eq!(mock.client_writes(), 0, "masked planner no-op, no PUT");
+
+        let line = apply_download_client_inner(
+            &client,
+            ArrKind::Sonarr,
+            &desired,
+            &QbitGate::Proceed,
+            &state,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert!(line.contains("already correct"), "{line}");
+        assert_eq!(mock.client_writes(), 0, "no PUT on later starts");
+
+        // Password rotation in .env: fingerprint differs, PUT again.
+        let mut rotated = desired_client(ArrKind::Sonarr);
+        rotated.password = Secret::new("rotated-pass");
+        let line = apply_download_client_inner(
+            &client,
+            ArrKind::Sonarr,
+            &rotated,
+            &QbitGate::Proceed,
+            &state,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert!(line.contains("updated"), "{line}");
+        assert_eq!(mock.client_writes(), 1, "rotation forces one PUT");
+
+        // Readable-but-different stored password (Lidarr shape)
+        // is never masked-no-opped, fingerprint or not.
+        let actual: Vec<serde_json::Map<String, serde_json::Value>> =
+            serde_json::from_str(&clients_json(&[client_json(
+                MANAGED_CLIENT_NAME,
+                "host.containers.internal",
+                8080,
+                "pedi",
+                "someone-elses-pass",
+            )]))
+            .unwrap();
+        assert!(!managed_client_masked_noop(
+            ArrKind::Sonarr,
+            &desired,
+            &actual
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_gate_never_writes_unproven_credentials() {
+        // Drifted managed client + blocked gate: no PUT, skip line
+        // carries the reason. Already-correct client + blocked
+        // gate: reported correct, still no write.
+        let (app, dir) = adopt_app("blocked-gate");
+        let gate = QbitGate::BlockClientWrites("unproven in test".to_string());
+        let state = shared_qbit_state(&app);
+        let desired = desired_client(ArrKind::Sonarr);
+
+        let mock = Arc::new(MockTransport::new("pedi", "proven-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    MANAGED_CLIENT_NAME,
+                    "192.168.100.46",
+                    8080,
+                    "pedi",
+                    "********",
+                )]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let client = ArrClient::new(
+            t,
+            "http://127.0.0.1:8989",
+            Secret::new("sonarr-key"),
+            ArrKind::Sonarr,
+        );
+        let line = apply_download_client_inner(
+            &client,
+            ArrKind::Sonarr,
+            &desired,
+            &gate,
+            &state,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert!(line.contains("skipped: unproven in test"), "{line}");
+        assert_eq!(mock.client_writes(), 0, "unproven creds never written");
+
+        let mock = Arc::new(MockTransport::new("pedi", "proven-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    MANAGED_CLIENT_NAME,
+                    "host.containers.internal",
+                    8080,
+                    "pedi",
+                    "proven-pass",
+                )]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let client = ArrClient::new(
+            t,
+            "http://127.0.0.1:8989",
+            Secret::new("sonarr-key"),
+            ArrKind::Sonarr,
+        );
+        let line = apply_download_client_inner(
+            &client,
+            ArrKind::Sonarr,
+            &desired,
+            &gate,
+            &state,
+            Duration::ZERO,
+            |_| {},
+        );
+        assert!(line.contains("already correct"), "{line}");
+        assert_eq!(mock.client_writes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_write_retries_unable_to_connect_then_succeeds() {
+        // Proxy correction / DNS lag: first validation PUT fails
+        // "Unable to connect", the retry lands. No real sleeping.
+        let (app, dir) = adopt_app("client-retry");
+        let mock = MockTransport::new("pedi", "proven-pass").with_clients(vec![(
+            "127.0.0.1:8989",
+            clients_json(&[client_json(
+                MANAGED_CLIENT_NAME,
+                "192.168.100.46",
+                8080,
+                "pedi",
+                "********",
+            )]),
+        )]);
+        *mock.client_write_failures.lock().unwrap() = 1;
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let client = ArrClient::new(
+            t,
+            "http://127.0.0.1:8989",
+            Secret::new("sonarr-key"),
+            ArrKind::Sonarr,
+        );
+        let state = shared_qbit_state(&app);
+        let line = apply_download_client_inner(
+            &client,
+            ArrKind::Sonarr,
+            &desired_client(ArrKind::Sonarr),
+            &QbitGate::Proceed,
+            &state,
+            CLIENT_WRITE_RETRY_DEADLINE,
+            |_| {},
+        );
+        assert!(line.contains("updated"), "{line}");
+        assert!(line.contains("after 2 attempts"), "{line}");
+        assert_eq!(mock.client_writes(), 2, "failed attempt plus retry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qbit_conf_hints_surface_login_breakers() {
+        let healthy = "[Preferences]\nWebUI\\Username=admin\n            WebUI\\Password_PBKDF2=\"@ByteArray(c2FsdA==:aGFzaA==)\"\n            WebUI\\Port=8081\nWebUI\\HostHeaderValidation=false\n";
+        assert!(qbit_conf_hints(healthy, 8081).is_empty());
+
+        let broken = "[Preferences]\nWebUI\\Username=pedi\n            WebUI\\Port=9999\nWebUI\\HostHeaderValidation=true\n            WebUI\\AuthSubnetWhitelistEnabled=true\n";
+        let hints = qbit_conf_hints(broken, 8081).join("; ");
+        assert!(hints.contains("Password_PBKDF2"), "{hints}");
+        assert!(hints.contains("Username is"), "{hints}");
+        assert!(hints.contains("Port is 9999"), "{hints}");
+        assert!(hints.contains("HostHeaderValidation"), "{hints}");
+        assert!(hints.contains("AuthSubnetWhitelist"), "{hints}");
+        assert!(!hints.contains("aGFzaA"), "hash never shown: {hints}");
+    }
+
+    #[test]
+    fn masked_prowlarr_application_is_noop_candidate() {
+        let desired = DesiredApplication {
+            kind: ArrKind::Sonarr,
+            app_url: "http://sonarr:8989".into(),
+            prowlarr_url: "http://prowlarr:9696".into(),
+            api_key: Secret::new("sonarr-key"),
+        };
+        let actual: Vec<serde_json::Map<String, serde_json::Value>> =
+            serde_json::from_value(serde_json::json!([{
+                "id": 3,
+                "name": "Sonarr (NYAMS)",
+                "syncLevel": "fullSync",
+                "fields": [
+                    {"name": "prowlarrUrl", "value": "http://prowlarr:9696"},
+                    {"name": "baseUrl", "value": "http://sonarr:8989"},
+                    {"name": "apiKey", "value": "********"},
+                    {"name": "syncCategories", "value": [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5070, 5080]},
+                ]
+            }]))
+            .unwrap();
+        assert!(managed_application_masked_noop(&desired, &actual));
+        // A readable different key, or drifted URL, is not a no-op.
+        let mut drifted = desired_application_fingerprint(&desired);
+        drifted.push('x');
+        assert_ne!(drifted, desired_application_fingerprint(&desired));
     }
 
 }

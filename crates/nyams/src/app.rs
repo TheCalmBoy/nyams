@@ -317,7 +317,13 @@ fn fail(message: String) -> i32 {
 /// gets the plain `error:` prefix as before.
 fn format_error(message: &str) -> String {
     let first = message.lines().next().unwrap_or("").trim_start();
-    if first.starts_with("info:") || first.starts_with("warning:") {
+    if first.starts_with("info:")
+        || first.starts_with("warning:")
+        // Multi-line reports state their failure in the body;
+        // prefixing would mislabel the first status/info line
+        // ("error: Containers started successfully.").
+        || message.contains('\n')
+    {
         message.to_string()
     } else {
         format!("error: {message}")
@@ -382,8 +388,8 @@ mod tests {
         // Plain failures are prefixed exactly as before.
         assert_eq!(format_error("podman up failed"), "error: podman up failed");
         assert_eq!(
-            format_error("first line\nsecond line"),
-            "error: first line\nsecond line"
+            format_error("Containers started successfully.\nreconcile failed"),
+            "Containers started successfully.\nreconcile failed"
         );
     }
 }

@@ -17,3 +17,7 @@ missing_errors_doc = "allow"
 doc_markdown = "allow"
 unnested_or_patterns = "allow"
 
+[dev-dependencies]
+# Tests construct/compare against the config crate directly
+# (env parser equivalence, qBittorrent.conf hints).
+nyams-config = { path = "../config" }

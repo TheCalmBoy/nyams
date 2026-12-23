@@ -11,6 +11,7 @@ pub mod destroy;
 pub mod doctor_ops;
 pub mod jobs;
 pub mod provision;
+pub mod qbit_state;
 pub mod reconcile;
 pub mod stack;
 pub mod state;

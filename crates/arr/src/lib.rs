@@ -18,7 +18,14 @@
 //! status + sanitized body), 401 readiness loop (fail fast), `addOnly`
 //! Prowlarr sync (fullSync + categories), forced `/external-downloads`
 //! localPath, external Arr "configure manually", qBit credential-stomp
-//! ban loop (one login attempt, body-checked).
+//! ban loop (one login attempt, body-checked), qBittorrent 5.2+
+//! login contract (204 empty body = success, 401 = wrong
+//! credentials; older: 200 `Ok.` / 200 `Fails.`), and a regex
+//! written into Servarr's `proxyBypassFilter` — that field is the
+//! comma-separated Ignored Addresses wildcard list, not a regex,
+//! so the regex never matched and Sonarr/Radarr's save-time
+//! qBittorrent test went through the proxy and failed
+//! "Unable to connect" while proxy-less Lidarr connected directly.
 
 use serde_json::{json, Map, Value};
 use std::fmt;
@@ -68,7 +75,6 @@ impl Drop for Secret {
 
 // ---------------------------------------------------------------- Errors
 
-#[derive(Debug)]
 pub enum ApiError {
     /// Connect/DNS/timeout: service not reachable (yet).
     Unreachable { service: &'static str, url: String, source: String },
@@ -84,11 +90,13 @@ pub enum ApiError {
     /// "Your IP address has been banned" body). Reachable, but do
     /// not retry credentials until qBittorrent is restarted.
     Banned,
-    /// qBittorrent login rejected (HTTP 200, `Fails.` body): the
-    /// credentials are wrong. Reachable, and explicitly NOT a ban —
-    /// one attempt was made and it is never retried automatically.
+    /// qBittorrent login rejected (HTTP 200 `Fails.` body on old
+    /// qBittorrent, HTTP 401 on 5.2+): the credentials are wrong.
+    /// Reachable, and explicitly NOT a ban — one attempt was made
+    /// and it is never retried automatically.
     LoginFailed,
-    /// qBittorrent answered HTTP 401/403 without a ban body:
+    /// qBittorrent answered HTTP 403 without a ban body (or a
+    /// non-login endpoint answered 401/403):
     /// reachable, but authentication is required or the Host header
     /// was rejected (host-header validation). Neither a ban nor
     /// "not reachable", and the credentials are not proven wrong.
@@ -96,25 +104,82 @@ pub enum ApiError {
     QbitForbidden { url: String, status: u16, body: String },
 }
 
+/// Manual `Debug`: a derived one would print `url`/`source`/`body`
+/// verbatim, and a base URL can carry userinfo
+/// (`https://user:pass@host`) while a transport error string can
+/// echo the full URL. Every free-text field is redacted here, so
+/// `{:?}` in a log line is as safe as `Display`.
+impl fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::Unreachable { service, url, source } => f
+                .debug_struct("Unreachable")
+                .field("service", service)
+                .field("url", &redact_credentials(url))
+                .field("source", &redact_credentials(source))
+                .finish(),
+            ApiError::Auth { service, status } => f
+                .debug_struct("Auth")
+                .field("service", service)
+                .field("status", status)
+                .finish(),
+            ApiError::Http { service, status, body } => f
+                .debug_struct("Http")
+                .field("service", service)
+                .field("status", status)
+                .field("body", &redact_credentials(body))
+                .finish(),
+            ApiError::Redirect { service, status } => f
+                .debug_struct("Redirect")
+                .field("service", service)
+                .field("status", status)
+                .finish(),
+            ApiError::Malformed { service, what, detail } => f
+                .debug_struct("Malformed")
+                .field("service", service)
+                .field("what", what)
+                .field("detail", &redact_credentials(detail))
+                .finish(),
+            ApiError::Banned => f.write_str("Banned"),
+            ApiError::LoginFailed => f.write_str("LoginFailed"),
+            ApiError::QbitForbidden { url, status, body } => f
+                .debug_struct("QbitForbidden")
+                .field("url", &redact_credentials(url))
+                .field("status", status)
+                .field("body", &redact_credentials(body))
+                .finish(),
+        }
+    }
+}
+
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::Unreachable { service, url, source } => {
-                write!(f, "{service} unreachable at {url}: {source}")
+                write!(
+                    f,
+                    "{service} unreachable at {}: {}",
+                    redact_credentials(url),
+                    redact_credentials(source)
+                )
             }
             ApiError::Auth { service, status } => write!(
                 f,
                 "{service} rejected the API key (HTTP {status}); check the key in nyams config matches {service} Settings > General"
             ),
             ApiError::Http { service, status, body } => {
-                write!(f, "{service} HTTP {status}: {body}")
+                write!(f, "{service} HTTP {status}: {}", redact_credentials(body))
             }
             ApiError::Redirect { service, status } => write!(
                 f,
                 "{service} returned a redirect (HTTP {status}); refusing to follow it with an API key — fix the configured URL"
             ),
             ApiError::Malformed { service, what, detail } => {
-                write!(f, "{service} {what}: malformed response ({detail})")
+                write!(
+                    f,
+                    "{service} {what}: malformed response ({})",
+                    redact_credentials(detail)
+                )
             }
             ApiError::Banned => write!(
                 f,
@@ -127,7 +192,8 @@ impl fmt::Display for ApiError {
             ApiError::LoginFailed => write!(
                 f,
                 "qBittorrent is reachable but rejected the login (HTTP 200 \
-                 \"Fails.\"): the username/password in nyams config are wrong \
+                 \"Fails.\" on old qBittorrent, HTTP 401 on new): the \
+                 username/password in nyams config are wrong \
                  — this is not an IP ban and qBittorrent is not unreachable; \
                  fix the credentials to match the qBittorrent Web UI login, \
                  then retry once (not retried automatically, because repeated \
@@ -149,10 +215,12 @@ impl fmt::Display for ApiError {
                 };
                 write!(
                     f,
-                    "qBittorrent is reachable at {url} but answered HTTP {status} \
-                     without an IP-ban message ({body}); this is not a ban, \
+                    "qBittorrent is reachable at {} but answered HTTP {status} \
+                     without an IP-ban message ({}); this is not a ban, \
                      not unreachable, and does not prove the credentials are \
-                     wrong — {fix}; do not retry the login repeatedly"
+                     wrong — {fix}; do not retry the login repeatedly",
+                    redact_credentials(url),
+                    redact_credentials(body)
                 )
             }
         }
@@ -162,35 +230,110 @@ impl std::error::Error for ApiError {}
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-/// Strip credential-looking values from text before display/log.
-fn redact_credentials(text: &str) -> String {
+/// Redact URL userinfo (`scheme://user:pass@host` ->
+/// `scheme://<redacted>@host`) anywhere in text. An entered
+/// external Arr/qBittorrent URL can carry credentials in the
+/// authority, and transport error strings echo the full URL, so
+/// every error surface runs through this (via
+/// [`redact_credentials`]).
+pub fn redact_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let lower = text.to_ascii_lowercase();
-    let mut i = 0;
-    while i < text.len() {
-        let hit = ["apikey", "api_key", "password", "x-api-key"]
-            .iter()
-            .filter_map(|k| lower[i..].find(k).map(|p| (p, k.len())))
-            .min_by_key(|(p, _)| *p);
-        match hit {
-            None => {
-                out.push_str(&text[i..]);
-                break;
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let after = &rest[i + 3..];
+        // Authority ends at the first path/query/fragment/space/quote.
+        let auth_len = after
+            .find(['/', '?', '#', ' ', '"', '\'', '<', '>', '\n', '\r', '\t'])
+            .unwrap_or(after.len());
+        let authority = &after[..auth_len];
+        match authority.rfind('@') {
+            Some(at) if at > 0 => {
+                out.push_str(&rest[..i + 3]);
+                out.push_str("<redacted>@");
+                rest = &after[at + 1..];
             }
-            Some((p, klen)) => {
-                out.push_str(&text[i..i + p + klen]);
-                // Skip `": "` / `=` separators, then the value token.
-                let rest = &text[i + p + klen..];
-                let sep = rest.len() - rest.trim_start_matches(['"', '\'', ':', '=', ' ']).len();
-                out.push_str(&rest[..sep]);
-                out.push_str("<redacted>");
-                let val = &rest[sep..];
-                let vlen = val
-                    .find(['"', '\'', ',', '}', ' ', '\n'])
-                    .unwrap_or(val.len());
-                i += p + klen + sep + vlen;
+            _ => {
+                out.push_str(&rest[..i + 3]);
+                rest = after;
             }
         }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip credential-looking values from text before display/log:
+/// URL userinfo, labelled values (`password=…`, `"apiKey": "…"`,
+/// a quoted password containing spaces), `Authorization: Bearer …`
+/// / `Basic …`, and cookie pairs. A label only counts at a word
+/// boundary and when followed by a separator, so `tokenCount`
+/// and prose containing "considered" are left alone.
+fn redact_credentials(text: &str) -> String {
+    const KEYS: [&str; 18] = [
+        "x-api-key", "client_secret", "access_token", "refresh_token",
+        "api_key", "api-key", "apikey", "password", "passwd",
+        "authorization", "set-cookie", "cookie", "secret", "token",
+        "qbt_sid", "sid", "pwd", "auth",
+    ];
+    let text = redact_url_userinfo(text);
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        // Earliest valid labelled hit at or after i.
+        let mut best: Option<(usize, &'static str)> = None;
+        for key in KEYS {
+            let mut from = i;
+            while let Some(p) = lower[from..].find(key).map(|p| p + from) {
+                let before_ok = p == 0
+                    || !(bytes[p - 1].is_ascii_alphanumeric()
+                        || bytes[p - 1] == b'_'
+                        || bytes[p - 1] == b'-');
+                let after = &text[p + key.len()..];
+                let sep_len =
+                    after.len() - after.trim_start_matches(['"', '\'', ':', '=', ' ']).len();
+                // `sid`/`auth` are short: require an explicit `=`/`:`.
+                let sep_ok = if key == "sid" || key == "auth" || key == "pwd" {
+                    after.trim_start_matches(['"', '\'', ' '])
+                        .starts_with(['=', ':'])
+                } else {
+                    sep_len > 0
+                };
+                if before_ok && sep_ok {
+                    if best.is_none_or(|(bp, _)| p < bp) {
+                        best = Some((p, key));
+                    }
+                    break;
+                }
+                from = p + key.len();
+            }
+        }
+        let Some((p, key)) = best else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        out.push_str(&text[i..p + key.len()]);
+        let rest = &text[p + key.len()..];
+        let sep = rest.len() - rest.trim_start_matches(['"', '\'', ':', '=', ' ']).len();
+        out.push_str(&rest[..sep]);
+        out.push_str("<redacted>");
+        let val = &rest[sep..];
+        let vlen = if sep > 0 && (rest.as_bytes()[sep - 1] == b'"' || rest.as_bytes()[sep - 1] == b'\'')
+        {
+            // Quoted value: redact to the closing quote, spaces and
+            // all (a password may contain spaces).
+            let quote = rest.as_bytes()[sep - 1] as char;
+            val.find(quote).unwrap_or(val.len())
+        } else if key == "authorization" || key == "cookie" || key == "set-cookie" {
+            // `Bearer <token>` / `SID=…; path=/`: redact the whole
+            // remainder of the line/segment, not just `Bearer`.
+            val.find(['"', '\'', '\n', '\r', '}']).unwrap_or(val.len())
+        } else {
+            val.find(['"', '\'', ',', '}', ']', ' ', '\n', '\r', '&', ';'])
+                .unwrap_or(val.len())
+        };
+        i = p + key.len() + sep + vlen;
     }
     out.trim().to_string()
 }
@@ -453,8 +596,11 @@ impl Transport for UreqTransport {
         };
         let mut resp = resp.map_err(|e| ApiError::Unreachable {
             service,
-            url: url.to_string(),
-            source: e.to_string(),
+            // The configured base may carry userinfo, and ureq's
+            // error string echoes the URL: redact both at the
+            // source, not only at display time.
+            url: redact_url_userinfo(url),
+            source: redact_credentials(&e.to_string()),
         })?;
         let status = resp.status().as_u16();
         let headers = resp
@@ -469,8 +615,8 @@ impl Transport for UreqTransport {
             .read_to_end(&mut buf)
             .map_err(|e| ApiError::Unreachable {
                 service,
-                url: url.to_string(),
-                source: format!("read body: {e}"),
+                url: redact_url_userinfo(url),
+                source: redact_credentials(&format!("read body: {e}")),
             })?;
         if buf.len() > MAX_BODY {
             return Err(ApiError::Malformed {
@@ -761,6 +907,50 @@ impl ArrClient {
 
     pub fn update_download_client(&self, id: i64, payload: &Value) -> ApiResult<()> {
         self.call("PUT", &format!("/downloadclient/{id}"), Some(payload))?;
+        Ok(())
+    }
+
+    /// Servarr's own connection test for a download-client payload
+    /// (`POST /downloadclient/test`), without saving. This is the
+    /// same test Servarr runs before a non-force save; running it
+    /// explicitly lets a caller distinguish "Servarr cannot reach
+    /// qBittorrent" (its proxy, its qBittorrent-login handling)
+    /// from a save that never landed.
+    pub fn test_download_client(&self, payload: &Value) -> ApiResult<()> {
+        self.call("POST", "/downloadclient/test", Some(payload))?;
+        Ok(())
+    }
+
+    /// Create with `?forceSave=true`: Servarr skips its save-time
+    /// connection test. Only for a caller that has itself proven
+    /// the qBittorrent login and routing (see
+    /// [`qbit_verify_gate`]) and reports Servarr's test failure
+    /// separately — force-saving unproven credentials, or
+    /// reporting a force-save as a working client, would mask a
+    /// real "Unable to connect". Never the default path.
+    pub fn create_download_client_force_save(
+        &self,
+        payload: &Value,
+    ) -> ApiResult<Map<String, Value>> {
+        let resp = self.call("POST", "/downloadclient?forceSave=true", Some(payload))?;
+        json_object(self.kind.name(), &resp.body, "created download client")
+    }
+
+    /// Update with `?forceSave=true`; same gating as
+    /// [`ArrClient::create_download_client_force_save`]. This is
+    /// what lands a corrected host when Servarr's own test is the
+    /// broken part (persisted proxy bypass, or a Servarr build
+    /// that does not yet handle qBittorrent 5.2+ 204 logins).
+    pub fn update_download_client_force_save(
+        &self,
+        id: i64,
+        payload: &Value,
+    ) -> ApiResult<()> {
+        self.call(
+            "PUT",
+            &format!("/downloadclient/{id}?forceSave=true"),
+            Some(payload),
+        )?;
         Ok(())
     }
 
@@ -1243,14 +1433,75 @@ fn client_port(obj: &Map<String, Value>) -> Option<u16> {
     }
 }
 
+/// Servarr masks secret provider fields on GET as `********`.
+/// A masked value is not a credential: it must never be adopted,
+/// logged, or compared literally against the desired secret —
+/// literal comparison made the managed client "drift" on every
+/// start, so every start PUT it and re-ran Servarr's save-time
+/// qBittorrent test (the failure that blocked Sonarr/Radarr).
+pub fn is_masked_secret(value: &str) -> bool {
+    value.len() >= 4 && value.chars().all(|c| c == '*')
+}
+
+/// Bare host for the Servarr download-client `host` field, which
+/// expects a hostname/IP only — not a URL. A desired host entered
+/// or derived as `http://host.containers.internal:8080/`,
+/// `host.containers.internal:8080`, or with userinfo would make
+/// Servarr's save-time test fail "Unable to connect" even though
+/// the same host:port answers directly. IPv6 literals lose their
+/// brackets (Servarr's field takes `::1`).
+pub fn normalize_qbit_host_field(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix("http://")
+        .or_else(|| host.strip_prefix("https://"))
+        .unwrap_or(host);
+    let host = host.split('/').next().unwrap_or(host);
+    let host = host.rsplit('@').next().unwrap_or(host).trim();
+    if let Some(stripped) = host.strip_prefix('[') {
+        if let Some((inside, _)) = stripped.split_once(']') {
+            return inside.trim().to_string();
+        }
+    }
+    // host:port (single colon, numeric port): the port belongs in
+    // the separate `port` field. A bare IPv6 literal has several
+    // colons and is left alone.
+    if host.matches(':').count() == 1 {
+        if let Some((name, port)) = host.rsplit_once(':') {
+            if !name.is_empty() && port.parse::<u16>().is_ok() {
+                return name.trim().to_string();
+            }
+        }
+    }
+    host.to_string()
+}
+
+/// Servarr `urlBase` shape: empty, or a single leading slash with
+/// no trailing slash (`qbit` / `/qbit/` -> `/qbit`). Servarr
+/// concatenates host:port + urlBase, so a missing leading slash
+/// produces a nonsense URL in its connection test.
+fn normalize_url_base(url_base: &str) -> String {
+    let trimmed = url_base.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
 fn client_fields(kind: ArrKind, d: &DesiredClient, include_credentials: bool) -> Vec<(String, Value)> {
-    let (cat_field, _) = kind.category_field();
+    let (cat_field, default_category) = kind.category_field();
+    let category = if d.category.trim().is_empty() {
+        default_category.to_string()
+    } else {
+        d.category.trim().to_string()
+    };
     let mut fields = vec![
-        ("host".into(), json!(d.host)),
+        ("host".into(), json!(normalize_qbit_host_field(&d.host))),
         ("port".into(), json!(d.port)),
         ("useSsl".into(), json!(d.use_ssl)),
-        ("urlBase".into(), json!(d.url_base)),
-        (cat_field.into(), json!(d.category)),
+        ("urlBase".into(), json!(normalize_url_base(&d.url_base))),
+        (cat_field.into(), json!(category)),
     ];
     if include_credentials {
         fields.push(("username".into(), json!(d.username)));
@@ -1259,9 +1510,77 @@ fn client_fields(kind: ArrKind, d: &DesiredClient, include_credentials: bool) ->
     fields
 }
 
+/// One field comparison, tolerant of the representations Servarr
+/// round-trips (port as string, `useSsl` as `"false"`, urlBase
+/// `/` vs empty, host case / URL spelling) and of masked secrets:
+/// a masked stored secret counts as matching a non-empty desired
+/// secret because Servarr will not reveal the stored value to
+/// compare — the alternative is a PUT (and a save-time
+/// connection test, and a credential re-test towards a ban) on
+/// every start. Any real drift in a non-secret field still
+/// updates, and that update payload carries the real desired
+/// secret, so a changed password lands with the next real change
+/// or when the stored field is ever returned unmasked.
+fn field_values_match(name: &str, got: &Value, want: &Value) -> bool {
+    if got == want {
+        return true;
+    }
+    if is_secret_field(name) {
+        if let (Some(got), Some(want)) = (got.as_str(), want.as_str()) {
+            return is_masked_secret(got) && !want.is_empty();
+        }
+    }
+    match name {
+        "host" => match (got.as_str(), want.as_str()) {
+            (Some(g), Some(w)) => normalize_qbit_host_field(g)
+                .eq_ignore_ascii_case(&normalize_qbit_host_field(w)),
+            _ => false,
+        },
+        "urlBase" => match (got.as_str(), want.as_str()) {
+            (Some(g), Some(w)) => normalize_url_base(g) == normalize_url_base(w),
+            _ => false,
+        },
+        "port" => {
+            let num = |v: &Value| match v {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            };
+            num(got).is_some() && num(got) == num(want)
+        }
+        "useSsl" => {
+            let boolean = |v: &Value| match v {
+                Value::Bool(b) => Some(*b),
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+            boolean(got).is_some() && boolean(got) == boolean(want)
+        }
+        "baseUrl" | "prowlarrUrl" => match (got.as_str(), want.as_str()) {
+            (Some(g), Some(w)) => {
+                g.trim().trim_end_matches('/') == w.trim().trim_end_matches('/')
+            }
+            _ => false,
+        },
+        _ => match (got.as_str(), want.as_str()) {
+            (Some(g), Some(w)) => g.trim() == w.trim(),
+            _ => false,
+        },
+    }
+}
+
 fn fields_match(obj: &Map<String, Value>, fields: &[(String, Value)]) -> bool {
-    fields.iter().all(|(name, want)| {
-        field_value(obj, name).map(|got| got == want).unwrap_or(false)
+    fields.iter().all(|(name, want)| match field_value(obj, name) {
+        Some(got) => field_values_match(name, got, want),
+        // Absent field with a default desired value (empty urlBase,
+        // useSsl off) is already correct; Servarr omits defaults
+        // in some schema/GET shapes.
+        None => matches!(want, Value::Bool(false))
+            || want.as_str().is_some_and(|s| s.is_empty()),
     })
 }
 
@@ -1538,21 +1857,29 @@ pub fn qbit_body_is_ban(body: &[u8]) -> bool {
         .contains("banned")
 }
 
-/// Classification of one qBittorrent login response. The five cases
-/// users actually hit must never collapse into each other:
-/// `Ok.` = logged in, `Fails.` = wrong credentials (not a ban),
-/// 403 + ban body = IP ban, 403/401 otherwise = auth required or
-/// Host header rejected (reachable, credentials unproven), and no
-/// response at all = unreachable (transport error, not this enum).
+/// Classification of one qBittorrent login response. The cases
+/// users actually hit must never collapse into each other, across
+/// both login contracts: qBittorrent <5.2 answers 200 `Ok.` /
+/// 200 `Fails.`; 5.2+ answers 204 with an empty body on success
+/// and 401 on wrong credentials. 403 + ban body = IP ban,
+/// 403 otherwise = auth required or Host header rejected
+/// (reachable, credentials unproven), and no response at all =
+/// unreachable (transport error, not this enum). Treating the
+/// 204 empty body as malformed (the old code) reported a
+/// successful login as a generic failure, which then let
+/// unproven credentials be written to Arr and masked the real
+/// Sonarr/Radarr failure behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QbitLoginOutcome {
-    /// HTTP 200, `Ok.` body (session cookie still to be checked).
+    /// 204 empty body (5.2+) or HTTP 200 `Ok.` (older): logged in
+    /// (session cookie still to be collected when one is issued).
     Ok,
-    /// HTTP 200, `Fails.` body: wrong username/password.
+    /// HTTP 200 `Fails.` (older) or HTTP 401 (5.2+): wrong
+    /// username/password.
     WrongCredentials,
     /// HTTP 403 with the ban body: restart qBittorrent, don't retry.
     Banned,
-    /// HTTP 401/403 without a ban body: auth required / Host header.
+    /// HTTP 403 without a ban body: auth required / Host header.
     Forbidden,
     /// Anything else (redirect, 5xx, unexpected 200 body): neither
     /// success nor proof about the credentials.
@@ -1564,11 +1891,49 @@ pub enum QbitLoginOutcome {
 pub fn classify_qbit_login_response(status: u16, body: &[u8]) -> QbitLoginOutcome {
     let text = String::from_utf8_lossy(body);
     match status {
+        // 204 No Content is the 5.2+ success answer; it has no
+        // body by definition, so there is nothing to check.
+        204 => QbitLoginOutcome::Ok,
         200 if text.trim() == "Ok." => QbitLoginOutcome::Ok,
         200 if text.trim() == "Fails." => QbitLoginOutcome::WrongCredentials,
-        403 if qbit_body_is_ban(body) => QbitLoginOutcome::Banned,
-        401 | 403 => QbitLoginOutcome::Forbidden,
+        401 | 403 if qbit_body_is_ban(body) => QbitLoginOutcome::Banned,
+        // 5.2+ wrong credentials. A 401 here is the login endpoint
+        // rejecting the pair, not a generic auth-required: the
+        // credentials were presented and refused.
+        401 => QbitLoginOutcome::WrongCredentials,
+        403 => QbitLoginOutcome::Forbidden,
         _ => QbitLoginOutcome::Unexpected { status },
+    }
+}
+
+/// What a `verify_login` result proves, for gating Arr writes.
+/// Only [`QbitVerifyGate::Proven`] may PUT those credentials into
+/// a managed download client: on a generic verify error
+/// (unreachable, forbidden, malformed, 5xx) the pair is unproven,
+/// and writing it stomps the Arr-stored pair and makes Servarr
+/// re-test it towards an IP ban. Routing-only correction of an
+/// adopted client (stored credentials preserved) is not gated by
+/// this. Callers in reconcile own the gate; this is the shared
+/// classification so no surface re-derives it wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QbitVerifyGate {
+    /// Login accepted (204 / 200 `Ok.`): credentials proven.
+    Proven,
+    /// Login rejected (`Fails.` / 401): credentials wrong.
+    Rejected,
+    /// IP banned: do not retry, do not write credentials.
+    Banned,
+    /// Anything else: reachable-or-not is known, credentials are
+    /// not proven either way. Do not PUT them to Arr.
+    Unproven,
+}
+
+pub fn qbit_verify_gate(result: &ApiResult<String>) -> QbitVerifyGate {
+    match result {
+        Ok(_) => QbitVerifyGate::Proven,
+        Err(ApiError::LoginFailed) => QbitVerifyGate::Rejected,
+        Err(ApiError::Banned) => QbitVerifyGate::Banned,
+        Err(_) => QbitVerifyGate::Unproven,
     }
 }
 
@@ -1589,8 +1954,9 @@ fn qbit_error_excerpt(body: &[u8], password: Option<&Secret>) -> String {
 }
 
 /// Minimal qBittorrent WebUI client: credential verification + doctor.
-/// Ban avoidance is correctness: exactly one login attempt per call,
-/// success is the `Ok.` body (failure is `Fails.` with HTTP 200).
+/// Ban avoidance is correctness: exactly one login attempt per call;
+/// success is 204 empty (5.2+) or the `Ok.` body (older), failure
+/// is 401 (5.2+) or `Fails.` with HTTP 200 (older).
 pub struct QbitClient {
     transport: Arc<dyn Transport>,
     base: String,
@@ -1616,7 +1982,9 @@ impl QbitClient {
     /// Exactly ONE login attempt, never retried: repeated failures
     /// ban the IP, and a second attempt could turn wrong
     /// credentials into a ban. Returns the session cookie pair on
-    /// success. A transport failure stays `Unreachable` (the only
+    /// success (empty when qBittorrent issued none, e.g. auth
+    /// bypass for whitelisted subnets — the 204/`Ok.` answer is
+    /// the proof, a missing cookie does not un-prove it). A transport failure stays `Unreachable` (the only
     /// "not reachable" case); every HTTP answer is classified by
     /// status + body via [`classify_qbit_login_response`].
     pub fn verify_login(&self, username: &str, password: &Secret) -> ApiResult<String> {
@@ -1643,7 +2011,7 @@ impl QbitClient {
             QbitLoginOutcome::Banned => return Err(ApiError::Banned),
             QbitLoginOutcome::Forbidden => {
                 return Err(ApiError::QbitForbidden {
-                    url: self.base.clone(),
+                    url: redact_url_userinfo(&self.base),
                     status: resp.status,
                     body: qbit_error_excerpt(&resp.body, Some(password)),
                 })
@@ -1658,7 +2026,7 @@ impl QbitClient {
                         what: "login",
                         detail: format!(
                             "HTTP {status} with unexpected body ({}), expected \
-                             \"Ok.\" or \"Fails.\"",
+                             204 (empty), \"Ok.\" or \"Fails.\"",
                             qbit_error_excerpt(&resp.body, Some(password))
                         ),
                     },
@@ -1674,16 +2042,30 @@ impl QbitClient {
                 })
             }
         }
-        // Cookie is SID, newer qBit QBT_SID_<port>: replay whatever came.
-        let cookie = resp
-            .header("set-cookie")
-            .and_then(|c| c.split(';').next())
+        // Cookie is SID, newer qBit QBT_SID_<port>: replay the
+        // session pair whichever name the server chose (the port
+        // in the name is qBittorrent's own WebUI port, so it cannot
+        // be derived from the base URL). Prefer a session-named
+        // cookie over any other Set-Cookie that rode along; fall
+        // back to the first pair; no cookie at all (auth bypass)
+        // is still a proven login and returns an empty pair.
+        let pairs: Vec<String> = resp
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, v)| v.split(';').next())
             .map(|c| c.trim().to_string())
-            .ok_or_else(|| ApiError::Malformed {
-                service: "qBittorrent",
-                what: "login",
-                detail: "Ok. body but no session cookie".into(),
-            })?;
+            .filter(|c| c.contains('='))
+            .collect();
+        let cookie = pairs
+            .iter()
+            .find(|c| {
+                let name = c.split('=').next().unwrap_or("");
+                name == "SID" || name.starts_with("QBT_SID")
+            })
+            .or_else(|| pairs.first())
+            .cloned()
+            .unwrap_or_default();
         Ok(cookie)
     }
 
@@ -1703,7 +2085,7 @@ impl QbitClient {
             403 if qbit_body_is_ban(&resp.body) => return Err(ApiError::Banned),
             401 | 403 => {
                 return Err(ApiError::QbitForbidden {
-                    url: self.base.clone(),
+                    url: redact_url_userinfo(&self.base),
                     status: resp.status,
                     body: qbit_error_excerpt(&resp.body, None),
                 })
@@ -2181,26 +2563,40 @@ pub fn is_this_machine(entered: &str) -> bool {
 // loopback/gateway-alias proxy host is rewritten to the address
 // that reaches the host from this container's network mode (a
 // private-IP proxy host may be a deliberate LAN proxy on another
-// machine and is preserved verbatim), local
-// addresses bypass the proxy — both the boolean
-// `proxyBypassLocalAddresses` and the `proxyBypassFilter` regex
-// (Servarr's only bypass-list field; `proxyIgnoredAddresses` /
-// `ignoredAddresses` lists are merged too when a build exposes
-// them) — and everything else (type, port, credentials, the user's
-// own bypass-filter terms, any hostname proxy the user chose) is
-// preserved.
+// machine and is preserved verbatim), local addresses bypass the
+// proxy — both the boolean `proxyBypassLocalAddresses` and the
+// `proxyBypassFilter` ignored-addresses list — and everything
+// else (type, port, credentials, the user's own ignored
+// addresses, any hostname proxy the user chose) is preserved.
+//
+// `proxyBypassFilter` is NOT a regex. In the Servarr UI it is
+// "Ignored Addresses": a comma-separated list of hostnames/IPs
+// with `*` wildcards (`192.168.*`, `*.local`, `qbittorrent`).
+// An earlier nyams wrote an anchored regex into it; Servarr
+// treated that whole string as one wildcard entry that matches
+// no real host, so `host.containers.internal` was never bypassed
+// and Sonarr/Radarr (persisted proxy enabled) sent their
+// save-time qBittorrent test through the proxy, which cannot
+// resolve/connect back to the host gateway — "Unable to connect
+// to qBittorrent" — while Lidarr (no persisted proxy) updated
+// the same host:port successfully. The planner now writes the
+// comma-separated wildcard list and heals the old regex value
+// wherever it was persisted.
 
-/// Host patterns that must always bypass a persisted Servarr proxy:
-/// own services are never proxied (a LAN/private target through a
-/// 127.0.0.1:7897-style proxy times out when no_proxy-style bypass
-/// does not cover it).
-pub const PROXY_BYPASS_HOSTS: [&str; 16] = [
+/// Host patterns that must always bypass a persisted Servarr
+/// proxy, in Servarr's ignored-addresses wildcard syntax: own
+/// services are never proxied (a LAN/private target through a
+/// 127.0.0.1:7897-style proxy times out or is refused when the
+/// bypass list does not cover it, and a bare service name is not
+/// something the local-address check recognises).
+pub const PROXY_BYPASS_HOSTS: [&str; 17] = [
     "host.containers.internal",
+    "host.docker.internal",
     "192.168.*",
     "10.*",
-    "172.16.*",
     "localhost",
     "127.0.0.1",
+    "127.*",
     "::1",
     "sonarr",
     "radarr",
@@ -2213,78 +2609,100 @@ pub const PROXY_BYPASS_HOSTS: [&str; 16] = [
     "flaresolverr",
 ];
 
-/// Anchored alternatives of [`PROXY_BYPASS_FILTER`], one per bypass
-/// host/range: gateway, RFC1918, loopback (v4+v6), CGNAT
-/// 100.64.0.0/10, and the nyams service-DNS names (container-to-
-/// container traffic must never go through a host proxy).
-const PROXY_BYPASS_ALTERNATIVES: [&str; 17] = [
-    r"host\.containers\.internal",
-    r"192\.168\..*",
-    r"10\..*",
-    r"172\.(1[6-9]|2[0-9]|3[01])\..*",
-    r"localhost",
-    r"127\.0\.0\.1",
-    r"::1",
-    r"100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*",
-    r"sonarr",
-    r"radarr",
-    r"lidarr",
-    r"prowlarr",
-    r"qbittorrent",
-    r"bazarr",
-    r"jellyfin",
-    r"seerr",
-    r"flaresolverr",
-];
+/// The core [`PROXY_BYPASS_HOSTS`] as one comma-separated
+/// ignored-addresses value. The full merged list additionally
+/// enumerates the 172.16.0.0/12 and CGNAT 100.64.0.0/10 ranges
+/// (`172.16.*` … `172.31.*`, `100.64.*` … `100.127.*`): wildcard
+/// entries cannot express a range, and `172.*` / `100.*` would
+/// bypass public addresses too.
+pub const PROXY_BYPASS_FILTER: &str = "host.containers.internal,host.docker.internal,192.168.*,10.*,localhost,127.0.0.1,127.*,::1,sonarr,radarr,lidarr,prowlarr,qbittorrent,bazarr,jellyfin,seerr,flaresolverr";
 
-/// Servarr `proxyBypassFilter` regex for local/service hosts.
-/// Fully anchored `^(...)$`: an unanchored `localhost` alternative
-/// also matches `notlocalhost.evil.example`, and `192\.168\..*`
-/// matches `192.168.evil.example` — substring matches must not
-/// count as bypass coverage.
-pub const PROXY_BYPASS_FILTER: &str = r"^(host\.containers\.internal|192\.168\..*|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|localhost|127\.0\.0\.1|::1|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*|sonarr|radarr|lidarr|prowlarr|qbittorrent|bazarr|jellyfin|seerr|flaresolverr)$";
+/// The regex an earlier nyams persisted into `proxyBypassFilter`.
+/// Kept only to recognise and replace it; never written again.
+const OLD_PROXY_BYPASS_REGEX: &str = r"^(host\.containers\.internal|192\.168\..*|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|localhost|127\.0\.0\.1|::1|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*|sonarr|radarr|lidarr|prowlarr|qbittorrent|bazarr|jellyfin|seerr|flaresolverr)$";
 
-/// Does a persisted bypass filter already cover the local hosts?
-/// Strict: our exact anchored filter as a substring, or every
-/// alternative present in anchored `^alt$` form. A loose substring
-/// (`localhost` inside some other pattern) is a false positive and
-/// does not count.
+/// Every required ignored-address entry: the core hosts plus the
+/// enumerated private/CGNAT ranges.
+fn proxy_bypass_entries() -> Vec<String> {
+    let mut entries: Vec<String> =
+        PROXY_BYPASS_HOSTS.iter().map(|h| h.to_string()).collect();
+    entries.extend((16..=31).map(|n| format!("172.{n}.*")));
+    entries.extend((64..=127).map(|n| format!("100.{n}.*")));
+    entries
+}
+
+/// A regex-shaped entry is never a valid ignored address
+/// (hostnames, IPs, and `*` wildcards only). Such an entry —
+/// above all our own old regex — matches nothing in Servarr and
+/// must be removed, not preserved.
+fn is_regex_shaped_entry(entry: &str) -> bool {
+    entry.contains(['\\', '^', '$', '|', '(', ')', '[', ']', '{', '}', '+', '?'])
+}
+
+/// The user's own ignored-address entries, with our old regex
+/// (bare, or merged as `(user terms)|(old regex)`) stripped out
+/// and any other regex-shaped entry dropped. Plain entries are
+/// preserved verbatim and in order.
+fn preserved_bypass_entries(existing: &str) -> Vec<String> {
+    let mut text = existing.trim().to_string();
+    if text.contains(OLD_PROXY_BYPASS_REGEX) {
+        // Old shapes: the bare regex, `(regex)`, and the merged
+        // `(user terms)|(regex)`. Strip the regex and its merge
+        // scaffolding, keeping the user's plain terms.
+        text = text.replace(&format!(")|({OLD_PROXY_BYPASS_REGEX})"), "");
+        text = text.replace(&format!("({OLD_PROXY_BYPASS_REGEX})"), "");
+        text = text.replace(OLD_PROXY_BYPASS_REGEX, "");
+        text = text.replace(")|()", "").replace("|()", "").replace("()", "");
+        text = text.trim().trim_matches('|').trim().to_string();
+        if let Some(stripped) = text.strip_prefix('(') {
+            text = stripped.trim().to_string();
+        }
+        if text.ends_with(')') && !text.contains('(') {
+            text = text.trim_end_matches(')').trim().to_string();
+        }
+    }
+    text.split(',')
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty() && !is_regex_shaped_entry(e))
+        .collect()
+}
+
+/// Does a persisted ignored-addresses list already cover the
+/// local hosts? Strict: every required entry present as its own
+/// comma-separated entry (a loose substring inside another entry
+/// is a false positive), and no regex-shaped entry left behind —
+/// the old regex alone never counts as covering, which is what
+/// forces the healing update on configs that carry it.
 fn proxy_bypass_filter_covers(filter: &str) -> bool {
-    if filter.contains(PROXY_BYPASS_FILTER) {
+    let entries: Vec<&str> = filter.split(',').map(str::trim).collect();
+    if entries.iter().any(|e| is_regex_shaped_entry(e)) {
+        return false;
+    }
+    if entries.contains(&"*") {
         return true;
     }
-    PROXY_BYPASS_ALTERNATIVES
+    proxy_bypass_entries()
         .iter()
-        .all(|alt| filter.contains(&format!("^{alt}$")))
+        .all(|want| entries.iter().any(|e| e.eq_ignore_ascii_case(want)))
 }
 
-/// Merge [`PROXY_BYPASS_FILTER`] into the user's filter, preserving
-/// their terms verbatim as one alternation branch.
+/// Merge the required entries into the user's ignored-addresses
+/// list, preserving their plain entries and dropping regex-shaped
+/// ones (see [`preserved_bypass_entries`]).
 fn merged_proxy_bypass_filter(existing: &str) -> String {
-    let existing = existing.trim();
-    if existing.is_empty() {
-        PROXY_BYPASS_FILTER.to_string()
-    } else if proxy_bypass_filter_covers(existing) {
-        existing.to_string()
-    } else {
-        format!("({existing})|({PROXY_BYPASS_FILTER})")
-    }
-}
-
-/// Merge [`PROXY_BYPASS_HOSTS`] into a comma-separated ignored-
-/// addresses list, preserving existing entries.
-fn merged_ignored_addresses(existing: &str) -> String {
-    let mut entries: Vec<String> = existing
-        .split(',')
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty())
-        .collect();
-    for host in PROXY_BYPASS_HOSTS {
-        if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
-            entries.push(host.to_string());
+    let mut entries = preserved_bypass_entries(existing);
+    for want in proxy_bypass_entries() {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(&want)) {
+            entries.push(want);
         }
     }
     entries.join(",")
+}
+
+/// Merge the required entries into a comma-separated ignored-
+/// addresses list under whichever field name a build exposes.
+fn merged_ignored_addresses(existing: &str) -> String {
+    merged_proxy_bypass_filter(existing)
 }
 
 #[derive(PartialEq)]
@@ -2396,10 +2814,12 @@ pub fn plan_host_proxy_fix(
         .copied()
         .unwrap_or("proxyBypassLocalAddresses");
     let bypass_on = config_bool(actual, &BYPASS_KEYS) == Some(true);
-    // Bypass list: Servarr's field is the proxyBypassFilter regex.
-    // Some builds/forks expose an ignored-addresses list instead or
-    // as well; merge into whichever fields actually exist, and
-    // create proxyBypassFilter when neither does.
+    // Bypass list: Servarr's field is proxyBypassFilter, the
+    // comma-separated Ignored Addresses wildcard list (not a
+    // regex — see the section comment). Some builds/forks expose
+    // an ignored-addresses list instead or as well; merge into
+    // whichever fields actually exist, and create
+    // proxyBypassFilter when neither does.
     const FILTER_KEYS: [&str; 2] = ["proxyBypassFilter", "proxyBypassFilters"];
     const IGNORED_KEYS: [&str; 3] = [
         "proxyIgnoredAddresses",
@@ -2423,12 +2843,8 @@ pub fn plan_host_proxy_fix(
         .and_then(|k| actual.get(k))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let ignored_ok = ignored_key.is_none()
-        || PROXY_BYPASS_HOSTS.iter().all(|h| {
-            existing_ignored
-                .split(',')
-                .any(|e| e.trim().eq_ignore_ascii_case(h))
-        });
+    let ignored_ok =
+        ignored_key.is_none() || proxy_bypass_filter_covers(existing_ignored);
 
     if wanted_host == host && bypass_on && filter_ok && ignored_ok {
         return HostProxyPlan::Noop {
@@ -2452,8 +2868,13 @@ pub fn plan_host_proxy_fix(
             json!(merged_proxy_bypass_filter(existing_filter)),
         );
         changes.push(
-            "proxy bypass filter covers host.containers.internal, private/CGNAT              ranges, localhost/loopback, and service DNS names"
-                .to_string(),
+            if existing_filter.contains(OLD_PROXY_BYPASS_REGEX) {
+                "proxy ignored addresses replaced the old regex-shaped                  bypass filter (Servarr treats proxyBypassFilter as a                  comma-separated wildcard list, so the regex never                  matched and local hosts went through the proxy) with                  entries covering host.containers.internal,                  private/CGNAT ranges, localhost/loopback, and service                  DNS names"
+                    .to_string()
+            } else {
+                "proxy ignored addresses cover host.containers.internal,                  private/CGNAT ranges, localhost/loopback, and service                  DNS names"
+                    .to_string()
+            },
         );
     }
     if !ignored_ok {

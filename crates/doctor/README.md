@@ -20,11 +20,18 @@ Implemented from nyams-rust-doctor-design.md:
   fail-fast API-key mismatch, X-Api-Key header only, no redirects;
   qBit version probe distinguishing reachable+ban (403 banned body,
   FAIL, restart to clear), reachable+auth-failed (one login attempt
-  max, `Fails.`/401 FAIL, fix credentials in dashboard/.env),
-  reachable+auth-ok (`Ok.` PASS), down (refused), timeout/bind and
-  squatter — a received HTTP response is never "not reachable";
-  wiring 403 banned-body FAILs, plain 403/401 WARNs auth-required;
-  dashboard probe.
+  max, only after the WebUI root login page proves qBittorrent
+  identity — credentials are never sent to a bare 401/403 service;
+  `Fails.`/401 FAIL, fix credentials in dashboard/.env),
+  reachable+auth-ok (`Ok.` or 204 PASS), down (refused), timeout/bind
+  and squatter — a received HTTP response is never "not reachable",
+  and framed responses complete without waiting for EOF;
+  host-local qBittorrent.conf username/port/bind/bypass mismatches
+  hint on non-PASS rows (never the password hash);
+  wiring 403 banned-body FAILs, plain 403/401 PASSes when api.qbit's
+  login was verified for the same target, otherwise WARNs
+  auth-required; dashboard probe. Doctor parses .env with the
+  config crate's parser (no local grammar copy).
 - Wiring: Arr->qBit from inside container; target derived from config
   like reconcile (local container 8081, external URL as entered —
   this-machine external on 8080 resolves host=127.0.0.1 /

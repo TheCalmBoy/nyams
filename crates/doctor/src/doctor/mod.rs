@@ -70,29 +70,62 @@ pub fn registry() -> Vec<Check> {
 
 /// Run checks in parallel (scoped thread per check), collect outcomes.
 /// A panicking check becomes a FAIL row, never crashes doctor.
+/// One sequencing exception: wiring checks run after `api.qbit`
+/// (which runs on this thread, in parallel with everything else),
+/// because wiring's verdict depends on its login result — when
+/// doctor's one login is verified there, wiring's unauthenticated
+/// container-side 401/403 is proven identity and PASSes instead
+/// of WARNing "identity unproven". The verdict is reset every run
+/// and handed to the wiring threads.
 pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
     let start = Instant::now();
+    api::reset_qbit_login_verdict();
+    let run_one = |c: &Check| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (c.run)(ctx))).unwrap_or_else(
+            |_| {
+                vec![Outcome::fail(
+                    c.id,
+                    c.section,
+                    "check panicked (bug in doctor)",
+                    "report this bug; re-run nyams doctor --json and include the output",
+                )]
+            },
+        )
+    };
+    let (qbit_checks, rest): (Vec<&Check>, Vec<&Check>) =
+        checks.iter().partition(|c| c.id == "api.qbit");
+    let (wiring_checks, parallel_checks): (Vec<&Check>, Vec<&Check>) =
+        rest.into_iter().partition(|c| c.id.starts_with("wiring."));
     let mut out: Vec<Outcome> = std::thread::scope(|scope| {
-        let handles: Vec<_> = checks
+        let handles: Vec<_> = parallel_checks
+            .iter()
+            .map(|c| scope.spawn(move || run_one(c)))
+            .collect();
+        // api.qbit on this thread, concurrently with the spawned
+        // checks, so its verdict can be handed to wiring below.
+        let mut out: Vec<Outcome> = qbit_checks.iter().flat_map(|c| run_one(c)).collect();
+        out.extend(
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default()),
+        );
+        let verdict = api::qbit_login_verdict();
+        let handles: Vec<_> = wiring_checks
             .iter()
             .map(|c| {
+                let verdict = verdict.clone();
                 scope.spawn(move || {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (c.run)(ctx)))
-                        .unwrap_or_else(|_| {
-                            vec![Outcome::fail(
-                                c.id,
-                                c.section,
-                                "check panicked (bug in doctor)",
-                                "report this bug; re-run nyams doctor --json and include the output",
-                            )]
-                        })
+                    api::set_qbit_login_verdict(verdict);
+                    run_one(c)
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+        out.extend(
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default()),
+        );
+        out
     });
     out.sort_by_key(|o| (o.section as u8, o.status.rank()));
     let _ = start.elapsed();
