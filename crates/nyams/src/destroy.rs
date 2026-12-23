@@ -16,9 +16,13 @@
 //!   re-verification refuses to delete through it.
 //!
 //! Ordering in `execute`: validate → stop dashboard/disable autostart
-//! (so it cannot resurrect the install) → rename targets aside →
-//! destroy containers → delete renamed trees. If container destroy
-//! fails, targets are renamed back and nothing is deleted.
+//! (so it cannot resurrect the install) → destroy containers (the
+//! compose file must still be in place for `compose down` to find
+//! the project — renaming first made teardown a swallowed
+//! ComposeMissing no-op and deleted data under running containers)
+//! → verify no project containers remain → rename targets aside →
+//! delete renamed trees. If container destroy or verification
+//! fails, nothing has been renamed or deleted yet.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -52,8 +56,13 @@ pub struct DestroyTarget {
 pub struct DestroyPlan {
     pub targets: Vec<DestroyTarget>,
     /// Media lives inside the install dir: deleting the install
-    /// deletes it too; no separate target.
+    /// deletes it too; no separate target. Computed whether or not
+    /// `--media` was passed, so the prompt always shows it and
+    /// `execute` can refuse a plain destroy that would silently
+    /// take the media with it.
     pub media_inside_install: bool,
+    /// The caller explicitly asked to delete media too (`--media`).
+    pub media_requested: bool,
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -148,24 +157,31 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
         });
     }
 
+    // Media-inside-install is computed unconditionally (best effort
+    // when --media was not passed: a missing/symlinked media dir must
+    // not block a config-only destroy, but an existing media tree
+    // inside the install must always show up in the plan/prompt).
     let mut media_inside_install = false;
+    if let Some(install) = &install_canon {
+        if let Ok(Some(media_canon)) = canonical_dir(&app.cfg.media_directory, "media directory")
+        {
+            media_inside_install = media_canon.starts_with(install);
+        }
+    }
     if media {
         let media_dir = &app.cfg.media_directory;
         let Some(media_canon) = canonical_dir(media_dir, "media directory")? else {
             // Missing media dir: nothing to delete, say so in the plan
             // output rather than failing the whole destroy.
-            return Ok(DestroyPlan { targets, media_inside_install });
+            return Ok(DestroyPlan {
+                targets,
+                media_inside_install,
+                media_requested: media,
+            });
         };
         refuse_dangerous(&media_canon, "media directory")?;
         if let Some(install) = &install_canon {
-            if media_canon == *install {
-                return Err(format!(
-                    "refusing to delete media directory {}: it is the install directory; \
-                     run destroy without --media, or fix MEDIA_DIRECTORY",
-                    media_dir.display()
-                ));
-            }
-            if install.starts_with(&media_canon) {
+            if media_canon != *install && install.starts_with(&media_canon) {
                 return Err(format!(
                     "refusing to delete media directory {}: the install directory {} is \
                      inside it; move the install out or delete the media manually",
@@ -173,9 +189,10 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
                     app.install_dir.display()
                 ));
             }
-            if media_canon.starts_with(install) {
-                media_inside_install = true;
-            }
+            // media == install or media inside install: --media was
+            // the explicit acknowledgement; deleting the install
+            // target deletes the media with it, no separate target.
+            media_inside_install = media_canon.starts_with(install);
         }
         if !media_inside_install {
             let md = fs::metadata(&media_canon)
@@ -189,7 +206,11 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
             });
         }
     }
-    Ok(DestroyPlan { targets, media_inside_install })
+    Ok(DestroyPlan {
+        targets,
+        media_inside_install,
+        media_requested: media,
+    })
 }
 
 /// Sibling trash path for the rename-then-delete step.
@@ -253,11 +274,41 @@ fn rename_aside(target: &DestroyTarget) -> Result<PathBuf, String> {
     Ok(trash)
 }
 
+/// Plain `destroy` must never silently delete media that happens to
+/// live inside the install tree: `--media` (with its typed
+/// confirmation) is the explicit acknowledgement. Checked in
+/// `execute`, not `validate`, because the dashboard reuses
+/// `validate` purely as an ownership guard for an operation that
+/// keeps media.
+fn ensure_media_acknowledged(plan: &DestroyPlan) -> Result<(), String> {
+    if plan.media_inside_install && !plan.media_requested {
+        return Err(
+            "refusing plain destroy: the media directory is inside the install \
+             directory, so deleting the install would delete the media too. \
+             Re-run with --media to delete both, or move the media out first. \
+             Nothing was deleted."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// `stack::destroy_containers` reclassifies a missing compose file
+/// as success. That is only acceptable when no compose file existed
+/// before teardown; if one existed and teardown still claims it was
+/// missing, the project containers were NOT removed and deleting
+/// files would strand them on deleted mounts.
+fn teardown_missed_compose(compose_existed: bool, summary: &str) -> bool {
+    compose_existed && summary.contains("No compose file")
+}
+
 /// Execute a validated plan. The caller has already confirmed with
-/// the user. Dashboard/autostart teardown happens before any file or
-/// container is touched; if container destroy fails, renamed trees
-/// are put back.
+/// the user. Order: media guard → dashboard/autostart teardown →
+/// container destroy (compose file still in place) → verify no
+/// project containers remain → rename aside → delete. Any failure
+/// before the rename step leaves every file untouched.
 pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
+    ensure_media_acknowledged(plan)?;
     let mut out = String::new();
     let note = crate::autostart::disable_for_destroy(app)?;
     if !note.trim().is_empty() {
@@ -265,9 +316,66 @@ pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
         out.push('\n');
     }
 
-    // Rename everything aside first: from here the validated trees
-    // are unreachable by their original names, so no dashboard or
-    // container can recreate/write into them mid-destroy.
+    // Containers FIRST, while podman-compose.yml is still where
+    // `compose down` looks for it. (Renaming the install aside
+    // first — the old order — made down() fail ComposeMissing,
+    // which was swallowed as success: containers/volumes survived
+    // and their bind-mounted data was deleted underneath them.)
+    let compose_existed = app.compose_path().is_file();
+    let summary = crate::stack::destroy_containers(app).map_err(|e| {
+        format!(
+            "{e}\ndestroy aborted; nothing was deleted \
+             (dashboard autostart stays disabled)"
+        )
+    })?;
+    if teardown_missed_compose(compose_existed, &summary) {
+        return Err(
+            "container teardown reported no compose file, but one existed before \
+             teardown, so project containers may still be running; destroy aborted, \
+             nothing was deleted (dashboard autostart stays disabled). \
+             Remove the containers with podman, then re-run destroy."
+                .to_string(),
+        );
+    }
+    // Verify, don't trust: no managed container of this install may
+    // survive into the file-deletion step. Podman unreachable is
+    // only tolerable when there was no compose file either (a
+    // config-only install on a machine without podman); with a
+    // compose file, teardown claimed success and must be checkable.
+    match app.podman.list_containers() {
+        Ok(remaining) if !remaining.is_empty() => {
+            let names: Vec<&str> = remaining.iter().map(|c| c.service_or_name()).collect();
+            return Err(format!(
+                "container(s) still present after teardown: {}; destroy aborted, \
+                 nothing was deleted (dashboard autostart stays disabled). \
+                 Remove them with podman, then re-run destroy.",
+                names.join(", ")
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if compose_existed => {
+            return Err(format!(
+                "cannot verify containers are gone after teardown: {e}; destroy \
+                 aborted, nothing was deleted (dashboard autostart stays disabled)"
+            ));
+        }
+        Err(_) => {
+            out.push_str(
+                "warning: no compose file and podman unreachable; could not verify \
+                 that no containers remain\n",
+            );
+        }
+    }
+    if !summary.trim().is_empty() {
+        out.push_str(summary.trim());
+        out.push('\n');
+    }
+
+    // Rename everything aside, then delete: the validated trees are
+    // unreachable by their original names during deletion, and the
+    // dev/ino re-verification in rename_aside defeats symlink swaps.
+    // Containers are already gone, so nothing can recreate/write
+    // into the trees mid-destroy.
     let mut renamed: Vec<(&DestroyTarget, PathBuf)> = Vec::new();
     for target in &plan.targets {
         match rename_aside(target) {
@@ -276,34 +384,12 @@ pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
                 for (done, trash) in renamed.iter().rev() {
                     let _ = fs::rename(trash, &done.path);
                 }
-                return Err(e);
-            }
-        }
-    }
-
-    if let Err(e) = crate::stack::destroy_containers(app) {
-        // Put everything back; a failed container destroy must not
-        // leave the install half-deleted.
-        let mut restored = true;
-        for (target, trash) in renamed.iter().rev() {
-            if fs::rename(trash, &target.path).is_err() {
-                restored = false;
-                out.push_str(&format!(
-                    "warning: could not move {} back from {}\n",
-                    target.path.display(),
-                    trash.display()
+                return Err(format!(
+                    "{e} (containers and volumes were already removed; \
+                     install/media files remain)"
                 ));
             }
         }
-        return Err(format!(
-            "{e}\ndestroy aborted; {}",
-            if restored {
-                "install/media directories were put back, nothing was deleted \
-                 (dashboard autostart stays disabled)"
-            } else {
-                "some directories could not be put back — see warnings above"
-            }
-        ));
     }
 
     for (target, trash) in &renamed {
@@ -323,7 +409,7 @@ pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
     if renamed.is_empty() {
         out.push_str("no install/media directories existed to delete\n");
     }
-    out.push_str("containers and volumes removed; dashboard autostart disabled");
+    out.push_str("dashboard autostart disabled");
     Ok(out)
 }
 
@@ -382,8 +468,19 @@ mod tests {
         let install = root.join("nyams");
         fs::create_dir_all(&install).unwrap();
         fs::write(install.join("podman-compose.yml"), "services: {}\n").unwrap();
+        // media == install: plain destroy must refuse (media would
+        // go with it unacknowledged); --media is the explicit
+        // acknowledgement and folds into the single install target.
         let a = app(install.clone(), install);
-        assert!(validate(&a, true).unwrap_err().contains("is the install directory"));
+        let plan = validate(&a, false).unwrap();
+        assert!(plan.media_inside_install, "computed even without --media");
+        assert!(ensure_media_acknowledged(&plan)
+            .unwrap_err()
+            .contains("--media"));
+        let plan = validate(&a, true).unwrap();
+        assert!(plan.media_inside_install);
+        assert_eq!(plan.targets.len(), 1);
+        assert!(ensure_media_acknowledged(&plan).is_ok());
         let a = app(root.join("nyams"), PathBuf::from("/etc"));
         assert!(validate(&a, true).unwrap_err().contains("system directory"));
         let a = app(root.join("nyams"), PathBuf::from("/"));
@@ -405,6 +502,23 @@ mod tests {
         let plan = validate(&a, true).unwrap();
         assert_eq!(plan.targets.len(), 1);
         assert!(plan.media_inside_install);
+        // Plain destroy: plan still flags it (prompt shows it) and
+        // execute's guard refuses before anything is touched.
+        let plan = validate(&a, false).unwrap();
+        assert!(plan.media_inside_install);
+        assert!(!plan.media_requested);
+        assert!(ensure_media_acknowledged(&plan).is_err());
+    }
+
+    #[test]
+    fn teardown_missing_compose_only_ok_when_none_existed() {
+        let missing = "No compose file; no project containers to remove.";
+        assert!(teardown_missed_compose(true, missing));
+        assert!(!teardown_missed_compose(false, missing));
+        assert!(!teardown_missed_compose(
+            true,
+            "Containers and volumes removed successfully."
+        ));
     }
 
     #[test]

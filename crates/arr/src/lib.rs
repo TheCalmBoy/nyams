@@ -9,8 +9,10 @@
 //! - Only `qBittorrent (NYAMS)` / `<App> (NYAMS)` objects are fully managed;
 //!   foreign objects are never renamed or overwritten.
 //! - This-machine-alias clients/mappings are adopted only when the entered
-//!   qBittorrent is this machine; adopted objects keep name/enable/category/
-//!   credentials, only host/port/useSsl/urlBase are corrected.
+//!   qBittorrent is this machine; adopted clients keep name/category/
+//!   credentials, host/port/useSsl/urlBase are corrected, and a disabled
+//!   adopted client is re-enabled (it is the stack's client now; a
+//!   disabled one reporting "already correct" downloads nothing).
 //! - Redirects refused: API keys are never forwarded to a redirect target.
 //! - Unknown Arr fields survive round-trips (PUT is full-object replace).
 //!
@@ -1668,7 +1670,8 @@ pub fn plan_download_client_with_hosts(
     }
 
     // 2. Adoption: alias-host client, only when qBit is this machine.
-    //    Keeps name/enable/category/credentials; corrects routing only.
+    //    Keeps name/category/credentials; corrects routing and
+    //    re-enables a disabled client (see module docs).
     if desired.this_machine {
         fn host_of(c: &Map<String, Value>) -> &str {
             field_value(c, "host").and_then(Value::as_str).unwrap_or("")
@@ -1738,7 +1741,9 @@ pub fn plan_download_client_with_hosts(
             let (cat_field, _) = kind.category_field();
             let mut fields = client_fields(kind, desired, false);
             fields.retain(|(n, _)| n != cat_field); // keep user's category
-            if fields_match(existing, &fields) {
+            let enable_ok =
+                existing.get("enable").and_then(Value::as_bool) == Some(true);
+            if enable_ok && fields_match(existing, &fields) {
                 return Action::Noop { what: "download client (adopted)" };
             }
             let Some(id) = valid_id(existing) else {
@@ -1746,9 +1751,17 @@ pub fn plan_download_client_with_hosts(
                     reason: "existing qBittorrent client has no valid id".into(),
                 };
             };
+            // Disabled adopted client: routing may already match,
+            // but nothing downloads while it is disabled, so the
+            // update must flip enable on (managed clients already
+            // force enable=true; adopted ones now do too).
+            let mut payload = apply_fields(existing, &fields);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("enable".into(), json!(true));
+            }
             return Action::UpdateClient {
                 id,
-                payload: apply_fields(existing, &fields),
+                payload,
                 adopted: true,
             };
         }
@@ -3119,6 +3132,23 @@ pub fn plan_host_proxy_fix(
 /// Is this error a transient connection failure worth retrying?
 /// Covers Servarr validation bodies (summarized, so the errorMessage
 /// text is what we match) and direct transport failures.
+///
+/// Deliberately narrow — only unambiguous refused/DNS evidence,
+/// where the far end provably never received a login attempt:
+/// - Generic Servarr validation text ("unable to connect",
+///   "failed to connect") is NOT retryable for credential-bearing
+///   writes: its real cause can be auth/host-header/proxy, and
+///   every retried download-client PUT/POST makes Servarr log
+///   into qBittorrent again — a handful of retries inside the
+///   window is exactly qBittorrent's IP-ban threshold.
+/// - "connection reset" / "timed out" are ambiguous outcomes for
+///   a create: the request may have landed and only the response
+///   was lost, so retrying the POST can duplicate the managed
+///   client/application (planners only ever find the first).
+///
+/// A refused/DNS validation body still retries ("Unable to
+/// connect to Sonarr, Connection refused" matches on the refused
+/// phrase), which is the still-coming-up case this exists for.
 pub fn is_connection_refused_error(err: &ApiError) -> bool {
     let text = match err {
         ApiError::Http { body, .. } => body.to_ascii_lowercase(),
@@ -3129,13 +3159,11 @@ pub fn is_connection_refused_error(err: &ApiError) -> bool {
         "connection refused",
         "actively refused",
         "no connection could be made",
-        "connection reset",
-        "unable to connect",
-        "failed to connect",
-        "connection timed out",
         "name or service not known",
         "temporary failure in name resolution",
         "no such host",
+        "nodename nor servname",
+        "failed to lookup address",
     ]
     .iter()
     .any(|p| text.contains(p))
@@ -3230,4 +3258,99 @@ pub fn translate_container_path_to_host(path: &str, media_directory: &str) -> Op
             format!("{media}/{rest}")
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desired() -> DesiredClient {
+        DesiredClient {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            use_ssl: false,
+            url_base: String::new(),
+            username: "pedi".into(),
+            password: Secret::new("hunter2"),
+            category: "tv".into(),
+            this_machine: true,
+        }
+    }
+
+    fn adopted_client(enable: bool) -> Map<String, Value> {
+        json!({
+            "id": 7, "name": "My qBit", "enable": enable,
+            "implementation": "QBittorrent",
+            "fields": [
+                {"name": "host", "value": "127.0.0.1"},
+                {"name": "port", "value": 8080},
+                {"name": "useSsl", "value": false},
+                {"name": "urlBase", "value": ""},
+                {"name": "tvCategory", "value": "my-tv"},
+                {"name": "username", "value": "mine"},
+                {"name": "password", "value": "mine-pass"}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn adopted_disabled_client_is_reenabled_not_noop() {
+        // Routing already correct but disabled: must update with
+        // enable=true, never report already-correct.
+        match plan_download_client(ArrKind::Sonarr, &desired(), &[adopted_client(false)]) {
+            Action::UpdateClient { id, payload, adopted } => {
+                assert_eq!(id, 7);
+                assert!(adopted);
+                assert_eq!(payload["enable"], json!(true));
+                // Name/category/credentials still kept.
+                let m = payload.as_object().unwrap();
+                assert_eq!(field_value(m, "tvCategory").unwrap(), "my-tv");
+                assert_eq!(field_value(m, "password").unwrap(), "mine-pass");
+            }
+            other => panic!("disabled adopted client must update, got {other:?}"),
+        }
+        // Enabled + routing correct stays a no-op.
+        assert!(matches!(
+            plan_download_client(ArrKind::Sonarr, &desired(), &[adopted_client(true)]),
+            Action::Noop { .. }
+        ));
+    }
+
+    #[test]
+    fn retry_only_unambiguous_refused_or_dns() {
+        let http = |body: &str| ApiError::Http {
+            service: "Sonarr",
+            status: 400,
+            body: body.into(),
+        };
+        // Still-coming-up evidence retries.
+        assert!(is_connection_refused_error(&http(
+            "Host: Unable to connect to qBittorrent, Connection refused"
+        )));
+        assert!(is_connection_refused_error(&http(
+            "Host: No such host is known"
+        )));
+        // Generic validation text must not retry a credential-bearing
+        // write (each attempt is another qBittorrent login -> ban).
+        assert!(!is_connection_refused_error(&http(
+            "Host: Unable to connect to qBittorrent"
+        )));
+        assert!(!is_connection_refused_error(&http(
+            "Host: Failed to connect to qBittorrent"
+        )));
+        // Ambiguous create outcomes must not retry (duplicate risk).
+        assert!(!is_connection_refused_error(&ApiError::Unreachable {
+            service: "Sonarr",
+            url: "http://127.0.0.1:8989".into(),
+            source: "connection reset by peer".into(),
+        }));
+        assert!(!is_connection_refused_error(&ApiError::Unreachable {
+            service: "Sonarr",
+            url: "http://127.0.0.1:8989".into(),
+            source: "connection timed out".into(),
+        }));
+    }
 }

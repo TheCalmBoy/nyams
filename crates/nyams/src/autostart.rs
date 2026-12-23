@@ -323,6 +323,18 @@ fn render_unit(app: &App, exe: &str) -> Result<String, String> {
     // Pin the install dir so the service reads the same .env (port,
     // password) even when it is not the default ~/.config/nyams.
     let install = app.install_dir.to_string_lossy();
+    // Same hardening as the packaged unit: the rendered user unit
+    // shadows it, so omitting these would make "upgrade" downgrade
+    // hardening. ConfigurationDirectory only for the default install
+    // (it creates ~/.config/nyams 0700; a custom install elsewhere
+    // must not conjure a stray default dir). Deliberately NOT
+    // ProtectSystem=strict: podman children write under $HOME and
+    // /run/user/$UID.
+    let config_dir = if app.install_dir.ends_with(".config/nyams") {
+        "ConfigurationDirectory=nyams\nConfigurationDirectoryMode=0700\n"
+    } else {
+        ""
+    };
     Ok(format!(
         "[Unit]\n\
          Description=NYAMS dashboard\n\
@@ -335,15 +347,172 @@ fn render_unit(app: &App, exe: &str) -> Result<String, String> {
          Environment=NYAMS_INSTALL_DIR={}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
+         {config_dir}\
+         NoNewPrivileges=true\n\
+         PrivateTmp=true\n\
+         ProtectSystem=full\n\
          MemoryHigh=256M\n\
          MemoryMax=2G\n\
          MemorySwapMax=512M\n\
+         TasksMax=512\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
         systemd_quote(exe)?,
         systemd_quote(&install)?,
     ))
+}
+
+/// Parse a systemd memory size (`64M`, `2G`, plain bytes) to bytes.
+/// `None` for `infinity`/percent/garbage — caller preserves those.
+fn parse_systemd_bytes(v: &str) -> Option<u64> {
+    let v = v.trim();
+    let (num, mult) = match v.chars().last()? {
+        'K' => (&v[..v.len() - 1], 1024u64),
+        'M' => (&v[..v.len() - 1], 1024 * 1024),
+        'G' => (&v[..v.len() - 1], 1024 * 1024 * 1024),
+        'T' => (&v[..v.len() - 1], 1024u64.pow(4)),
+        _ => (v, 1),
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Merge a freshly rendered unit into the user's existing unit,
+/// healing ONLY known-stale managed fields and preserving every
+/// user customisation (proxy `Environment=`, `Nice=`, `After=`,
+/// a deliberately larger `MemoryMax`, comments, extra sections).
+/// Wholesale rewrite used to silently delete a hand-added proxy env
+/// on `nyams start`. Managed healing:
+/// - `ExecStart` / `Environment=NYAMS_INSTALL_DIR=` are repointed
+///   at this binary/install (stale after upgrade/move);
+/// - memory caps below the safe floor (the 64M OOM era) are raised
+///   to the rendered values; larger user values are kept;
+/// - missing hardening/`TasksMax` lines are added to [Service];
+/// - everything else, including a removed `WantedBy`, is preserved.
+fn merge_unit(existing: &str, rendered: &str) -> String {
+    // Rendered managed values by key.
+    let mut rendered_kv: Vec<(String, String)> = Vec::new();
+    let mut section = "";
+    for line in rendered.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            section = t;
+            continue;
+        }
+        if section == "[Service]" {
+            if let Some((k, v)) = t.split_once('=') {
+                rendered_kv.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    let rendered_val = |key: &str| {
+        rendered_kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    };
+    // Memory floor: below this the dashboard+compose children OOM.
+    let memory_floor = |key: &str| -> Option<u64> {
+        match key {
+            "MemoryMax" => Some(512 * 1024 * 1024),
+            "MemoryHigh" => Some(128 * 1024 * 1024),
+            _ => None,
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let mut seen_service_keys: Vec<String> = Vec::new();
+    let mut service_end: Option<usize> = None; // insert index for missing keys
+    for line in existing.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if section == "[Service]" && service_end.is_none() {
+                service_end = Some(out.len());
+            }
+            section = t.to_string();
+            out.push(line.to_string());
+            continue;
+        }
+        if section == "[Service]" {
+            if let Some((k, v)) = t.split_once('=') {
+                let key = k.trim();
+                seen_service_keys.push(key.to_string());
+                match key {
+                    "ExecStart" => {
+                        if let Some(val) = rendered_val("ExecStart") {
+                            out.push(format!("ExecStart={val}"));
+                            continue;
+                        }
+                    }
+                    "Environment" if v.trim().starts_with("NYAMS_INSTALL_DIR=") => {
+                        if let Some(val) = rendered_val("Environment") {
+                            out.push(format!("Environment={val}"));
+                            continue;
+                        }
+                    }
+                    "MemoryMax" | "MemoryHigh" => {
+                        if let (Some(bytes), Some(floor)) =
+                            (parse_systemd_bytes(v), memory_floor(key))
+                        {
+                            if bytes < floor {
+                                if let Some(val) = rendered_val(key) {
+                                    out.push(format!("{key}={val}"));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    if section == "[Service]" && service_end.is_none() {
+        service_end = Some(out.len());
+    }
+    // Add missing managed [Service] keys (hardening, caps, ExecStart
+    // if the user deleted it) without touching anything present.
+    let mut missing: Vec<String> = Vec::new();
+    for (k, v) in &rendered_kv {
+        // Environment is multi-valued: the install pin counts as
+        // present only if some Environment= line carries it (handled
+        // above); other Environment= lines are the user's.
+        let present = if k == "Environment" {
+            existing.lines().any(|l| {
+                l.trim().starts_with("Environment=")
+                    && l.contains("NYAMS_INSTALL_DIR=")
+            })
+        } else {
+            seen_service_keys.iter().any(|seen| seen == k)
+        };
+        if !present {
+            missing.push(format!("{k}={v}"));
+        }
+    }
+    if !missing.is_empty() {
+        match service_end {
+            Some(idx) => {
+                for (i, line) in missing.into_iter().enumerate() {
+                    out.insert(idx + i, line);
+                }
+            }
+            // No [Service] section at all: append one.
+            None => {
+                out.push(String::new());
+                out.push("[Service]".to_string());
+                out.extend(missing);
+            }
+        }
+    }
+    let mut merged = out.join("\n");
+    merged.push('\n');
+    merged
+}
+
+/// Read a unit file with a byte cap (never slurp unbounded).
+fn read_unit_capped(path: &std::path::Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(64 * 1024 + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= 64 * 1024).then_some(text)
 }
 
 /// This binary's path, for ExecStart / detached spawn.
@@ -360,21 +529,33 @@ fn current_exe() -> Result<PathBuf, String> {
 }
 
 /// Atomic write (temp file in the same directory + rename), 0644.
+/// Temp is `O_EXCL` under a unique name: a pre-planted symlink at a
+/// predictable tmp path is never followed/truncated.
 fn write_unit(path: &PathBuf, content: &str) -> Result<(), String> {
     let dir = path.parent().ok_or_else(|| format!("bad unit path {}", path.display()))?;
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".{UNIT_NAME}.tmp{}", std::process::id()));
-    let write = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
-        fs::rename(&tmp, path)
-    })();
-    if write.is_err() {
-        let _ = fs::remove_file(&tmp);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{UNIT_NAME}.tmp{}-{seq}", std::process::id()));
+        let mut f = match OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
+        };
+        let write = (|| -> std::io::Result<()> {
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        if write.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return write.map_err(|e| format!("cannot write {}: {e}", path.display()));
     }
-    write.map_err(|e| format!("cannot write {}: {e}", path.display()))
+    Err(format!("cannot write {}: temp file name collision", path.display()))
 }
 
 fn have_systemctl() -> bool {
@@ -518,15 +699,32 @@ fn unit_active() -> bool {
     matches!(systemctl(&["is-active", UNIT_NAME]), Some((true, out)) if out.trim() == "active")
 }
 
-/// Spawn `<exe> dashboard --no-browser` detached (own process group,
-/// output appended to `<install_dir>/dashboard.log`, 0600).
-fn spawn_detached(app: &App) -> Result<(), String> {
-    let exe = current_exe()?;
-    fs::create_dir_all(&app.install_dir)
-        .map_err(|e| format!("cannot create {}: {e}", app.install_dir.display()))?;
-    let log_path = app.install_dir.join("dashboard.log");
+/// Detached dashboard log cap: rotate to `dashboard.log.1` (one
+/// generation kept) past this size instead of appending forever on
+/// a nearly-full disk.
+const DASHBOARD_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Open `<install_dir>/dashboard.log` for append: refuse symlinks,
+/// rotate first if oversize, and fchmod the open fd to 0600 so a
+/// pre-existing 0644 log is tightened (mode-at-creation alone left
+/// legacy logs world-readable; chmod-by-path would race a swap).
+fn open_dashboard_log(install_dir: &std::path::Path) -> Result<fs::File, String> {
+    open_dashboard_log_capped(install_dir, DASHBOARD_LOG_MAX_BYTES)
+}
+
+fn open_dashboard_log_capped(
+    install_dir: &std::path::Path,
+    max_bytes: u64,
+) -> Result<fs::File, String> {
+    let log_path = install_dir.join("dashboard.log");
     if fs::symlink_metadata(&log_path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err(format!("{} is a symlink; refusing to write through it", log_path.display()));
+    }
+    if fs::metadata(&log_path).map(|m| m.len() > max_bytes).unwrap_or(false) {
+        // One generation: rename over any previous .1 (rename
+        // replaces a symlink itself, never its target). Failure to
+        // rotate must not block bringing the dashboard up.
+        let _ = fs::rename(&log_path, install_dir.join("dashboard.log.1"));
     }
     let log = OpenOptions::new()
         .append(true)
@@ -534,6 +732,19 @@ fn spawn_detached(app: &App) -> Result<(), String> {
         .mode(0o600)
         .open(&log_path)
         .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
+    // Tighten a pre-existing log's mode via the fd we hold.
+    let _ = log.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(log)
+}
+
+/// Spawn `<exe> dashboard --no-browser` detached (own process group,
+/// output appended to `<install_dir>/dashboard.log`, 0600, rotated).
+fn spawn_detached(app: &App) -> Result<(), String> {
+    let exe = current_exe()?;
+    fs::create_dir_all(&app.install_dir)
+        .map_err(|e| format!("cannot create {}: {e}", app.install_dir.display()))?;
+    let log_path = app.install_dir.join("dashboard.log");
+    let log = open_dashboard_log(&app.install_dir)?;
     let log_err = log.try_clone().map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
     Command::new(&exe)
         .args(["dashboard", "--no-browser"])
@@ -752,8 +963,15 @@ pub fn enable(app: &App) -> Result<String, String> {
             unit.display()
         ));
     }
-    let content = render_unit(app, &exe.to_string_lossy())?;
-    if fs::read_to_string(&unit).map(|old| old != content).unwrap_or(true) {
+    let rendered = render_unit(app, &exe.to_string_lossy())?;
+    // Explicit enable still preserves user customisations in an
+    // existing unit (proxy env, Nice=, larger caps): heal managed
+    // fields via merge, never wholesale-clobber.
+    let content = match read_unit_capped(&unit) {
+        Some(existing) => merge_unit(&existing, &rendered),
+        None => rendered,
+    };
+    if read_unit_capped(&unit).as_deref() != Some(content.as_str()) {
         write_unit(&unit, &content)?;
     }
     set_flag(app, true)?;
@@ -911,15 +1129,32 @@ fn refresh_unit_if_stale(app: &App) -> bool {
         return false;
     }
     let Ok(exe) = current_exe() else { return false };
-    let Ok(content) = render_unit(app, &exe.to_string_lossy()) else { return false };
-    if fs::read_to_string(&unit).map(|old| old == content).unwrap_or(false) {
+    let Ok(rendered) = render_unit(app, &exe.to_string_lossy()) else { return false };
+    let Some(existing) = read_unit_capped(&unit) else { return false };
+    // Heal only known-stale managed fields; a unit the user edited
+    // (proxy Environment=, Nice=, larger MemoryMax, After=) is
+    // preserved byte-for-byte outside those fields, and a unit that
+    // needs no healing is not rewritten at all.
+    let merged = merge_unit(&existing, &rendered);
+    if merged == existing {
         return false;
     }
-    if write_unit(&unit, &content).is_err() {
+    if write_unit(&unit, &merged).is_err() {
         return false;
     }
     let _ = systemctl(&["daemon-reload"]);
     true
+}
+
+/// `systemctl --user is-enabled` state ("enabled", "disabled",
+/// "static", ...), `None` when systemctl cannot answer.
+fn unit_enabled_state() -> Option<String> {
+    match systemctl(&["is-enabled", UNIT_NAME]) {
+        Some((_, out)) if !out.trim().is_empty() => {
+            Some(out.lines().next().unwrap_or("").trim().to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Already-running probe first where the plan allows it, then the
@@ -979,12 +1214,24 @@ fn ensure_running(app: &App, state: FlagState) -> String {
     // (that would re-enable what the user turned off); a stale
     // detached dashboard is still restarted detached, so an upgrade
     // never leaves the old version serving for the session.
-    let mode = if state == FlagState::Enabled && unit_is_ours(app) && have_systemctl() {
+    // A unit the user explicitly `systemctl --user disable`d (flag
+    // still true in .env) stays disabled: do not heal-rewrite it,
+    // do not restart/start it into a bind fight with a detached
+    // dashboard that is already serving — bring this session's
+    // dashboard up detached instead. `autostart enable` re-enables.
+    let unit_disabled = state == FlagState::Enabled
+        && unit_is_ours(app)
+        && have_systemctl()
+        && unit_enabled_state().as_deref() == Some("disabled");
+    let mode = if state == FlagState::Enabled && unit_is_ours(app) && have_systemctl() && !unit_disabled {
         // Heal a stale unit file (e.g. old MemoryMax=64M that OOM-
         // killed the dashboard when compose children blew the cap):
-        // rewrite + daemon-reload, and restart so new limits apply
-        // even when the running dashboard version is current.
-        if refresh_unit_if_stale(app) {
+        // merge-heal + daemon-reload, and restart so new limits
+        // apply — but ONLY if the unit is actually active. Restarting
+        // an inactive unit would resurrect it against a detached
+        // current dashboard (bind fight / crash loop); when nothing
+        // is running, act_on_probe starts it normally below.
+        if refresh_unit_if_stale(app) && unit_active() {
             let _ = systemctl(&["restart", UNIT_NAME]);
         }
         DashboardMode::Systemd
@@ -1002,7 +1249,7 @@ fn ensure_running(app: &App, state: FlagState) -> String {
 
 /// Install dir pinned in the unit file, if a unit exists and pins one.
 fn unit_install_dir(unit: &std::path::Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(unit).ok()?;
+    let text = read_unit_capped(unit)?;
     for line in text.lines() {
         if let Some(v) = line.trim().strip_prefix("Environment=NYAMS_INSTALL_DIR=") {
             let v = v.trim().trim_matches('"');
@@ -1389,5 +1636,83 @@ mod tests {
         assert!(unit.contains("MemoryHigh=256M"), "{unit}");
         assert!(unit.contains("MemoryMax=2G"), "{unit}");
         assert!(!unit.contains("MemoryMax=64M"), "{unit}");
+        // Rendered unit carries the packaged hardening + TasksMax:
+        // it shadows the packaged unit, so it must not downgrade it.
+        for want in ["NoNewPrivileges=true", "PrivateTmp=true", "ProtectSystem=full", "TasksMax=512"] {
+            assert!(unit.contains(want), "missing {want}: {unit}");
+        }
+    }
+
+    #[test]
+    fn merge_unit_heals_stale_fields_and_preserves_customisations() {
+        let rendered = "[Unit]\nDescription=NYAMS dashboard\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart=/usr/bin/nyams dashboard --no-browser\nEnvironment=NYAMS_INSTALL_DIR=/home/u/.config/nyams\nRestart=on-failure\nRestartSec=2\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=full\nMemoryHigh=256M\nMemoryMax=2G\nMemorySwapMax=512M\nTasksMax=512\n\n[Install]\nWantedBy=default.target\n";
+        // Real-stack shape: hand-added proxy env, Nice, custom After,
+        // deliberately larger MemoryMax, stale 64M-era MemoryHigh,
+        // old ExecStart path, no hardening yet.
+        let existing = "[Unit]\nDescription=NYAMS dashboard\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/opt/old/nyams dashboard --no-browser\nEnvironment=http_proxy=http://127.0.0.1:7897\nEnvironment=no_proxy=127.0.0.1,localhost\nEnvironment=NYAMS_INSTALL_DIR=/old/install\nNice=5\nRestart=on-failure\nMemoryHigh=32M\nMemoryMax=4G\n\n[Install]\nWantedBy=default.target\n";
+        let merged = merge_unit(existing, rendered);
+        // Customisations preserved.
+        for want in [
+            "After=network-online.target",
+            "Environment=http_proxy=http://127.0.0.1:7897",
+            "Environment=no_proxy=127.0.0.1,localhost",
+            "Nice=5",
+            "MemoryMax=4G",
+        ] {
+            assert!(merged.contains(want), "lost {want}:\n{merged}");
+        }
+        // Known-stale fields healed.
+        for want in [
+            "ExecStart=/usr/bin/nyams dashboard --no-browser",
+            "Environment=NYAMS_INSTALL_DIR=/home/u/.config/nyams",
+            "MemoryHigh=256M",
+            "NoNewPrivileges=true",
+            "TasksMax=512",
+        ] {
+            assert!(merged.contains(want), "not healed {want}:\n{merged}");
+        }
+        assert!(!merged.contains("/opt/old/nyams"), "{merged}");
+        assert!(!merged.contains("/old/install"), "{merged}");
+        // Idempotent: merging the healed unit changes nothing, so
+        // refresh_unit_if_stale will not rewrite it every start.
+        assert_eq!(merge_unit(&merged, rendered), merged);
+        // A current rendered unit is untouched.
+        assert_eq!(merge_unit(rendered, rendered), rendered);
+        // 64M MemoryMax (the OOM era) is raised; infinity is kept.
+        let stale = existing.replace("MemoryMax=4G", "MemoryMax=64M");
+        assert!(merge_unit(&stale, rendered).contains("MemoryMax=2G"));
+        let inf = existing.replace("MemoryMax=4G", "MemoryMax=infinity");
+        assert!(merge_unit(&inf, rendered).contains("MemoryMax=infinity"));
+    }
+
+    #[test]
+    fn dashboard_log_rotates_and_mode_is_tightened() {
+        let dir = std::env::temp_dir().join(format!("nyams-log-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dashboard.log");
+        fs::write(&log, "x".repeat(2048)).unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        // Oversize -> rotated to .1, fresh log at 0600.
+        let f = open_dashboard_log_capped(&dir, 1024).unwrap();
+        drop(f);
+        assert_eq!(fs::metadata(dir.join("dashboard.log.1")).unwrap().len(), 2048);
+        assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        // Pre-existing small 0644 log: mode tightened in place, kept.
+        fs::write(&log, "hello").unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        let f = open_dashboard_log_capped(&dir, 1024).unwrap();
+        drop(f);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "hello");
+        assert_eq!(fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        // Symlinked log is refused, target untouched.
+        let victim = dir.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&victim, &log).unwrap();
+        assert!(open_dashboard_log_capped(&dir, 1024).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

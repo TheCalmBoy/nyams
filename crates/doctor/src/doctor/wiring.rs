@@ -2,9 +2,10 @@ use super::api::{
     authority, is_qbit_banned_body, qbit_conf_hints, qbit_login_verdict, qbit_target,
     QbitTarget, QBIT_BAN_FIX, QBIT_WEBUI_PORT,
 };
-use super::host::run_timeout;
 use super::{Ctx, Outcome, Section};
-use std::time::Duration;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const S: Section = Section::Wiring;
 
@@ -180,40 +181,53 @@ pub fn wiring_curl_args(app: &str, url: &str) -> Vec<String> {
     .collect()
 }
 
+/// Run the in-container curl probe, capturing stdout even when
+/// curl exits non-zero (connect failure prints `000` via `-w` and
+/// exits 7; discarding stdout on non-zero exit conflated that
+/// with podman-exec failure / missing curl / timeout, and every
+/// case was reported as "cannot reach qBittorrent"). `None` =
+/// the probe itself could not run or produced no output.
+fn run_wiring_probe(args: &[String], timeout: Duration) -> Option<String> {
+    let mut child = Command::new("podman")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let mut s = String::new();
+                child.stdout.take()?.read_to_string(&mut s).ok()?;
+                if s.trim().is_empty() {
+                    return None;
+                }
+                return Some(s);
+            }
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Reachability from inside each Arr container: proves network mode
 /// and host value together, the original user bug class. The target
 /// (host, port, scheme, urlBase) comes from config via
 /// [`qbit_target`], same derivation as reconcile: external qBit is
 /// probed at its configured address, never assumed local 8081.
+#[allow(clippy::too_many_lines)]
 pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
-    let rows = super::containers::parse_ps(&ctx.ps_snapshot);
-    let running: Vec<_> = [
-        ("sonarr", "SONARR_ENABLED", true, "SONARR_MODE"),
-        ("radarr", "RADARR_ENABLED", true, "RADARR_MODE"),
-        ("lidarr", "LIDARR_ENABLED", false, "LIDARR_MODE"),
-    ]
-    .iter()
-    .filter(|(_, enabled_env, default, mode_env)| {
-        ctx.enabled(enabled_env, *default)
-            && matches!(
-                ctx.get(mode_env).map(|m| m.trim().to_ascii_lowercase()).as_deref(),
-                None | Some("" | "local")
-            )
-    })
-    .map(|(app, ..)| app)
-        .filter_map(|app| {
-            rows.iter()
-                .find(|r| r.name.as_str() == *app && r.state.eq_ignore_ascii_case("running"))
-                .map(|row| (*app, row))
-        })
-        .collect();
-    if running.is_empty() {
-        return vec![Outcome::skip(
-            "wiring.arr_qbit",
-            S,
-            "no running Arr containers to probe from",
-        )];
-    }
+    // qBit target first: disabled/misconfigured qBit is the skip
+    // reason even when no Arr container is running (the old order
+    // reported "no running Arr containers" for a disabled qBit).
     let target = match qbit_target(ctx) {
         Ok(None) => {
             return vec![Outcome::skip(
@@ -232,6 +246,61 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
             )]
         }
     };
+    let rows = super::containers::parse_ps(&ctx.ps_snapshot);
+    let apps = [
+        ("sonarr", "SONARR_ENABLED", true, "SONARR_MODE"),
+        ("radarr", "RADARR_ENABLED", true, "RADARR_MODE"),
+        ("lidarr", "LIDARR_ENABLED", false, "LIDARR_MODE"),
+    ];
+    // External Arr apps have no local container to probe from;
+    // say so per app instead of silently omitting their wiring.
+    let mut out: Vec<Outcome> = apps
+        .iter()
+        .filter(|(_, enabled_env, default, mode_env)| {
+            ctx.enabled(enabled_env, *default)
+                && matches!(
+                    ctx.get(mode_env).map(|m| m.trim().to_ascii_lowercase()).as_deref(),
+                    Some("external")
+                )
+        })
+        .map(|(app, ..)| {
+            Outcome::skip(
+                format!("wiring.{app}_qbit"),
+                S,
+                format!(
+                    "{app} is external; Arr->qBittorrent wiring not probed \
+                     (no local {app} container to probe from)"
+                ),
+            )
+        })
+        .collect();
+    // This install's containers by compose container_name, never
+    // a bare-name foreign container (prefixed installs probed
+    // from the wrong container, or none).
+    let running: Vec<_> = apps
+        .iter()
+        .filter(|(_, enabled_env, default, mode_env)| {
+            ctx.enabled(enabled_env, *default)
+                && matches!(
+                    ctx.get(mode_env).map(|m| m.trim().to_ascii_lowercase()).as_deref(),
+                    None | Some("" | "local")
+                )
+        })
+        .map(|(app, ..)| app)
+        .filter_map(|app| {
+            super::containers::find_container(ctx, &rows, app)
+                .filter(|row| row.state.eq_ignore_ascii_case("running"))
+                .map(|row| (*app, row))
+        })
+        .collect();
+    if running.is_empty() {
+        out.push(Outcome::skip(
+            "wiring.arr_qbit",
+            S,
+            "no running Arr containers to probe from",
+        ));
+        return out;
+    }
     let scheme = if target.use_ssl { "https" } else { "http" };
     // api.qbit's verified-login verdict for this same target
     // (run_all sequences api.qbit first and hands it over): a
@@ -246,18 +315,16 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
     } else {
         None
     };
-    running
-        .iter()
-        .map(|(app, row)| {
+    out.extend(running.iter().map(|(app, row)| {
             let host = qbit_host_for_arr(&target, &row.network);
             let url = format!(
                 "{scheme}://{}{}",
                 authority(&host, target.port),
                 target.version_path()
             );
-            let args = wiring_curl_args(app, &url);
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let raw = run_timeout("podman", &arg_refs, Duration::from_secs(5));
+            // Exec into this install's actual container name.
+            let args = wiring_curl_args(&row.name, &url);
+            let raw = run_wiring_probe(&args, Duration::from_secs(5));
             // Body, then the code on its own last line. curl prints
             // 000 when it never got an HTTP answer.
             let parsed = raw.as_deref().and_then(|text| {
@@ -269,8 +336,27 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
                     Some((code, body.trim()))
                 }
             });
-            let mut outcome =
-                wiring_outcome_body_verified(app, &host, target.port, parsed, login_verified);
+            // No output at all = the probe itself could not run
+            // (podman exec failed, curl missing in the container,
+            // timeout): wiring is unverified, which is a different
+            // finding from "cannot reach qBittorrent" (curl 000).
+            let mut outcome = if raw.is_none() {
+                Outcome::fail(
+                    format!("wiring.{app}_qbit"),
+                    S,
+                    format!(
+                        "{app} wiring probe could not run (podman exec into {} \
+                         produced no output: exec failure, curl missing in the \
+                         container, or timeout); Arr->qBittorrent reachability \
+                         unverified",
+                        row.name
+                    ),
+                    "check podman exec works and curl exists in the Arr container, \
+                     then re-run nyams doctor",
+                )
+            } else {
+                wiring_outcome_body_verified(app, &host, target.port, parsed, login_verified)
+            };
             if outcome.status != super::Status::Pass {
                 if let Some(conf) = &conf {
                     let auth = matches!(parsed, Some(("401" | "403", _)));
@@ -287,6 +373,6 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
                 }
             }
             outcome
-        })
-        .collect()
+        }));
+    out
 }

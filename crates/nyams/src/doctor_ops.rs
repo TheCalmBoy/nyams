@@ -56,15 +56,21 @@ pub fn outcomes(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
     doctor::run_all(&ctx, &doctor::registry())
 }
 
-/// `nyams doctor [--json] [--fix]`. Exit 1 iff any FAIL (WARN passes).
-/// `--fix` applies only the two deterministic fixes — disable
-/// Watchtower in config + save, regenerate compose from config —
-/// then re-runs every check against the new on-disk state. It never
-/// restarts containers, edits service config, or touches credentials;
-/// anything else stays a reported fix for the user to run.
+/// `nyams doctor [--json] [--fix]`. Exit 1 iff any FAIL (WARN passes)
+/// or a `--fix` repair itself failed. `--fix` applies only the two
+/// deterministic fixes — disable legacy Watchtower in `.env` + save,
+/// regenerate compose from config — then re-runs every check against
+/// the new on-disk state. Watchtower is removed, not opt-in:
+/// `WATCHTOWER_ENABLED`/`WATCHTOWER_OPT_IN` in `.env` never bring it
+/// back, and `--fix` clears both. It never restarts containers,
+/// edits service config, or touches credentials; anything else stays
+/// a reported fix for the user to run.
 pub fn doctor(app: &App, json: bool, fix: bool) -> i32 {
+    let mut fix_failed = false;
     if fix {
-        for note in apply_fixes(app) {
+        let (notes, failed) = apply_fixes(app);
+        fix_failed = failed;
+        for note in notes {
             // Fix notes must not corrupt --json stdout.
             if json {
                 eprintln!("doctor --fix: {note}");
@@ -79,31 +85,102 @@ pub fn doctor(app: &App, json: bool, fix: bool) -> i32 {
     } else {
         print!("{}", doctor::render::render_text(&out, false));
     }
-    doctor::exit_code(&out)
+    doctor_exit(doctor::exit_code(&out), fix_failed)
 }
 
-fn apply_fixes(app: &App) -> Vec<String> {
+/// A failed repair is a failed command even when the checks that
+/// happen to run afterwards pass (e.g. compose could not be written
+/// but the stale compose on disk still passes its checks).
+fn doctor_exit(checks_code: i32, fix_failed: bool) -> i32 {
+    if fix_failed && checks_code == 0 {
+        1
+    } else {
+        checks_code
+    }
+}
+
+/// Last-wins truthiness of `key` in raw `.env` text, mirroring the
+/// config parser's bool cast and duplicate handling. Doctor --fix
+/// must look at the file, not only in-memory config: config load
+/// already migrates a legacy `WATCHTOWER_ENABLED=true` (no opt-in)
+/// to false in memory, so checking `cfg.watchtower_enabled` alone
+/// left the file saying `true` forever and doctor kept failing it.
+fn env_flag_true(env_raw: &str, key: &str) -> bool {
+    let mut value = false;
+    for line in env_raw.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        // The config grammar allows a leading `export `.
+        let line = match line.strip_prefix("export") {
+            Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+            _ => line,
+        };
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(raw) = rest.trim_start().strip_prefix('=') {
+                let raw = raw.trim();
+                // Quoted value, or first token (an unquoted inline
+                // comment may follow: `true # legacy`).
+                let raw = if let Some(quoted) = raw
+                    .strip_prefix('"')
+                    .and_then(|r| r.split('"').next())
+                    .or_else(|| raw.strip_prefix('\'').and_then(|r| r.split('\'').next()))
+                {
+                    quoted
+                } else {
+                    raw.split_whitespace().next().unwrap_or("")
+                };
+                value = matches!(
+                    raw.to_ascii_lowercase().as_str(),
+                    "true" | "on" | "yes" | "1"
+                );
+            }
+        }
+    }
+    value
+}
+
+/// Apply the deterministic fixes; returns (notes, any_fix_failed).
+fn apply_fixes(app: &App) -> (Vec<String>, bool) {
     let mut notes = Vec::new();
+    let mut failed = false;
     if !app.env_path.exists() {
         notes.push(format!(
             "no .env at {}; run nyams install first, nothing fixed",
             app.env_path.display()
         ));
-        return notes;
+        return (notes, true);
     }
 
-    // Fix 1: Watchtower off in config + save. Only rewrite .env when
-    // it was actually on; an already-off config is left byte-identical.
+    // Fix 1: legacy Watchtower off in .env + save. Watchtower is
+    // removed, so both the enable flag and the old opt-in marker are
+    // cleared whenever either is true on disk (or in memory). Only
+    // rewrite .env when one was actually on; an already-off config
+    // is left byte-identical.
     let mut cfg = app.cfg.clone();
-    if cfg.watchtower_enabled {
+    let env_raw = std::fs::read_to_string(&app.env_path).unwrap_or_default();
+    if cfg.watchtower_enabled
+        || cfg.watchtower_opt_in
+        || env_flag_true(&env_raw, "WATCHTOWER_ENABLED")
+        || env_flag_true(&env_raw, "WATCHTOWER_OPT_IN")
+    {
         cfg.watchtower_enabled = false;
+        cfg.watchtower_opt_in = false;
         match cfg.save(&app.env_path) {
             Ok(_) => notes.push(
-                "disabled Watchtower (WATCHTOWER_ENABLED=false) in .env; \
-                 run nyams restart to apply (recreates containers without it)"
+                "disabled legacy Watchtower (WATCHTOWER_ENABLED=false, \
+                 WATCHTOWER_OPT_IN=false) in .env; it is removed, not \
+                 opt-in — run nyams restart to remove its container, \
+                 and nyams update for image updates"
                     .to_string(),
             ),
-            Err(e) => notes.push(format!("could not save .env with Watchtower disabled: {e}")),
+            Err(e) => {
+                failed = true;
+                notes.push(format!(
+                    "could not save .env with Watchtower disabled: {e}"
+                ));
+            }
         }
     }
 
@@ -126,14 +203,141 @@ fn apply_fixes(app: &App) -> Vec<String> {
                     app.compose_path().display()
                 )),
                 Ok(false) => notes.push("compose already up to date".to_string()),
-                Err(e) => notes.push(format!(
-                    "could not write {}: {e}",
-                    app.compose_path().display()
-                )),
+                Err(e) => {
+                    failed = true;
+                    notes.push(format!(
+                        "could not write {}: {e}",
+                        app.compose_path().display()
+                    ));
+                }
             }
         }
-        Err(e) => notes.push(format!("compose not regenerated: {e}")),
+        Err(e) => {
+            failed = true;
+            notes.push(format!("compose not regenerated: {e}"));
+        }
     }
-    notes
+    (notes, failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp_app(tag: &str) -> (App, PathBuf) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nyams-doctor-ops-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = nyams_config::DefaultsCtx {
+            home: dir.clone(),
+            uid: 1000,
+            gid: 1000,
+            tz: "Asia/Tehran".into(),
+        };
+        let mut cfg = nyams_config::Config::defaults(&ctx);
+        cfg.media_directory = dir.join("media");
+        cfg.install_directory = dir.clone();
+        let app = App {
+            env_path: dir.join(".env"),
+            podman: nyams_podman::Podman::for_install(dir.clone()),
+            cfg,
+            install_dir: dir.clone(),
+        };
+        (app, dir)
+    }
+
+    #[test]
+    fn env_flag_true_last_wins_and_ignores_comments() {
+        assert!(env_flag_true("WATCHTOWER_ENABLED=true\n", "WATCHTOWER_ENABLED"));
+        assert!(env_flag_true(
+            "WATCHTOWER_ENABLED=\"yes\"\n",
+            "WATCHTOWER_ENABLED"
+        ));
+        assert!(!env_flag_true(
+            "WATCHTOWER_ENABLED=true\nWATCHTOWER_ENABLED=false\n",
+            "WATCHTOWER_ENABLED"
+        ));
+        assert!(!env_flag_true(
+            "# WATCHTOWER_ENABLED=true\nWATCHTOWER_OPT_IN=true\n",
+            "WATCHTOWER_ENABLED"
+        ));
+        assert!(env_flag_true(
+            "export WATCHTOWER_ENABLED=true\n",
+            "WATCHTOWER_ENABLED"
+        ));
+        assert!(env_flag_true(
+            "WATCHTOWER_ENABLED=true # legacy\n",
+            "WATCHTOWER_ENABLED"
+        ));
+        // A longer key sharing the prefix is not this key.
+        assert!(!env_flag_true(
+            "WATCHTOWER_ENABLED_EXTRA=true\n",
+            "WATCHTOWER_ENABLED"
+        ));
+    }
+
+    #[test]
+    fn fix_clears_watchtower_flags_still_true_on_disk() {
+        // Config load migrates legacy true -> false in memory; the
+        // file still says true + opt-in. --fix must persist both
+        // false (Watchtower is removed, not opt-in), not skip the
+        // save because in-memory cfg already looks off.
+        let (app, dir) = tmp_app("watchtower-disk");
+        assert!(!app.cfg.watchtower_enabled && !app.cfg.watchtower_opt_in);
+        std::fs::write(
+            dir.join(".env"),
+            "WATCHTOWER_ENABLED=true\nWATCHTOWER_OPT_IN=true\n",
+        )
+        .unwrap();
+        let (notes, failed) = apply_fixes(&app);
+        assert!(!failed, "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("removed, not opt-in")),
+            "{notes:?}"
+        );
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        assert!(env.contains("WATCHTOWER_ENABLED=\"false\""), "{env}");
+        assert!(env.contains("WATCHTOWER_OPT_IN=\"false\""), "{env}");
+        assert!(!env_flag_true(&env, "WATCHTOWER_ENABLED"));
+        assert!(!env_flag_true(&env, "WATCHTOWER_OPT_IN"));
+        // Compose regenerated without Watchtower.
+        let compose = std::fs::read_to_string(dir.join("podman-compose.yml")).unwrap();
+        assert!(!compose.contains("watchtower"), "{compose}");
+    }
+
+    #[test]
+    fn fix_failure_is_reported_and_forces_exit_1() {
+        assert_eq!(doctor_exit(0, false), 0);
+        assert_eq!(doctor_exit(0, true), 1);
+        assert_eq!(doctor_exit(1, false), 1);
+        assert_eq!(doctor_exit(1, true), 1);
+
+        // No .env: nothing fixed is a failed fix, not a quiet pass.
+        let (app, _dir) = tmp_app("no-env");
+        let (notes, failed) = apply_fixes(&app);
+        assert!(failed, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("nothing fixed")), "{notes:?}");
+
+        // Compose path is a directory: the write fails and --fix
+        // must say so via the failure flag (exit 1), even if the
+        // checks afterwards would pass on the stale state.
+        let (app, dir) = tmp_app("compose-dir");
+        std::fs::write(dir.join(".env"), "WATCHTOWER_ENABLED=false\n").unwrap();
+        std::fs::create_dir_all(dir.join("podman-compose.yml")).unwrap();
+        let (notes, failed) = apply_fixes(&app);
+        assert!(failed, "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("could not write")),
+            "{notes:?}"
+        );
+    }
 }
 

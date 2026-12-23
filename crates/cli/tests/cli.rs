@@ -244,3 +244,136 @@ fn completions_cover_flags() {
     assert!(zsh.contains("--json"), "{zsh}");
     assert!(zsh.contains("--tail"), "{zsh}");
 }
+
+#[test]
+fn watchtower_legacy_name_validates_for_migration() {
+    // Watchtower is removed and absent from generated compose, but
+    // naming it must reach dispatch (migrate/remove/reject with the
+    // right exit code), not die as an unknown service (exit 2).
+    let known = vec!["sonarr".to_string(), "radarr".to_string()];
+    for args in [
+        vec!["start", "watchtower"],
+        vec!["stop", "watchtower"],
+        vec!["restart", "watchtower"],
+        vec!["recycle", "watchtower"],
+        vec!["status", "watchtower"],
+        vec!["update", "watchtower"],
+        vec!["logs", "watchtower"],
+        vec!["start", "sonarr", "watchtower"],
+    ] {
+        assert!(
+            validate_services(&p(&args).unwrap(), &known).is_ok(),
+            "{args:?}"
+        );
+    }
+    // A typo beside it is still rejected.
+    assert!(validate_services(&p(&["start", "watchtower", "sonar"]).unwrap(), &known).is_err());
+}
+
+#[test]
+fn help_as_last_argument_and_empty_positionals() {
+    // Help after other arguments is help, not "unknown option".
+    for args in [
+        vec!["dashboard", "--port", "8765", "--help"],
+        vec!["dashboard", "--no-browser", "-h"],
+        vec!["logs", "sonarr", "--help"],
+        vec!["backup", "--list", "--help"],
+        vec!["doctor", "--json", "--help"],
+    ] {
+        assert!(
+            matches!(p(&args).unwrap(), Command::Help { .. }),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        p(&["dashboard", "--port", "8765", "--help"]).unwrap(),
+        Command::Help { topic: Some("dashboard".into()) }
+    );
+    // After `--`, --help is a positional name, not a flag.
+    assert_eq!(
+        p(&["logs", "--", "--help"]).unwrap(),
+        Command::Logs { service: "--help".into(), follow: true, tail: None }
+    );
+    // Empty positionals are usage errors, not podman/runtime errors.
+    for args in [
+        vec!["start", ""],
+        vec!["status", "sonarr", ""],
+        vec!["logs", ""],
+        vec!["backup", ""],
+        vec!["backup", "--verify", ""],
+        vec!["backup", "--verify="],
+        vec!["restore", ""],
+    ] {
+        assert!(p(&args).is_err(), "{args:?}");
+    }
+    // Duplicate services collapse to one, order preserved.
+    assert_eq!(
+        p(&["restart", "sonarr", "radarr", "sonarr"]).unwrap(),
+        Command::Restart { services: vec!["sonarr".into(), "radarr".into()] }
+    );
+}
+
+#[test]
+fn help_text_matches_removed_watchtower_and_install_dir() {
+    let main = help_text(None);
+    // Install-dir resolution is documented once, for every command.
+    assert!(main.contains("NYAMS_INSTALL_DIR"), "{main}");
+    assert!(main.contains("INSTALL_DIRECTORY"), "{main}");
+    assert!(main.contains("never redirects"), "{main}");
+    // Watchtower: removed, not opt-in, update replaces it.
+    assert!(main.contains("Watchtower is removed, not opt-in"), "{main}");
+    assert!(main.contains("nyams update"), "{main}");
+    for topic in COMMAND_NAMES {
+        let text = help_text(Some(topic));
+        assert!(
+            !text.contains("label-scoped") && !text.contains("leave it off"),
+            "help {topic} still describes opt-in Watchtower: {text}"
+        );
+    }
+    assert!(help_text(Some("doctor")).contains("removed, not opt-in"));
+    assert!(help_text(Some("update")).contains("replaces Watchtower"));
+    assert!(help_text(Some("start")).contains("never started"));
+    // Exit-code claims per command, not one generic blob: stop and
+    // status must not claim the start/restart reconcile exit, and
+    // status/update name their own exit-1 conditions.
+    assert!(!help_text(Some("stop")).contains("auto-reconcile failed"));
+    assert!(!help_text(Some("status")).contains("auto-reconcile failed"));
+    assert!(help_text(Some("status")).contains("exit 1"));
+    assert!(help_text(Some("update")).contains("health gate"));
+    assert!(help_text(Some("recycle")).contains("whole project"));
+    // completions is a listed command, not only an example.
+    assert!(main.contains("completions    Print"), "{main}");
+    assert!(main.contains("Exit codes: 0"), "{main}");
+}
+
+#[test]
+fn completions_cover_short_flags_and_zsh_logs() {
+    let fish = completion_script(Shell::Fish);
+    assert!(fish.contains("-s y -l yes"), "{fish}");
+    assert!(fish.contains("-s f -l follow"), "{fish}");
+    let bash = completion_script(Shell::Bash);
+    assert!(bash.contains("--yes -y") || bash.contains("-y"), "{bash}");
+    let zsh = completion_script(Shell::Zsh);
+    // zsh logs branch must not be shadowed by the service case:
+    // the logs case comes first and offers flags + services.
+    let logs_at = zsh.find("logs)").expect("zsh logs case");
+    let service_at = zsh.find("start|stop|").expect("zsh service case");
+    assert!(logs_at < service_at, "{zsh}");
+    assert!(zsh.contains("-y[skip confirmation]"), "{zsh}");
+}
+
+#[test]
+fn readme_matches_removed_watchtower_and_install_dir() {
+    let readme = include_str!("../../../README.md");
+    assert!(readme.contains("Watchtower is removed"), "{readme:.200}");
+    assert!(readme.contains("NYAMS_INSTALL_DIR"), "{readme:.200}");
+    for stale in [
+        "Watchtower is label-scoped",
+        "Container updates:** Watchtower",
+        "Watchtower (if you enable it)",
+        "leave Watchtower off",
+        "The Watchtower service connects",
+    ] {
+        assert!(!readme.contains(stale), "README still says: {stale}");
+    }
+}

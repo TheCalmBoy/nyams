@@ -59,8 +59,8 @@
 //! keeps exactly one authoritative copy per side and syncs them.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use nyams_config::Mode;
@@ -130,7 +130,24 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
         notes.append(&mut n);
     }
     if cfg.qbittorrent_enabled && cfg.qbittorrent_mode == Mode::Local {
-        let (pw, pw_changed, mut n) = provision_qbittorrent(app, &cfg)?;
+        // Persist-before-seed hook: a generated qBit password must
+        // reach .env BEFORE its hash is seeded into qBittorrent.conf.
+        // The hash is one-way; seeding first and failing the final
+        // .env save loses the plaintext and locks the user out.
+        let mut persist_cfg = cfg.clone();
+        let mut persist = |password: &str| -> Result<(), String> {
+            persist_cfg.qbittorrent_password = password.to_string();
+            let _ = fs::create_dir_all(&app.install_dir);
+            persist_cfg.save(&app.env_path).map(|_| ()).map_err(|e| {
+                format!(
+                    "cannot save QBITTORRENT_PASSWORD to {} before seeding \
+                     qBittorrent.conf: {}; nothing was seeded",
+                    app.env_path.display(),
+                    e.to_string().trim()
+                )
+            })
+        };
+        let (pw, pw_changed, mut n) = provision_qbittorrent(app, &cfg, &mut persist)?;
         if pw_changed {
             cfg.qbittorrent_password = pw;
             changed = true;
@@ -172,12 +189,121 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
     ))
 }
 
+/// Largest existing service config provision will read. These files
+/// live in container-writable dirs; a multi-GB replacement (or a
+/// FIFO, which would block a plain read forever) must not OOM/hang
+/// every `nyams start`.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+/// Read an existing service config, distinguishing ABSENT from
+/// BROKEN. `Ok(None)` means genuinely not there (first boot: seed
+/// it). Anything else — unreadable/container-owned, invalid UTF-8,
+/// a directory, a symlink, a FIFO, oversize — is a loud error:
+/// treating it as absent mints a divergent secret into `.env` that
+/// the container will never use, silently breaking every reconcile
+/// (the legacy-ownership upgrade shape). Generate nothing, save
+/// nothing, name the file and the fix.
+fn read_existing_config(path: &Path, what: &str) -> Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot stat {what} {}: {e}; refusing to provision over it \
+                 (fix its ownership/permissions, then re-run nyams start)",
+                path.display()
+            ))
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{what} {} exists but is not a regular file (symlink/directory/FIFO?); \
+             refusing to provision over it — replace it with the real config file \
+             or remove it, then re-run nyams start. Nothing was generated or saved.",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{what} {} is {} bytes (limit {MAX_CONFIG_BYTES}); refusing to read it. \
+             Nothing was generated or saved.",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| {
+            format!(
+                "cannot read {what} {}: {e}; it exists, so generating a replacement \
+                 secret would diverge from the container's. Fix its \
+                 ownership/permissions (container-owned from a legacy/rootful \
+                 install?), then re-run nyams start. Nothing was generated or saved.",
+                path.display()
+            )
+        })?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{what} {} exceeds {MAX_CONFIG_BYTES} bytes; refusing to read it",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        format!(
+            "{what} {} is not valid UTF-8; refusing to provision over it. \
+             Nothing was generated or saved.",
+            path.display()
+        )
+    })
+}
+
+/// An adopted key is container-written data entering `.env`: reject
+/// values that would poison every later save (whitespace/control)
+/// or bloat it, instead of adopting verbatim.
+fn validate_adopted_key(key: &str, what: &str, path: &Path) -> Result<(), String> {
+    if key.is_empty()
+        || key.len() > 512
+        || key.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "{what} in {} contains an implausible API key (empty, oversize, or \
+             whitespace/control characters); refusing to adopt it into .env. \
+             Fix or rotate the key in the service, then re-run nyams start.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Write `content` to `path` only if it does not exist (create_new:
 /// an existing file — including one a container just created — is
-/// never overwritten). Returns true when seeded.
-fn seed_if_absent(path: &Path, content: &str) -> Result<bool, String> {
+/// never overwritten). Returns true when seeded. Refuses when any
+/// component between `root` (the install dir) and `path` is a
+/// symlink: a planted `config/sonarr -> ~/Documents` must not
+/// receive seeded secrets.
+fn seed_if_absent(root: &Path, path: &Path, content: &str) -> Result<bool, String> {
     if path.exists() || fs::symlink_metadata(path).is_ok() {
         return Ok(false);
+    }
+    if let Ok(rel) = path.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for component in rel.components() {
+            cur.push(component);
+            if cur == path {
+                break;
+            }
+            if fs::symlink_metadata(&cur)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "refusing to seed {}: {} is a symlink",
+                    path.display(),
+                    cur.display()
+                ));
+            }
+        }
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -219,8 +345,11 @@ fn provision_servarr(
         .join("config")
         .join(service)
         .join("config.xml");
-    let existing_xml = fs::read_to_string(&config_xml).ok();
+    let existing_xml = read_existing_config(&config_xml, &format!("{service} config.xml"))?;
     let file_key = existing_xml.as_deref().and_then(servarr_key_from_xml);
+    if let Some(file_key) = &file_key {
+        validate_adopted_key(file_key, &format!("{service} API key"), &config_xml)?;
+    }
     let mut notes = Vec::new();
     let mut key = current_key.trim().to_string();
     let mut changed = false;
@@ -253,6 +382,13 @@ fn provision_servarr(
         changed = true;
         notes.push(format!("Generated {env_name} in .env (was empty)."));
     }
+    if existing_xml.is_some() && file_key.is_none() {
+        notes.push(format!(
+            "warning: {service} config.xml exists but has no <ApiKey>; the .env \
+             key will not match until {service} writes one and a later nyams \
+             start adopts it (existing config.xml is never overwritten)"
+        ));
+    }
     if existing_xml.is_none() {
         // First boot has not happened (or config was wiped): seed the
         // exact file Servarr would create, with our key, so the
@@ -271,7 +407,7 @@ fn provision_servarr(
             port + 1000,
             capitalize(service),
         );
-        if seed_if_absent(&config_xml, &xml)? {
+        if seed_if_absent(&app.install_dir, &config_xml, &xml)? {
             notes.push(format!(
                 "Pre-seeded {service} config.xml with its API key (first install)."
             ));
@@ -315,8 +451,11 @@ fn provision_bazarr(
     let config_yaml = app
         .install_dir
         .join("config/bazarr/config/config.yaml");
-    let existing = fs::read_to_string(&config_yaml).ok();
+    let existing = read_existing_config(&config_yaml, "bazarr config.yaml")?;
     let file_key = existing.as_deref().and_then(bazarr_key_from_yaml);
+    if let Some(file_key) = &file_key {
+        validate_adopted_key(file_key, "bazarr API key", &config_yaml)?;
+    }
     let mut notes = Vec::new();
     let mut key = cfg.bazarr_api_key.trim().to_string();
     let mut changed = false;
@@ -344,6 +483,14 @@ fn provision_bazarr(
         changed = true;
         notes.push("Generated BAZARR_API_KEY in .env (was empty).".to_string());
     }
+    if existing.is_some() && !existing.as_deref().is_some_and(|y| bazarr_key_from_yaml(y).is_some()) {
+        notes.push(
+            "warning: bazarr config.yaml exists but has no auth apikey; the .env \
+             key will not match until bazarr writes one and a later nyams start \
+             adopts it (existing config.yaml is never overwritten)"
+                .to_string(),
+        );
+    }
     if existing.is_none() {
         // Best-effort minimal seed (legacy init script sed-ed these
         // same fields into the generated file): auth key + Sonarr/
@@ -356,7 +503,7 @@ fn provision_bazarr(
             cfg.sonarr_api_key.trim(),
             cfg.radarr_api_key.trim(),
         );
-        if seed_if_absent(&config_yaml, &yaml)? {
+        if seed_if_absent(&app.install_dir, &config_yaml, &yaml)? {
             notes.push(
                 "Pre-seeded bazarr config.yaml with its API key (first install).".to_string(),
             );
@@ -385,8 +532,11 @@ fn provision_sabnzbd(
     current_key: &str,
 ) -> Result<(String, bool, Vec<String>), String> {
     let ini_path = app.install_dir.join("config/sabnzbd/sabnzbd.ini");
-    let existing = fs::read_to_string(&ini_path).ok();
+    let existing = read_existing_config(&ini_path, "sabnzbd.ini")?;
     let file_key = existing.as_deref().and_then(sabnzbd_key_from_ini);
+    if let Some(file_key) = &file_key {
+        validate_adopted_key(file_key, "sabnzbd API key", &ini_path)?;
+    }
     let mut notes = Vec::new();
     let mut key = current_key.trim().to_string();
     let mut changed = false;
@@ -414,9 +564,17 @@ fn provision_sabnzbd(
         changed = true;
         notes.push("Generated SABNZBD_API_KEY in .env (was empty).".to_string());
     }
+    if existing.is_some() && !existing.as_deref().is_some_and(|i| sabnzbd_key_from_ini(i).is_some()) {
+        notes.push(
+            "warning: sabnzbd.ini exists but has no api_key; the .env key will \
+             not match until sabnzbd writes one and a later nyams start adopts \
+             it (existing sabnzbd.ini is never overwritten)"
+                .to_string(),
+        );
+    }
     if existing.is_none() {
         let ini = format!("[misc]\napi_key = {key}\nhost = 0.0.0.0\nport = 8080\n");
-        if seed_if_absent(&ini_path, &ini)? {
+        if seed_if_absent(&app.install_dir, &ini_path, &ini)? {
             notes.push(
                 "Pre-seeded sabnzbd.ini with its API key (first install).".to_string(),
             );
@@ -425,17 +583,31 @@ fn provision_sabnzbd(
     Ok((key, changed, notes))
 }
 
+/// A stored WebUI password hash: an uncommented
+/// `WebUI\Password_PBKDF2=<non-empty>` line. A commented-out line
+/// is not a stored password (substring search got this wrong and
+/// left the temporary-password state in place forever).
+fn qbit_has_stored_hash(conf: &str) -> bool {
+    conf.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#')
+            && !line.starts_with(';')
+            && line
+                .strip_prefix("WebUI\\Password_PBKDF2=")
+                .is_some_and(|v| !v.trim().trim_matches('"').is_empty())
+    })
+}
+
 fn provision_qbittorrent(
     app: &App,
     cfg: &nyams_config::Config,
+    persist: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<(String, bool, Vec<String>), String> {
     let conf_path = app
         .install_dir
         .join("config/qbittorrent/qBittorrent/qBittorrent.conf");
-    let existing = fs::read_to_string(&conf_path).ok();
-    let has_hash = existing
-        .as_deref()
-        .is_some_and(|c| c.contains("WebUI\\Password_PBKDF2="));
+    let existing = read_existing_config(&conf_path, "qBittorrent.conf")?;
+    let has_hash = existing.as_deref().is_some_and(qbit_has_stored_hash);
     let mut notes = Vec::new();
     let mut password = cfg.qbittorrent_password.clone();
     let mut changed = false;
@@ -482,6 +654,11 @@ fn provision_qbittorrent(
         }
     }
 
+    if changed {
+        // .env first, hash second (see caller): if this save fails,
+        // nothing is seeded and the next run retries cleanly.
+        persist(&password)?;
+    }
     let hash = qbit_password_hash(&password)?;
     match &existing {
         None => {
@@ -491,7 +668,7 @@ fn provision_qbittorrent(
                  WebUI\\AuthSubnetWhitelistEnabled=false\n\
                  WebUI\\AuthSubnetWhitelist=\n"
             );
-            if seed_if_absent(&conf_path, &conf)? {
+            if seed_if_absent(&app.install_dir, &conf_path, &conf)? {
                 notes.push(
                     "Pre-seeded qBittorrent.conf with the WebUI password hash \
                      (first install; no temporary password)."
@@ -519,16 +696,71 @@ fn provision_qbittorrent(
             // Same-directory temp + rename; conf may be container-owned
             // on rootful installs, in which case this errors loudly
             // instead of silently leaving the temp password in place.
-            let tmp = conf_path.with_extension("conf.nyams-tmp");
-            fs::write(&tmp, &updated)
-                .and_then(|()| fs::rename(&tmp, &conf_path))
-                .map_err(|e| {
-                    format!(
-                        "cannot insert WebUI password hash into {}: {e}; set the \
-                         qBittorrent password manually to QBITTORRENT_PASSWORD from .env",
-                        conf_path.display()
-                    )
-                })?;
+            // Temp is O_EXCL 0600 with an unpredictable-enough name:
+            // a planted symlink at a predictable tmp path must not be
+            // followed/truncated. Mode never widens past 0600 (the
+            // file now holds a password hash).
+            let mode = fs::metadata(&conf_path)
+                .map(|m| m.mode() & 0o600)
+                .unwrap_or(0o600);
+            let mode = if mode == 0 { 0o600 } else { mode };
+            let dir = conf_path.parent().unwrap_or(Path::new("."));
+            let mut tmp = None;
+            for attempt in 0..100u32 {
+                let candidate = dir.join(format!(
+                    ".qBittorrent.conf.nyams-tmp-{}-{attempt}",
+                    std::process::id()
+                ));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&candidate)
+                {
+                    Ok(mut f) => {
+                        let written = f
+                            .write_all(updated.as_bytes())
+                            .and_then(|()| f.set_permissions(fs::Permissions::from_mode(mode)))
+                            .and_then(|()| f.sync_all());
+                        match written {
+                            Ok(()) => tmp = Some(candidate),
+                            Err(e) => {
+                                let _ = fs::remove_file(&candidate);
+                                return Err(format!(
+                                    "cannot insert WebUI password hash into {}: {e}; \
+                                     set the qBittorrent password manually to \
+                                     QBITTORRENT_PASSWORD from .env",
+                                    conf_path.display()
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot insert WebUI password hash into {}: {e}; set the \
+                             qBittorrent password manually to QBITTORRENT_PASSWORD \
+                             from .env",
+                            conf_path.display()
+                        ))
+                    }
+                }
+            }
+            let Some(tmp) = tmp else {
+                return Err(format!(
+                    "cannot insert WebUI password hash into {}: no free temp name",
+                    conf_path.display()
+                ));
+            };
+            if let Err(e) = fs::rename(&tmp, &conf_path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "cannot insert WebUI password hash into {}: {e}; set the \
+                     qBittorrent password manually to QBITTORRENT_PASSWORD from .env",
+                    conf_path.display()
+                ));
+            }
             notes.push(
                 "qBittorrent.conf had no stored WebUI password (temporary-password \
                  state); inserted the QBITTORRENT_PASSWORD hash — run nyams restart \
@@ -974,6 +1206,89 @@ mod tests {
             let (_app2, notes2) = provision(&app).unwrap();
             assert!(notes2.is_empty(), "{tag}: idempotent, {notes2:?}");
         }
+    }
+
+    #[test]
+    fn broken_existing_config_is_error_not_absent() {
+        // config.xml exists but is a directory / invalid UTF-8 /
+        // symlink: provision must fail loudly and mint/save nothing,
+        // never generate a divergent key.
+        for tag in ["dir", "utf8", "symlink"] {
+            let (app, dir) = tmp_app(&format!("broken-{tag}"));
+            let sonarr_dir = dir.join("config/sonarr");
+            fs::create_dir_all(&sonarr_dir).unwrap();
+            match tag {
+                "dir" => fs::create_dir_all(sonarr_dir.join("config.xml")).unwrap(),
+                "utf8" => fs::write(sonarr_dir.join("config.xml"), [0xff, 0xfe, 0x00]).unwrap(),
+                _ => {
+                    let target = dir.join("elsewhere.xml");
+                    fs::write(&target, "<Config><ApiKey>abc123</ApiKey></Config>").unwrap();
+                    std::os::unix::fs::symlink(&target, sonarr_dir.join("config.xml")).unwrap();
+                }
+            }
+            let err = provision(&app).err().unwrap();
+            assert!(err.contains("config.xml"), "{tag}: {err}");
+            assert!(
+                !dir.join(".env").exists(),
+                "{tag}: no .env with a divergent generated key may be saved"
+            );
+        }
+        // Same for qBittorrent.conf: no generated password saved.
+        let (app, dir) = tmp_app("broken-qbit");
+        let conf_dir = dir.join("config/qbittorrent/qBittorrent");
+        fs::create_dir_all(conf_dir.join("qBittorrent.conf")).unwrap();
+        let err = provision(&app).err().unwrap();
+        assert!(err.contains("qBittorrent.conf"), "{err}");
+        assert!(!dir.join(".env").exists());
+    }
+
+    #[test]
+    fn poison_adopted_key_and_commented_qbit_hash() {
+        // Whitespace-bearing adopted key would poison .env saves.
+        let (app, dir) = tmp_app("poison-key");
+        let sonarr_dir = dir.join("config/sonarr");
+        fs::create_dir_all(&sonarr_dir).unwrap();
+        fs::write(
+            sonarr_dir.join("config.xml"),
+            "<Config><ApiKey>bad key with spaces</ApiKey></Config>",
+        )
+        .unwrap();
+        assert!(provision(&app).err().unwrap().contains("implausible"));
+
+        // Commented-out hash is not a stored password: hash inserted.
+        assert!(!qbit_has_stored_hash(
+            "[Preferences]\n# WebUI\\Password_PBKDF2=\"@ByteArray(x:y)\"\n"
+        ));
+        assert!(qbit_has_stored_hash(
+            "[Preferences]\nWebUI\\Password_PBKDF2=\"@ByteArray(x:y)\"\n"
+        ));
+        assert!(!qbit_has_stored_hash(
+            "[Preferences]\nWebUI\\Password_PBKDF2=\n"
+        ));
+        let (mut app, dir) = tmp_app("qbit-commented");
+        app.cfg.qbittorrent_password = "known-qbit-password".into();
+        let conf_dir = dir.join("config/qbittorrent/qBittorrent");
+        fs::create_dir_all(&conf_dir).unwrap();
+        fs::write(
+            conf_dir.join("qBittorrent.conf"),
+            "[Preferences]\n# WebUI\\Password_PBKDF2=\"@ByteArray(x:y)\"\n",
+        )
+        .unwrap();
+        provision(&app).unwrap();
+        let conf = fs::read_to_string(conf_dir.join("qBittorrent.conf")).unwrap();
+        assert!(qbit_has_stored_hash(&conf), "{conf}");
+    }
+
+    #[test]
+    fn seed_refuses_symlinked_parent_component() {
+        let (app, dir) = tmp_app("seed-symlink");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(dir.join("config")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("config/sonarr")).unwrap();
+        let err = provision(&app).err().unwrap();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!outside.join("config.xml").exists());
     }
 
     #[test]

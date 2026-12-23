@@ -2,12 +2,14 @@ use super::{Outcome, Status};
 use std::fmt::Write as _;
 
 pub fn render_text(outcomes: &[Outcome], verbose: bool) -> String {
+    // SKIP rows are shown, not hidden: a configured-but-unprobed
+    // service (https external, external Arr wiring) hiding behind
+    // a clean-looking sheet is how doctor PASSed broken stacks.
+    // `verbose` is kept for call-site compatibility.
+    let _ = verbose;
     let mut s = String::from("nyams doctor\n");
     let mut section = None;
     for o in outcomes {
-        if o.status == Status::Skip && !verbose {
-            continue;
-        }
         if section != Some(o.section) {
             section = Some(o.section);
             let _ = writeln!(s, "  [{}]", o.section.label());

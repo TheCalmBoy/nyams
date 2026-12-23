@@ -1800,7 +1800,7 @@ fn reconcile_adoption_only_this_machine_keeps_user_fields() {
     assert_eq!(id, 5);
     assert!(adopted);
     assert_eq!(payload["name"], json!("My qBit"));
-    assert_eq!(payload["enable"], json!(false), "adoption must not flip enable");
+    assert_eq!(payload["enable"], json!(true), "adopted disabled client is repaired to enabled (audit S2-9)");
     assert_eq!(payload_field(&payload, "tvCategory"), json!("mytv"));
     assert_eq!(payload_field(&payload, "username"), json!("olduser"));
     assert_eq!(payload_field(&payload, "password"), json!("oldpass"));

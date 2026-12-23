@@ -36,6 +36,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::time::{Duration, Instant};
 
 use nyams_compose::{Config as ComposeConfig, Layout, MediaService, Mode as ComposeMode, Rendered};
 use nyams_config::Mode as CfgMode;
@@ -85,40 +86,39 @@ fn find_variant<'a>(names: &'a [String], variants: &[&str]) -> Option<&'a str> {
 }
 
 /// Detect the user's existing media tree layout from directory names.
-/// `Series/` + `Movies/` at the top of MEDIA_DIRECTORY means root
-/// folders are /data/Series and /data/Movies — not the TRaSH
+/// `Series/` + `Movies/` (both) at the top of MEDIA_DIRECTORY means
+/// root folders are /data/Series and /data/Movies — not the TRaSH
 /// /data/media/* tree, which would sit empty beside the real library.
-/// A `media/{tv,movies,music}` tree (or nothing at all, fresh
-/// install) is TRaSH. Pure over names so it is unit-testable; media
-/// is never moved, only missing sibling dirs are created later.
+/// Anything less — a lone `Music/`, only `Series/` so far, a TRaSH
+/// tree with a stray top-level folder — is TRaSH: a partial tree must
+/// never flip root folders onto a new empty tree beside the real
+/// library (upgrade audit S1-3; the config crate's detector has
+/// always required TV+Movies, this one now agrees). Pure over names
+/// so it is unit-testable; media is never moved.
 pub(crate) fn detect_layout_from_names(top: &[String], media_sub: &[String]) -> Layout {
     let tv = find_variant(
         top,
         &["Series", "TV Shows", "TV", "Shows", "Television"],
     );
     let movies = find_variant(top, &["Movies", "Movie", "Films"]);
-    let music = find_variant(top, &["Music", "Audio", "Albums"]);
-    if tv.is_none() && movies.is_none() && music.is_none() {
-        // Existing TRaSH tree (media/tv, media/movies, …) or a fresh
-        // install with no tree yet; either way TRaSH roots.
+    let (Some(tv), Some(movies)) = (tv, movies) else {
+        // Partial top-level tree, existing TRaSH tree
+        // (media/tv, media/movies, …), or a fresh install.
         let _trash_tree = find_variant(media_sub, &["tv", "movies", "music"]);
         return Layout::Trash;
-    }
-    // Missing categories get a sibling in the same naming style as
-    // what exists (Series -> Movies/Music, tv -> movies/music).
-    let capitalized = [tv, movies, music]
-        .into_iter()
-        .flatten()
-        .any(|n| n.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
-    let (def_tv, def_movies, def_music) = if capitalized {
-        ("Series", "Movies", "Music")
-    } else {
-        ("tv", "movies", "music")
     };
+    let music = find_variant(top, &["Music", "Audio", "Albums"]);
+    // A missing Music sibling follows the naming style of what exists
+    // (Series/Movies -> Music, tv/movies -> music).
+    let capitalized = [tv, movies]
+        .into_iter()
+        .any(|n| n.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
     Layout::Custom {
-        tv: tv.unwrap_or(def_tv).to_string(),
-        movies: movies.unwrap_or(def_movies).to_string(),
-        music: music.unwrap_or(def_music).to_string(),
+        tv: tv.to_string(),
+        movies: movies.to_string(),
+        music: music
+            .unwrap_or(if capitalized { "Music" } else { "music" })
+            .to_string(),
         downloads: find_variant(top, &["downloads", "torrents", "download"])
             .unwrap_or("downloads")
             .to_string(),
@@ -127,9 +127,10 @@ pub(crate) fn detect_layout_from_names(top: &[String], media_sub: &[String]) -> 
 
 pub(crate) fn detect_layout(media_directory: &std::path::Path) -> Layout {
     // Config crate's detection is the shared source of truth when it
-    // fires (Series + Movies tree); the broader local detection only
-    // covers partial trees it deliberately does not claim (e.g. only
-    // Series/ exists yet).
+    // fires (Series + Movies tree); the local detection applies the
+    // same TV+Movies rule to the broader name variants. A partial
+    // tree (only Series/, only Music/) is TRaSH, never a flip onto
+    // invented sibling roots.
     if let Some(detected) = nyams_config::detect_layout(media_directory) {
         return Layout::Custom {
             tv: detected.tv,
@@ -571,60 +572,309 @@ fn append_compose_result(out: &mut String, status: &str, output: &nyams_podman::
     append(out, &human_compose_output(&output.combined_trimmed()));
 }
 
-/// Host port a service must publish when it runs locally (not behind
-/// gluetun, whose netns carries tenant ports). `None` = no port check
-/// (unpackerr/recyclarr/custom/gluetun tenants publish nothing here).
-fn expected_host_port(app: &App, service: &str) -> Option<u16> {
-    match service {
-        "sonarr" => Some(8989),
-        "radarr" => Some(7878),
-        "lidarr" => Some(8686),
-        "prowlarr" if !(app.cfg.use_vpn && app.cfg.use_prowlarr_vpn) => Some(9696),
-        "bazarr" => Some(6767),
-        "jellyfin" | "emby" => Some(8096),
-        "plex" => Some(32400),
-        "silo" => Some(8090),
-        "flaresolverr" => Some(8191),
-        "seerr" => Some(5055),
-        "qbittorrent" if !app.cfg.use_vpn => Some(8081),
-        "sabnzbd" if !(app.cfg.use_vpn && app.cfg.use_sabnzbd_vpn) => Some(8080),
-        _ => None,
+/// One published port a service must verifiably have: bind IP, host
+/// port, container port and protocol all matter. Checking the host
+/// port number alone passed a LAN-exposed `0.0.0.0:8989` admin UI, a
+/// `127.0.0.1:8090->9999` mapping to nothing, and a udp-only qBit
+/// web UI as "recovered" (compose audit S1-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedPort {
+    host_ip: String,
+    host: u16,
+    container: u16,
+    udp: bool,
+}
+
+impl ExpectedPort {
+    fn describe(&self) -> String {
+        format!(
+            "{}:{}->{}/{}",
+            self.host_ip,
+            self.host,
+            self.container,
+            if self.udp { "udp" } else { "tcp" }
+        )
+    }
+    /// A ps port mapping satisfies this expectation. A present-but-
+    /// different container port / protocol is a mismatch; a missing
+    /// one is parser drift, not proof of breakage, and does not fail
+    /// verification on its own. Host IP is the exception: missing or
+    /// empty means wildcard-bound in podman, which must never pass
+    /// for a loopback expectation (and is exactly right for LAN).
+    fn matches(&self, p: &nyams_podman::PortMapping) -> bool {
+        if p.host_port != Some(self.host) {
+            return false;
+        }
+        if p.container_port.is_some_and(|c| c != self.container) {
+            return false;
+        }
+        let want_proto = if self.udp { "udp" } else { "tcp" };
+        if p.protocol
+            .as_deref()
+            .is_some_and(|proto| !proto.eq_ignore_ascii_case(want_proto))
+        {
+            return false;
+        }
+        match p.host_ip.as_deref().map(str::trim) {
+            Some(ip) if ip == self.host_ip => true,
+            // Wildcard spellings satisfy a wildcard expectation only.
+            Some("" | "0.0.0.0" | "::" | "[::]") | None => self.host_ip == "0.0.0.0",
+            // ::1 is loopback too (custom services may bind it).
+            Some("::1" | "[::1]") => self.host_ip == "127.0.0.1",
+            _ => false,
+        }
     }
 }
 
-/// Services from `expected` that are not verifiably up: container
-/// missing, not running, or running without its published host port
-/// (the half-recreated state podman-compose left on 2026-12-23:
-/// jellyfin/flaresolverr/seerr deleted outright, Arr containers
-/// "running" with no reachable API port). Returns (service, reason).
-fn unhealthy_services(
-    app: &App,
-    expected: &[String],
-) -> Result<Vec<(String, String)>, String> {
-    let containers = app.podman.list_containers().map_err(podman_err)?;
-    let expected_refs = refs(expected);
-    let merged = merge_service_status(&expected_refs, &containers);
-    let mut bad = Vec::new();
-    for row in merged {
-        match &row.container {
-            None => bad.push((row.service, "container does not exist".to_string())),
-            Some(c) if !c.state.is_running() => {
-                bad.push((row.service, format!("container is {}", c.state.as_str())))
+/// VPN netns tenants present in `desired`, from config flags: qBit
+/// always rides gluetun under USE_VPN; prowlarr/sabnzbd only when
+/// routed. Only local services land in `desired`, so external or
+/// disabled tenants drop out here automatically.
+fn vpn_tenants(app: &App, desired: &[String]) -> Vec<String> {
+    // Keyed on gluetun being in desired, not just USE_VPN: backup
+    // acts on the compose file on disk, which may lag a config edit
+    // in either direction.
+    if !desired.iter().any(|d| d == "gluetun") {
+        return Vec::new();
+    }
+    let mut tenants = vec!["qbittorrent"];
+    if app.cfg.use_prowlarr_vpn {
+        tenants.push("prowlarr");
+    }
+    if app.cfg.use_sabnzbd_vpn {
+        tenants.push("sabnzbd");
+    }
+    tenants
+        .into_iter()
+        .filter(|t| desired.iter().any(|d| d == t))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Is `service` a gluetun netns tenant under the current config
+/// (its published ports then live on the gluetun container)?
+fn is_vpn_tenant(app: &App, service: &str, desired: &[String]) -> bool {
+    desired.iter().any(|d| d == "gluetun")
+        && (service == "qbittorrent"
+            || (service == "prowlarr" && app.cfg.use_prowlarr_vpn)
+            || (service == "sabnzbd" && app.cfg.use_sabnzbd_vpn))
+}
+
+/// Web-UI port spec for a built-in service, before LAN/VPN placement:
+/// (host, container). `None` = publishes nothing (unpackerr,
+/// recyclarr, gluetun itself, unknown/custom handled separately).
+fn builtin_web_port(service: &str) -> Option<(u16, u16)> {
+    Some(match service {
+        "sonarr" => (8989, 8989),
+        "radarr" => (7878, 7878),
+        "lidarr" => (8686, 8686),
+        "prowlarr" => (9696, 9696),
+        "bazarr" => (6767, 6767),
+        "jellyfin" | "emby" => (8096, 8096),
+        "plex" => (32400, 32400),
+        "silo" => (8090, 8080),
+        "flaresolverr" => (8191, 8191),
+        "seerr" => (5055, 5055),
+        "qbittorrent" => (8081, 8081),
+        "sabnzbd" => (8080, 8080),
+        _ => return None,
+    })
+}
+
+/// Ports that must be published on `service`'s own container.
+/// Gluetun carries its tenants' ports (web UIs on loopback, qBit
+/// peer port on 0.0.0.0 tcp+udp); tenants themselves publish
+/// nothing directly — their ports are verified against gluetun in
+/// [`unhealthy_services`]. LAN opt-in (`LAN_SERVICES`) flips the
+/// bind IP to 0.0.0.0, mirroring compose rendering. Custom services
+/// verify against their declared loopback ports.
+fn expected_ports(app: &App, service: &str, desired: &[String]) -> Vec<ExpectedPort> {
+    let lan = parse_lan_services(&app.cfg.lan_services).unwrap_or_default();
+    let bind = |svc: &str| {
+        if lan.contains(svc) {
+            "0.0.0.0".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        }
+    };
+    if service == "gluetun" {
+        let mut ports = Vec::new();
+        for tenant in vpn_tenants(app, desired) {
+            if let Some((host, container)) = builtin_web_port(&tenant) {
+                ports.push(ExpectedPort {
+                    host_ip: bind(&tenant),
+                    host,
+                    container,
+                    udp: false,
+                });
             }
-            Some(c) => {
-                if let Some(port) = expected_host_port(app, &row.service) {
-                    if !c.ports.iter().any(|p| p.host_port == Some(port)) {
-                        bad.push((
-                            row.service,
-                            format!("running but host port {port} is not published"),
-                        ));
-                    }
+            if tenant == "qbittorrent" {
+                for udp in [false, true] {
+                    ports.push(ExpectedPort {
+                        host_ip: "0.0.0.0".into(),
+                        host: 6881,
+                        container: 6881,
+                        udp,
+                    });
                 }
             }
         }
+        return ports;
     }
-    Ok(bad)
+    if is_vpn_tenant(app, service, desired) {
+        return Vec::new();
+    }
+    if let Some((host, container)) = builtin_web_port(service) {
+        let mut ports = vec![ExpectedPort {
+            host_ip: bind(service),
+            host,
+            container,
+            udp: false,
+        }];
+        if service == "qbittorrent" {
+            for udp in [false, true] {
+                ports.push(ExpectedPort {
+                    host_ip: "0.0.0.0".into(),
+                    host: 6881,
+                    container: 6881,
+                    udp,
+                });
+            }
+        }
+        return ports;
+    }
+    // Custom service: declared ports from custom-services.yml. A
+    // load error here means compose regeneration already failed (or
+    // will); verification degrades to running-only rather than
+    // inventing ports.
+    crate::custom_services::load_custom_services(&app.install_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.name == service)
+        .map(|c| {
+            c.ports
+                .into_iter()
+                .map(|p| ExpectedPort {
+                    host_ip: p.host_ip.unwrap_or_else(|| "127.0.0.1".into()),
+                    host: p.host,
+                    container: p.container,
+                    udp: p.udp,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
+
+/// Services from `expected` that are not verifiably up: container
+/// missing, duplicated, not running, or running without its exact
+/// published ports (bind IP + host/container port + protocol) —
+/// the half-recreated state podman-compose left on 2026-12-23.
+/// VPN tenants verify their ports against the gluetun container
+/// that carries them, so a stranded tenant is unhealthy even when
+/// its own container claims to run. Returns (service, reason).
+fn unhealthy_services(
+    app: &App,
+    expected: &[String],
+    desired: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let containers = app.podman.list_containers().map_err(podman_err)?;
+    Ok(unhealthy_from_containers(app, expected, desired, &containers))
+}
+
+/// Pure core of [`unhealthy_services`] over a ps snapshot.
+fn unhealthy_from_containers(
+    app: &App,
+    expected: &[String],
+    desired: &[String],
+    containers: &[nyams_podman::ContainerStatus],
+) -> Vec<(String, String)> {
+    let mut bad = Vec::new();
+    for service in expected {
+        let mine: Vec<&nyams_podman::ContainerStatus> = containers
+            .iter()
+            .filter(|c| c.service_or_name() == service.as_str())
+            .collect();
+        // Duplicates are exactly what a half-recreate leaves behind:
+        // a healthy twin must never mask a broken one (or vice versa).
+        if mine.len() > 1 {
+            bad.push((
+                service.clone(),
+                format!(
+                    "{} duplicate containers for this service ({})",
+                    mine.len(),
+                    mine.iter()
+                        .map(|c| format!("{}:{}", c.name, c.state.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+            continue;
+        }
+        let Some(c) = mine.first() else {
+            bad.push((service.clone(), "container does not exist".to_string()));
+            continue;
+        };
+        if !c.state.is_running() {
+            bad.push((service.clone(), format!("container is {}", c.state.as_str())));
+            continue;
+        }
+        // Own ports, checked on this container.
+        let mut missing: Vec<String> = expected_ports(app, service, desired)
+            .into_iter()
+            .filter(|want| !c.ports.iter().any(|p| want.matches(p)))
+            .map(|want| want.describe())
+            .collect();
+        // Tenant ports live on gluetun: verify there, and require
+        // exactly one running gluetun carrying them.
+        if is_vpn_tenant(app, service, desired) {
+            if let Some((host, container)) = builtin_web_port(service) {
+                let want = ExpectedPort {
+                    host_ip: "127.0.0.1".into(),
+                    host,
+                    container,
+                    udp: false,
+                };
+                let gluetuns: Vec<&nyams_podman::ContainerStatus> = containers
+                    .iter()
+                    .filter(|g| g.service_or_name() == "gluetun")
+                    .collect();
+                let carried = gluetuns.len() == 1
+                    && gluetuns[0].state.is_running()
+                    && gluetuns[0].ports.iter().any(|p| want.matches(p));
+                if !carried {
+                    missing.push(format!("{} (on gluetun)", want.describe()));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            bad.push((
+                service.clone(),
+                format!(
+                    "running but expected port(s) not published as {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+    }
+    bad
+}
+
+/// Desired service names from the compose file on disk (update /
+/// backup paths, which act on the file as rendered). Empty when the
+/// file is missing/unreadable — callers then fall back to the
+/// requested set and let compose itself report the real error.
+pub(crate) fn desired_services_from_compose(app: &App) -> Vec<String> {
+    fs::read_to_string(app.compose_path())
+        .map(|yaml| nyams_cli::service_names_from_compose(&yaml))
+        .unwrap_or_default()
+}
+
+/// Overall cap on the recovery ladder, checked between attempts.
+/// One in-flight compose op is bounded by the podman layer's own
+/// timeout and can overrun this by that much; what the cap prevents
+/// is the unbounded primary+retry+2N escalation (hours) when every
+/// attempt hangs.
+const RECOVERY_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// `compose up` that never leaves a half-recreated stack behind.
 ///
@@ -635,28 +885,92 @@ fn unhealthy_services(
 /// stopping is how a healthy stack becomes 7 doctor FAILs.
 ///
 /// Recovery ladder, each step verified against `podman ps`:
-/// 1. primary up (full start keeps --remove-orphans);
-/// 2. on error OR any expected service not verifiably up: retry with
-///    the explicit service list (no --remove-orphans);
+/// 1. primary up (full start keeps --remove-orphans). A named
+///    service outside `desired` is a clear error before any up —
+///    never four doomed ups, never a stale orphan reported as up.
+///    Primary success + ps verification failure = warning, no
+///    mutating recovery on a guess.
+/// 2. on error OR any expected service not verifiably up: retry
+///    with only the unhealthy services (no --remove-orphans,
+///    healthy services are never re-touched);
 /// 3. per unhealthy service: `up -d --force-recreate <svc>`;
-/// 4. still unhealthy with an existing container: remove that one
-///    label-verified container and `up -d <svc>` fresh.
+/// 4. still unhealthy: remove its label-verified container(s) and
+///    `up -d <svc>` fresh.
 ///
-/// Only a verified all-up result returns Ok; otherwise Err names
-///
-/// every service still down and every error seen. Notes narrate
-/// recovery so the user sees it happened, not a silent retry.
-fn compose_up_recovering(
+/// Recreating gluetun at any step expands to its netns tenants.
+/// The whole ladder is deadline-capped between attempts. Only a
+/// verified all-up result returns Ok; otherwise Err names every
+/// service still down, every error, and the recovery notes.
+pub(crate) fn compose_up_recovering(
     app: &App,
     services: &[String],
     desired: &[String],
     force_recreate: bool,
 ) -> Result<(nyams_podman::Output, Vec<String>), String> {
+    compose_up_recovering_with_deadline(app, services, desired, force_recreate, RECOVERY_DEADLINE)
+}
+
+fn compose_up_recovering_with_deadline(
+    app: &App,
+    services: &[String],
+    desired: &[String],
+    force_recreate: bool,
+    deadline: Duration,
+) -> Result<(nyams_podman::Output, Vec<String>), String> {
+    let started = Instant::now();
+    // Named-but-not-desired: refuse before touching podman. The
+    // service was disabled/removed (or never existed); an orphan
+    // container of that name still running is not success.
+    let unknown: Vec<&String> = services
+        .iter()
+        .filter(|s| !desired.contains(s))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "service(s) {} are not in the desired compose configuration \
+             (disabled, external, or unknown; desired: {}); nothing was started. \
+             Enable the service first, or run `nyams start` for the whole stack",
+            unknown
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            if desired.is_empty() {
+                "<none>".to_string()
+            } else {
+                desired.join(", ")
+            }
+        ));
+    }
     let expected: Vec<String> = if services.is_empty() {
         desired.to_vec()
     } else {
         services.to_vec()
     };
+    // Expand an action list: gluetun in the list pulls in its tenants.
+    let expand = |list: &[String]| -> Vec<String> {
+        let mut out = list.to_vec();
+        if out.iter().any(|s| s == "gluetun") {
+            for tenant in vpn_tenants(app, desired) {
+                if !out.contains(&tenant) {
+                    out.push(tenant);
+                }
+            }
+        }
+        out
+    };
+    let deadline_hit = |errors: &mut Vec<String>| -> bool {
+        if started.elapsed() >= deadline {
+            errors.push(format!(
+                "recovery deadline ({}s) reached; not escalating further",
+                deadline.as_secs()
+            ));
+            true
+        } else {
+            false
+        }
+    };
+
     let primary = if force_recreate {
         app.podman.up_force_recreate(&refs(services))
     } else {
@@ -665,52 +979,91 @@ fn compose_up_recovering(
     let mut notes: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut last_output: Option<nyams_podman::Output> = None;
+    // Unhealthy set driving step 2; None = could not verify.
+    let bad_after_primary: Option<Vec<(String, String)>>;
     match primary {
         Ok(output) => {
             last_output = Some(output);
-            match unhealthy_services(app, &expected) {
+            match unhealthy_services(app, &expected, desired) {
                 Ok(bad) if bad.is_empty() => {
                     return Ok((last_output.unwrap(), notes));
                 }
-                Ok(bad) => notes.push(format!(
-                    "warning: compose up reported success but {} not verifiably up ({}); recovering",
-                    bad.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(", "),
-                    bad.iter().map(|(s, r)| format!("{s}: {r}")).collect::<Vec<_>>().join("; ")
-                )),
+                Ok(bad) => {
+                    notes.push(format!(
+                        "warning: compose up reported success but {} not verifiably up ({}); recovering",
+                        bad.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(", "),
+                        bad.iter().map(|(s, r)| format!("{s}: {r}")).collect::<Vec<_>>().join("; ")
+                    ));
+                    bad_after_primary = Some(bad);
+                }
                 Err(e) => {
-                    errors.push(format!("could not verify containers after compose up: {e}"));
-                    notes.push(
-                        "warning: could not verify containers after compose up; recovering"
-                            .to_string(),
-                    );
+                    // Primary succeeded; a ps hiccup must not trigger
+                    // mutating recovery against a possibly-healthy
+                    // stack. Warn and stop.
+                    notes.push(format!(
+                        "warning: compose up succeeded but containers could not be \
+                         verified ({e}); not mutating the stack on a guess — \
+                         check `nyams status` / `nyams doctor`"
+                    ));
+                    return Ok((last_output.unwrap(), notes));
                 }
             }
         }
         Err(e) => {
             let err = podman_err(e);
+            if expected.is_empty() {
+                return Err(format!("compose up failed: {err}"));
+            }
             notes.push(format!(
                 "warning: compose up failed ({err}); recovering the stack automatically"
             ));
             errors.push(err);
+            match unhealthy_services(app, &expected, desired) {
+                Ok(bad) if bad.is_empty() => {
+                    notes.push(
+                        "warning: compose up failed but every expected container is \
+                         verifiably up; not retrying (an orphan may have survived — \
+                         check `nyams status`)"
+                            .to_string(),
+                    );
+                    return Ok((last_output.unwrap_or_default(), notes));
+                }
+                Ok(bad) => bad_after_primary = Some(bad),
+                Err(e) => {
+                    errors.push(format!("could not verify containers after compose up: {e}"));
+                    bad_after_primary = None;
+                }
+            }
         }
     }
 
-    // Step 2: explicit list, never --remove-orphans.
-    if !expected.is_empty() {
-        let retry = if force_recreate {
-            app.podman.up_force_recreate(&refs(&expected))
-        } else {
-            app.podman.up(&refs(&expected))
+    // Step 2: explicit list of only the unhealthy services (whole
+    // expected set only when verification itself failed), never
+    // --remove-orphans, healthy services untouched.
+    if !deadline_hit(&mut errors) {
+        let retry_list: Vec<String> = match &bad_after_primary {
+            Some(bad) => expand(&bad.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()),
+            None => expected.clone(),
         };
-        match retry {
-            Ok(output) => last_output = Some(output),
-            Err(e) => errors.push(format!("retry without --remove-orphans: {}", podman_err(e))),
+        if !retry_list.is_empty() {
+            let retry = if force_recreate {
+                app.podman.up_force_recreate(&refs(&retry_list))
+            } else {
+                app.podman.up(&refs(&retry_list))
+            };
+            match retry {
+                Ok(output) => last_output = Some(output),
+                Err(e) => errors.push(format!(
+                    "retry of unhealthy services without --remove-orphans: {}",
+                    podman_err(e)
+                )),
+            }
         }
     }
 
     // Steps 3-4: per-service force-recreate, then remove+fresh-up.
     for round in 0..2 {
-        let bad = match unhealthy_services(app, &expected) {
+        let bad = match unhealthy_services(app, &expected, desired) {
             Ok(bad) if bad.is_empty() => {
                 notes.push("info: stack recovered; all expected containers are up.".to_string());
                 return Ok((last_output.unwrap_or_default(), notes));
@@ -721,11 +1074,27 @@ fn compose_up_recovering(
                 break;
             }
         };
-        for (service, reason) in &bad {
+        // Gluetun among the bad expands the round to its tenants:
+        // recreating gluetun alone strands them in the dead netns.
+        let action: Vec<(String, String)> = expand(&bad.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>())
+            .into_iter()
+            .map(|svc| {
+                let reason = bad
+                    .iter()
+                    .find(|(s, _)| *s == svc)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_else(|| "shares gluetun's network namespace".to_string());
+                (svc, reason)
+            })
+            .collect();
+        for (service, reason) in &action {
+            if deadline_hit(&mut errors) {
+                break;
+            }
             if round == 1 {
-                // Remove the half-recreated container (label-verified
-                // by rm_force) so a fresh create cannot collide with
-                // its stale network/port state. Missing = nothing to do.
+                // Remove the half-recreated container(s) (label-
+                // verified by rm_force; duplicates included) so a
+                // fresh create cannot collide with stale state.
                 if let Ok(containers) = app.podman.managed_containers(service) {
                     for c in &containers {
                         let target = if c.id.is_empty() { c.name.as_str() } else { c.id.as_str() };
@@ -737,9 +1106,7 @@ fn compose_up_recovering(
                         }
                     }
                 }
-                notes.push(format!(
-                    "info: recreating {service} fresh ({reason})"
-                ));
+                notes.push(format!("info: recreating {service} fresh ({reason})"));
                 match app.podman.up(&[service.as_str()]) {
                     Ok(output) => last_output = Some(output),
                     Err(e) => errors.push(format!("fresh up {service}: {}", podman_err(e))),
@@ -756,22 +1123,28 @@ fn compose_up_recovering(
         }
     }
 
-    match unhealthy_services(app, &expected) {
-        Ok(bad) if bad.is_empty() => {
+    match unhealthy_services(app, &expected, desired) {
+        Ok(bad) if bad.is_empty() && !expected.is_empty() => {
             notes.push("info: stack recovered; all expected containers are up.".to_string());
             Ok((last_output.unwrap_or_default(), notes))
         }
         Ok(bad) => Err(format!(
-            "compose up failed and automatic recovery could not bring up: {}\n{}\n\
+            "compose up failed and automatic recovery could not bring up: {}\n{}\n{}\n\
              run `nyams start` again; if it persists, `nyams doctor` names what is down",
-            bad.iter()
-                .map(|(s, r)| format!("{s} ({r})"))
-                .collect::<Vec<_>>()
-                .join(", "),
+            if bad.is_empty() {
+                "<none verified>".to_string()
+            } else {
+                bad.iter()
+                    .map(|(s, r)| format!("{s} ({r})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            notes.join("\n"),
             errors.join("\n")
         )),
         Err(e) => Err(format!(
-            "compose up failed and recovery could not verify the stack: {e}\n{}",
+            "compose up failed and recovery could not verify the stack: {e}\n{}\n{}",
+            notes.join("\n"),
             errors.join("\n")
         )),
     }
@@ -836,10 +1209,23 @@ pub fn start(app: &App, services: &[String]) -> Result<String, String> {
             return Ok(out);
         }
     }
+    let tenants = vpn_tenants(app, &rendered.desired.services);
+    let gluetun_named = services.iter().any(|s| s == "gluetun");
+    let services = expand_gluetun_tenants(&services, &rendered.desired.services, &tenants);
+    if gluetun_named && services.len() > 1 {
+        append(
+            &mut out,
+            "info: gluetun named; recreating its VPN tenants too so they move to the new network namespace.",
+        );
+    }
+    // Force-recreate when gluetun is named: a plain up that recreates
+    // gluetun (compose change) would strand tenants in the dead
+    // netns, and plain up would not recreate the tenants to follow.
     let (output, recovery_notes) =
-        compose_up_recovering(app, &services, &rendered.desired.services, false).map_err(|err| {
-            if out.is_empty() { err } else { format!("{out}\n{err}") }
-        })?;
+        compose_up_recovering(app, &services, &rendered.desired.services, gluetun_named)
+            .map_err(|err| {
+                if out.is_empty() { err } else { format!("{out}\n{err}") }
+            })?;
     for note in &recovery_notes { append(&mut out, note); }
     append_compose_result(&mut out, "Containers started successfully.", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
@@ -875,12 +1261,48 @@ pub fn recycle(app: &App, services: &[String]) -> Result<String, String> {
             return Ok(out);
         }
     }
+    // Named-but-not-desired is a clear error before any teardown:
+    // never rm an orphan the user just disabled, never doomed ups.
+    let unknown: Vec<&String> = services
+        .iter()
+        .filter(|svc| !rendered.desired.services.contains(svc))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "{}{}service(s) {} are not in the desired compose configuration              (disabled, external, or unknown; desired: {}); nothing was recycled",
+            out,
+            if out.is_empty() { "" } else { "\n" },
+            unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+            rendered.desired.services.join(", ")
+        ));
+    }
+    // Gluetun recycle must take its netns tenants with it.
+    let tenants = vpn_tenants(app, &rendered.desired.services);
+    let services = expand_gluetun_tenants(&services, &rendered.desired.services, &tenants);
+    // Teardown failure never aborts before the up: a partial down/rm
+    // is exactly when the recovering up must run, or the stack is
+    // left half-deleted. Errors are collected and reported; the up
+    // (and its verification) decides the final result.
+    let mut teardown_errors: Vec<String> = Vec::new();
     if services.is_empty() {
-        let output = app.podman.down(false).map_err(podman_err)?;
-        append_compose_result(&mut out, "Containers removed for recycle.", &output);
+        match app.podman.down(false) {
+            Ok(output) => {
+                append_compose_result(&mut out, "Containers removed for recycle.", &output)
+            }
+            Err(e) => teardown_errors.push(format!("compose down: {}", podman_err(e))),
+        }
     } else {
         for service in &services {
-            let containers = app.podman.managed_containers(service).map_err(podman_err)?;
+            let containers = match app.podman.managed_containers(service) {
+                Ok(containers) => containers,
+                Err(e) => {
+                    teardown_errors.push(format!(
+                        "listing {service} containers for recycle: {}",
+                        podman_err(e)
+                    ));
+                    continue;
+                }
+            };
             if containers.is_empty() {
                 append(&mut out, &format!("{service}: no container to remove; creating fresh"));
             }
@@ -890,13 +1312,36 @@ pub fn recycle(app: &App, services: &[String]) -> Result<String, String> {
                 } else {
                     container.id.as_str()
                 };
-                app.podman.rm_force(target).map_err(podman_err)?;
-                append(&mut out, &format!("{service}: container destroyed"));
+                match app.podman.rm_force(target) {
+                    Ok(_) => append(&mut out, &format!("{service}: container destroyed")),
+                    Err(e) => teardown_errors.push(format!(
+                        "removing {service} container {}: {}",
+                        container.name,
+                        podman_err(e)
+                    )),
+                }
             }
         }
     }
+    if !teardown_errors.is_empty() {
+        append(
+            &mut out,
+            &format!(
+                "warning: recycle teardown was incomplete ({});                  bringing the stack back up and verifying it anyway",
+                teardown_errors.join("; ")
+            ),
+        );
+    }
     let (output, recovery_notes) =
-        compose_up_recovering(app, &services, &rendered.desired.services, false)?;
+        compose_up_recovering(app, &services, &rendered.desired.services, false).map_err(
+            |err| {
+                if out.is_empty() {
+                    err
+                } else {
+                    format!("{out}\n{err}")
+                }
+            },
+        )?;
     for note in &recovery_notes { append(&mut out, note); }
     append_compose_result(&mut out, "Containers recreated successfully.", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
@@ -928,20 +1373,20 @@ pub fn stop(app: &App, services: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// Services a restart must recreate: the requested ones, plus —
-/// when gluetun is named — its netns tenants, which would otherwise
-/// be stranded in the old (dead) network namespace. Empty request =
-/// whole project (no expansion needed).
-fn expand_restart_services(
+/// Services a named operation must act on: the requested ones,
+/// plus — when gluetun is named — its netns tenants, which would
+/// otherwise be stranded in the old (dead) network namespace.
+/// Empty request = whole project (no expansion needed).
+fn expand_gluetun_tenants(
     requested: &[String],
     desired: &[String],
-    vpn_tenants: &[&str],
+    tenants: &[String],
 ) -> Vec<String> {
     let mut out = requested.to_vec();
     if requested.iter().any(|s| s == "gluetun") {
-        for tenant in vpn_tenants {
+        for tenant in tenants {
             if desired.iter().any(|d| d == tenant) && !out.iter().any(|s| s == tenant) {
-                out.push((*tenant).to_string());
+                out.push(tenant.clone());
             }
         }
     }
@@ -979,17 +1424,8 @@ pub fn restart(app: &App, services: &[String]) -> Result<String, String> {
             return Ok(out);
         }
     }
-    let tenants: Vec<&str> = {
-        let mut t = vec!["qbittorrent"];
-        if app.cfg.use_prowlarr_vpn {
-            t.push("prowlarr");
-        }
-        if app.cfg.use_sabnzbd_vpn {
-            t.push("sabnzbd");
-        }
-        t
-    };
-    let services = expand_restart_services(&services, &rendered.desired.services, &tenants);
+    let tenants = vpn_tenants(app, &rendered.desired.services);
+    let services = expand_gluetun_tenants(&services, &rendered.desired.services, &tenants);
     let (output, recovery_notes) =
         compose_up_recovering(app, &services, &rendered.desired.services, true).map_err(|err| {
             if out.is_empty() { err } else { format!("{out}\n{err}") }
@@ -1466,21 +1902,19 @@ mod tests {
     }
 
     #[test]
-    fn restart_expands_gluetun_tenants() {
+    fn named_ops_expand_gluetun_tenants() {
         let desired: Vec<String> = ["gluetun", "qbittorrent", "prowlarr", "sonarr"]
             .iter().map(|s| s.to_string()).collect();
-        let out = expand_restart_services(
-            &["gluetun".to_string()],
-            &desired,
-            &["qbittorrent", "prowlarr"],
-        );
+        let tenants: Vec<String> =
+            ["qbittorrent", "prowlarr"].iter().map(|s| s.to_string()).collect();
+        let out = expand_gluetun_tenants(&["gluetun".to_string()], &desired, &tenants);
         assert_eq!(out, vec!["gluetun", "qbittorrent", "prowlarr"]);
         // No gluetun named: request unchanged. Whole project: unchanged.
         assert_eq!(
-            expand_restart_services(&["sonarr".into()], &desired, &["qbittorrent"]),
+            expand_gluetun_tenants(&["sonarr".into()], &desired, &tenants),
             vec!["sonarr"]
         );
-        assert!(expand_restart_services(&[], &desired, &["qbittorrent"]).is_empty());
+        assert!(expand_gluetun_tenants(&[], &desired, &tenants).is_empty());
     }
 
     #[test]
@@ -1516,6 +1950,8 @@ args = sys.argv[1:]
 with open(os.path.join(DIR,"calls.log"),"a") as f: f.write(" ".join(args)+"\n")
 scenario = read("scenario"); stage = read("stage")
 if args and args[0] == "ps":
+    if scenario == "ps-fail":
+        print("Error: ps exploded", file=sys.stderr); sys.exit(1)
     svc_filter = None
     for a in args:
         if a.startswith("label=io.podman.compose.service="): svc_filter = a.split("=",2)[-1]
@@ -1538,6 +1974,8 @@ if "compose" in args and "up" in args:
     rest = args[args.index("up")+1:]
     services = [a for a in rest if not a.startswith("-")]
     if "--remove-orphans" in rest:
+        if scenario == "ps-fail":
+            write("stage","recovered"); sys.exit(0)
         write("stage","half")
         if scenario == "silent-half":
             sys.exit(0)
@@ -1575,11 +2013,18 @@ sys.exit(0)
         assert!(output.success());
         assert!(notes.iter().any(|n| n.contains("recovering")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("stack recovered")), "{notes:?}");
-        assert!(unhealthy_services(&app, &recovery_desired()).unwrap().is_empty());
+        assert!(unhealthy_services(&app, &recovery_desired(), &recovery_desired()).unwrap().is_empty());
         let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
         // --remove-orphans exactly once (primary); retry is explicit.
         assert_eq!(calls.matches("--remove-orphans").count(), 1, "{calls}");
         assert!(calls.contains("up -d sonarr radarr"), "{calls}");
+        // Step 2 retries only the unhealthy services: bazarr was
+        // verifiably up and must not be re-touched.
+        let retry_line = calls
+            .lines()
+            .find(|l| l.contains("up -d sonarr"))
+            .unwrap_or("");
+        assert!(!retry_line.contains("bazarr"), "{calls}");
     }
 
     #[test]
@@ -1596,7 +2041,7 @@ sys.exit(0)
         let (_output, notes) =
             compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap();
         assert!(notes.iter().any(|n| n.contains("not verifiably up")), "{notes:?}");
-        assert!(unhealthy_services(&app, &recovery_desired()).unwrap().is_empty());
+        assert!(unhealthy_services(&app, &recovery_desired(), &recovery_desired()).unwrap().is_empty());
     }
 
     #[test]
@@ -1606,7 +2051,7 @@ sys.exit(0)
             compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap();
         assert!(notes.iter().any(|n| n.contains("force-recreating jellyfin")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("force-recreating sonarr")), "{notes:?}");
-        assert!(unhealthy_services(&app, &recovery_desired()).unwrap().is_empty());
+        assert!(unhealthy_services(&app, &recovery_desired(), &recovery_desired()).unwrap().is_empty());
         let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
         assert!(calls.contains("--force-recreate jellyfin"), "{calls}");
     }
@@ -1620,5 +2065,225 @@ sys.exit(0)
         }
         assert!(err.contains("nyams start"), "{err}");
         assert!(!err.contains("successfully"), "{err}");
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn partial_media_tree_never_flips_layout() {
+        // Upgrade audit S1-3: any one of TV/Movies/Music used to flip
+        // roots onto a new empty tree. Now TV+Movies both required.
+        assert_eq!(detect_layout_from_names(&names(&["Series"]), &[]), Layout::Trash);
+        assert_eq!(detect_layout_from_names(&names(&["Movies"]), &[]), Layout::Trash);
+        assert_eq!(detect_layout_from_names(&names(&["Music"]), &[]), Layout::Trash);
+        // TRaSH tree plus a stray top-level Music/ stays TRaSH.
+        assert_eq!(
+            detect_layout_from_names(&names(&["media", "Music"]), &names(&["tv", "movies"])),
+            Layout::Trash
+        );
+        // Both present: custom tree, actual spelling preserved.
+        let layout = detect_layout_from_names(&names(&["Series", "Movies"]), &[]);
+        assert_eq!(layout.paths().0, "/data/Series");
+        assert_eq!(layout.paths().1, "/data/Movies");
+        assert_eq!(layout.paths().2, "/data/Music");
+        let layout = detect_layout_from_names(&names(&["tv", "movies", "music"]), &[]);
+        assert_eq!(layout.paths().0, "/data/tv");
+        assert_eq!(layout.paths().2, "/data/music");
+    }
+
+    fn pm(ip: &str, host: u16, container: u16, proto: &str) -> nyams_podman::PortMapping {
+        nyams_podman::PortMapping {
+            host_ip: Some(ip.to_string()),
+            host_port: Some(host),
+            container_port: Some(container),
+            protocol: Some(proto.to_string()),
+        }
+    }
+
+    fn running(
+        service: &str,
+        ports: Vec<nyams_podman::PortMapping>,
+    ) -> nyams_podman::ContainerStatus {
+        nyams_podman::ContainerStatus {
+            id: format!("{service}-id"),
+            name: service.to_string(),
+            names: vec![service.to_string()],
+            service: Some(service.to_string()),
+            state: ContainerState::Running,
+            status: "Up".into(),
+            image: "img".into(),
+            ports,
+            labels: std::collections::BTreeMap::new(),
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn verifier_checks_bind_ip_container_port_and_protocol() {
+        let (app, _dir) = tmp_app("verify-ports", false);
+        let desired = names(&["sonarr", "silo", "qbittorrent", "jellyfin"]);
+        let peer = vec![pm("0.0.0.0", 6881, 6881, "tcp"), pm("0.0.0.0", 6881, 6881, "udp")];
+        // Wrong bind IP (LAN-exposed admin UI), wrong container port,
+        // udp-only web UI: all unhealthy despite host port matching.
+        let mut qbit_ports = vec![pm("127.0.0.1", 8081, 8081, "udp")];
+        qbit_ports.extend(peer.clone());
+        let containers = vec![
+            running("sonarr", vec![pm("0.0.0.0", 8989, 8989, "tcp")]),
+            running("silo", vec![pm("127.0.0.1", 8090, 9999, "tcp")]),
+            running("qbittorrent", qbit_ports),
+            running("jellyfin", vec![pm("127.0.0.1", 8096, 8096, "tcp")]),
+        ];
+        let bad = unhealthy_from_containers(&app, &desired, &desired, &containers);
+        let bad_names: Vec<&str> = bad.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(bad_names, vec!["sonarr", "silo", "qbittorrent"], "{bad:?}");
+        assert!(bad[0].1.contains("127.0.0.1:8989->8989/tcp"), "{bad:?}");
+        // Exact mappings pass, silo's 8090->8080 included.
+        let mut qbit_ports = vec![pm("127.0.0.1", 8081, 8081, "tcp")];
+        qbit_ports.extend(peer);
+        let containers = vec![
+            running("sonarr", vec![pm("127.0.0.1", 8989, 8989, "tcp")]),
+            running("silo", vec![pm("127.0.0.1", 8090, 8080, "tcp")]),
+            running("qbittorrent", qbit_ports),
+            running("jellyfin", vec![pm("127.0.0.1", 8096, 8096, "tcp")]),
+        ];
+        assert!(unhealthy_from_containers(&app, &desired, &desired, &containers).is_empty());
+        // LAN opt-in flips the expected bind IP for that service only.
+        let (mut app, _dir) = tmp_app("verify-lan", false);
+        app.cfg.lan_services = "jellyfin".into();
+        let containers = vec![running("jellyfin", vec![pm("0.0.0.0", 8096, 8096, "tcp")])];
+        assert!(
+            unhealthy_from_containers(&app, &names(&["jellyfin"]), &desired, &containers)
+                .is_empty()
+        );
+        let containers = vec![running("jellyfin", vec![pm("127.0.0.1", 8096, 8096, "tcp")])];
+        assert_eq!(
+            unhealthy_from_containers(&app, &names(&["jellyfin"]), &desired, &containers).len(),
+            1,
+            "LAN-opted jellyfin on loopback is not the rendered state"
+        );
+    }
+
+    #[test]
+    fn verifier_duplicate_containers_are_unhealthy() {
+        let (app, _dir) = tmp_app("verify-dup", false);
+        let desired = names(&["sonarr"]);
+        // Healthy twin first: must not mask the portless duplicate.
+        let containers = vec![
+            running("sonarr", vec![pm("127.0.0.1", 8989, 8989, "tcp")]),
+            running("sonarr", vec![]),
+        ];
+        let bad = unhealthy_from_containers(&app, &desired, &desired, &containers);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].1.contains("duplicate"), "{bad:?}");
+    }
+
+    #[test]
+    fn verifier_gluetun_carries_tenant_ports() {
+        let (mut app, _dir) = tmp_app("verify-vpn", false);
+        app.cfg.use_vpn = true;
+        let desired = names(&["gluetun", "qbittorrent", "sonarr"]);
+        let gluetun_ports = vec![
+            pm("127.0.0.1", 8081, 8081, "tcp"),
+            pm("0.0.0.0", 6881, 6881, "tcp"),
+            pm("0.0.0.0", 6881, 6881, "udp"),
+        ];
+        let containers = vec![
+            running("gluetun", gluetun_ports),
+            running("qbittorrent", vec![]),
+            running("sonarr", vec![pm("127.0.0.1", 8989, 8989, "tcp")]),
+        ];
+        assert!(unhealthy_from_containers(&app, &desired, &desired, &containers).is_empty());
+        // Gluetun recreated portless, tenant stranded: both unhealthy,
+        // including when only the tenant was named.
+        let containers = vec![
+            running("gluetun", vec![]),
+            running("qbittorrent", vec![]),
+            running("sonarr", vec![pm("127.0.0.1", 8989, 8989, "tcp")]),
+        ];
+        let bad = unhealthy_from_containers(&app, &desired, &desired, &containers);
+        let bad_names: Vec<&str> = bad.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(bad_names, vec!["gluetun", "qbittorrent"], "{bad:?}");
+        let bad =
+            unhealthy_from_containers(&app, &names(&["qbittorrent"]), &desired, &containers);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].1.contains("on gluetun"), "{bad:?}");
+    }
+
+    #[test]
+    fn verifier_custom_service_ports() {
+        let (app, dir) = tmp_app("verify-custom", false);
+        fs::write(
+            dir.join("custom-services.yml"),
+            "services:\n  mine:\n    image: docker.io/library/nginx:latest\n    \
+             ports:\n      - \"127.0.0.1:18080:80\"\n",
+        )
+        .unwrap();
+        let desired = names(&["mine"]);
+        let containers = vec![running("mine", vec![])];
+        assert_eq!(
+            unhealthy_from_containers(&app, &desired, &desired, &containers).len(),
+            1,
+            "portless custom service is unhealthy"
+        );
+        let containers = vec![running("mine", vec![pm("0.0.0.0", 18080, 80, "tcp")])];
+        assert_eq!(
+            unhealthy_from_containers(&app, &desired, &desired, &containers).len(),
+            1,
+            "LAN-exposed custom service is unhealthy"
+        );
+        let containers = vec![running("mine", vec![pm("127.0.0.1", 18080, 80, "tcp")])];
+        assert!(unhealthy_from_containers(&app, &desired, &desired, &containers).is_empty());
+    }
+
+    #[test]
+    fn named_service_not_in_desired_is_clear_error_no_ups() {
+        let (app, dir) = fake_recovery_app("not-desired", "retry-works");
+        let err = compose_up_recovering(
+            &app,
+            &names(&["sonarr"]),
+            &names(&["radarr", "jellyfin"]),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("sonarr"), "{err}");
+        assert!(err.contains("not in the desired"), "{err}");
+        assert!(err.contains("nothing was started"), "{err}");
+        // No doomed ups: podman was never invoked at all.
+        assert!(!dir.join("calls.log").exists());
+    }
+
+    #[test]
+    fn ps_failure_after_primary_success_warns_without_mutating() {
+        let (app, dir) = fake_recovery_app("ps-fail", "ps-fail");
+        let (_output, notes) =
+            compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("could not be verified")),
+            "{notes:?}"
+        );
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert_eq!(calls.matches(" up -d").count(), 1, "exactly one up: {calls}");
+        assert!(!calls.contains("--force-recreate"), "{calls}");
+    }
+
+    #[test]
+    fn recovery_deadline_caps_escalation() {
+        let (app, dir) = fake_recovery_app("deadline", "retry-works");
+        let err = compose_up_recovering_with_deadline(
+            &app,
+            &[],
+            &recovery_desired(),
+            false,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.contains("deadline"), "{err}");
+        assert!(err.contains("jellyfin"), "{err}");
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        // Primary only: no retry, no force-recreate, no rm round.
+        assert_eq!(calls.matches(" up -d").count(), 1, "{calls}");
+        assert!(!calls.contains("rm --force"), "{calls}");
     }
 }

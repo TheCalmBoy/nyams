@@ -2,7 +2,7 @@ use super::{Ctx, Outcome, Section};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const S: Section = Section::Api;
 
@@ -1201,6 +1201,400 @@ fn qbit_banned_outcome(at: &str) -> Outcome {
     )
 }
 
+/// Login-failure cooldown shared with reconcile via
+/// `qbit-state.json` in the install dir. Reconcile records
+/// rejected (15m) / banned (60m) logins by credential
+/// fingerprint and refuses to re-login inside the cooldown;
+/// doctor used to ignore that file and spend a login every run,
+/// so repeated `nyams doctor` with a wrong password walked
+/// straight into the IP ban reconcile exists to prevent, and a
+/// doctor failure was never recorded for the next `nyams start`.
+/// Doctor is std-only (no serde/SHA-512 for the fingerprint), so
+/// it matches records by `verifyBase` — conservative: any recent
+/// failure for this qBittorrent suppresses doctor's login even
+/// if the password was since fixed (the outcome says so, and
+/// `nyams start` still retries immediately on a credential
+/// change because reconcile matches the fingerprint). Doctor
+/// records its own rejected/banned login the same way, as a
+/// `doctor:<verifyBase>` fingerprint record reconcile's loader
+/// keeps/prunes/clears by verifyBase like any other, and
+/// reconcile honours a doctor-recorded ban (IP-level) before
+/// spending its own login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QbitCooldownKind {
+    Rejected,
+    Banned,
+}
+
+impl QbitCooldownKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            QbitCooldownKind::Rejected => "rejected",
+            QbitCooldownKind::Banned => "banned",
+        }
+    }
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "rejected" => Some(QbitCooldownKind::Rejected),
+            "banned" => Some(QbitCooldownKind::Banned),
+            _ => None,
+        }
+    }
+    fn cooldown_secs(self) -> u64 {
+        match self {
+            QbitCooldownKind::Rejected => 15 * 60,
+            QbitCooldownKind::Banned => 60 * 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QbitCooldown {
+    pub kind: QbitCooldownKind,
+    pub remaining_secs: u64,
+    pub verify_base: String,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `verifyBase` spellings reconcile may have recorded for this
+/// target: loopback-normalised for this-machine, the entered URL
+/// verbatim for another machine, plus the normalised entered
+/// base. Doctor's own records use the probe-host base.
+pub fn qbit_verify_bases(ctx: &Ctx, target: &QbitTarget) -> Vec<String> {
+    let scheme = if target.use_ssl { "https" } else { "http" };
+    let base = |host: &str| {
+        if target.url_base.is_empty() {
+            format!("{scheme}://{}", authority(host, target.port))
+        } else {
+            format!(
+                "{scheme}://{}/{}",
+                authority(host, target.port),
+                target.url_base
+            )
+        }
+    };
+    let mut bases = vec![base(&target.probe_host), base(&target.entered_host)];
+    if target.this_machine || target.entered_private_ip {
+        bases.push(base("127.0.0.1"));
+    }
+    if let Some(url) = ctx.get("QBITTORRENT_EXTERNAL_URL") {
+        let url = url.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            bases.push(url.to_string());
+        }
+    }
+    bases.sort();
+    bases.dedup();
+    bases
+}
+
+/// Minimal JSON string-field extraction from one object text
+/// (std-only; the state file shape is ours). Handles `\"`/`\\`
+/// escapes in the value; other escapes are kept verbatim, which
+/// only ever makes a verifyBase not match (fail-open to one
+/// login, never a false cooldown).
+fn json_string_field(object: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after_key = &object[object.find(&needle)? + needle.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let mut chars = after_colon.strip_prefix('"')?.chars();
+    let mut value = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                '"' => value.push('"'),
+                '\\' => value.push('\\'),
+                '/' => value.push('/'),
+                other => {
+                    value.push('\\');
+                    value.push(other);
+                }
+            },
+            ch => value.push(ch),
+        }
+    }
+}
+
+fn json_u64_field(object: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let after_key = &object[object.find(&needle)? + needle.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = after_colon
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// Object substrings of a JSON text (brace-matched, string-aware).
+/// The outer object is included; its first verifyBase/kind/atUnix
+/// are the first record's, and inner record objects are scanned
+/// separately, so an active later record is still found.
+fn json_objects(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for start in 0..bytes.len() {
+        if bytes[start] != b'{' {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for end in start..bytes.len() {
+            let b = bytes[end];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(&text[start..=end]);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Active cooldown in `qbit-state.json` text for any of `bases`.
+/// Pure core for tests. Future-dated records (clock moved) and
+/// expired records do not suppress a login.
+pub fn qbit_cooldown_in_state(
+    text: &str,
+    bases: &[String],
+    now: u64,
+) -> Option<QbitCooldown> {
+    let mut best: Option<QbitCooldown> = None;
+    for object in json_objects(text) {
+        let (Some(verify_base), Some(kind), Some(at_unix)) = (
+            json_string_field(object, "verifyBase"),
+            json_string_field(object, "kind")
+                .and_then(|k| QbitCooldownKind::parse(&k)),
+            json_u64_field(object, "atUnix"),
+        ) else {
+            continue;
+        };
+        if !bases.iter().any(|b| b == &verify_base) {
+            continue;
+        }
+        if at_unix > now.saturating_add(300) {
+            continue;
+        }
+        let elapsed = now.saturating_sub(at_unix);
+        let cooldown = kind.cooldown_secs();
+        if elapsed >= cooldown {
+            continue;
+        }
+        let candidate = QbitCooldown {
+            kind,
+            remaining_secs: cooldown - elapsed,
+            verify_base,
+        };
+        if best
+            .as_ref()
+            .map_or(true, |b| candidate.remaining_secs > b.remaining_secs)
+        {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => { use std::fmt::Write as _; let _ = write!(out, "\\u{:04x}", c as u32); }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// State-file text with doctor's failure record added, preserving
+/// everything else (applied-client fingerprints included) by
+/// textual insertion into `loginFailures`. `None` = do not write
+/// (corrupt/unexpected shape, or an active cooldown for this base
+/// already covers it — never clobber reconcile's state).
+pub fn qbit_state_with_doctor_record(
+    text: Option<&str>,
+    verify_base: &str,
+    kind: QbitCooldownKind,
+    now: u64,
+) -> Option<String> {
+    if let Some(existing) = text {
+        if qbit_cooldown_in_state(existing, &[verify_base.to_string()], now).is_some() {
+            return None;
+        }
+    }
+    let record = format!(
+        "{{\"fingerprint\":\"doctor:{}\",\"verifyBase\":\"{}\",\"kind\":\"{}\",\"atUnix\":{now}}}",
+        json_escape(verify_base),
+        json_escape(verify_base),
+        kind.as_str()
+    );
+    let Some(existing) = text.filter(|t| !t.trim().is_empty()) else {
+        return Some(format!(
+            "{{\"version\":1,\"loginFailures\":[{record}],\"appliedClients\":{{}}}}"
+        ));
+    };
+    // Insert into the existing loginFailures array.
+    if let Some(key_at) = existing.find("\"loginFailures\"") {
+        let after = &existing[key_at..];
+        if let Some(open_rel) = after.find('[') {
+            let open = key_at + open_rel;
+            // Matching ']', string-aware (IPv6 verifyBase has ']').
+            let bytes = existing.as_bytes();
+            let mut depth = 0i32;
+            let mut in_string = false;
+            let mut escaped = false;
+            for end in open..bytes.len() {
+                let b = bytes[end];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = existing[open + 1..end].trim();
+                            let sep = if inner.is_empty() { "" } else { "," };
+                            return Some(format!(
+                                "{}{sep}{record}{}",
+                                &existing[..end],
+                                &existing[end..]
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+    // No loginFailures key: add it to the top-level object.
+    let trimmed = existing.trim_end();
+    let close = trimmed.rfind('}')?;
+    let inner = trimmed[..close].trim_end();
+    let sep = if inner.ends_with('{') { "" } else { "," };
+    Some(format!(
+        "{inner}{sep}\"loginFailures\":[{record}]}}"
+    ))
+}
+
+fn qbit_state_path(ctx: &Ctx) -> Option<std::path::PathBuf> {
+    if ctx.install_dir.as_os_str().is_empty() || !ctx.install_dir.is_dir() {
+        return None;
+    }
+    Some(ctx.install_dir.join("qbit-state.json"))
+}
+
+/// Active cooldown for this target from the on-disk state file.
+fn qbit_cooldown(ctx: &Ctx, target: &QbitTarget) -> Option<QbitCooldown> {
+    let path = qbit_state_path(ctx)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    qbit_cooldown_in_state(&text, &qbit_verify_bases(ctx, target), now_unix())
+}
+
+/// Record doctor's rejected/banned login so the next doctor run
+/// (and reconcile's prune/clear logic) sees the cooldown.
+/// Best-effort, atomic tmp+rename, 0600, never through a symlink,
+/// never creates the install dir.
+fn record_qbit_cooldown(ctx: &Ctx, target: &QbitTarget, kind: QbitCooldownKind) {
+    let Some(path) = qbit_state_path(ctx) else {
+        return;
+    };
+    if std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return;
+    }
+    let existing = std::fs::read_to_string(&path).ok();
+    let bases = qbit_verify_bases(ctx, target);
+    // Record under the probe-host base (first candidate is the
+    // sorted list; prefer the exact probe base when present).
+    let scheme = if target.use_ssl { "https" } else { "http" };
+    let probe_base = if target.url_base.is_empty() {
+        format!("{scheme}://{}", target.probe_authority())
+    } else {
+        format!("{scheme}://{}/{}", target.probe_authority(), target.url_base)
+    };
+    let verify_base = if bases.iter().any(|b| b == &probe_base) {
+        probe_base
+    } else {
+        bases.into_iter().next().unwrap_or(probe_base)
+    };
+    let Some(updated) =
+        qbit_state_with_doctor_record(existing.as_deref(), &verify_base, kind, now_unix())
+    else {
+        return;
+    };
+    let tmp = ctx
+        .install_dir
+        .join(format!(".qbit-state.json.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(updated.as_bytes())?;
+        file.sync_all()
+    })();
+    if write.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Failure kind to record from a finished api.qbit outcome, if
+/// doctor's login (or a proven ban) just failed. Version-200 /
+/// verified / unreachable outcomes record nothing.
+fn doctor_login_failure_kind(outcome: &Outcome) -> Option<QbitCooldownKind> {
+    if outcome.detail.contains("login failed (Fails.)")
+        || outcome.detail.contains("login failed (HTTP 401)")
+    {
+        Some(QbitCooldownKind::Rejected)
+    } else if outcome.detail.contains("this IP is banned") {
+        Some(QbitCooldownKind::Banned)
+    } else {
+        None
+    }
+}
+
 /// Whether/how doctor may spend its one login attempt.
 enum QbitCreds<'a> {
     Configured(&'a str, &'a str),
@@ -1213,6 +1607,10 @@ enum QbitCreds<'a> {
     /// is unproven (no login-page fingerprint): credentials must
     /// not be sent to it, whatever is configured.
     UnprovenIdentity,
+    /// A recent rejected/banned login for this qBittorrent is in
+    /// cooldown (qbit-state.json): doctor must not spend another
+    /// login attempt towards the ban.
+    Cooldown(QbitCooldown),
 }
 
 /// Classify the single login attempt's result. Every arm says
@@ -1416,6 +1814,44 @@ fn qbit_outcome_inner(
                  WebUI or reverse proxy that hides the login page also blocks \
                  this proof), then nyams start",
             ),
+            QbitCreds::Cooldown(cooldown) => {
+                let remaining = if cooldown.remaining_secs >= 60 {
+                    format!("{}m", cooldown.remaining_secs.div_ceil(60))
+                } else {
+                    format!("{}s", cooldown.remaining_secs)
+                };
+                match cooldown.kind {
+                    QbitCooldownKind::Banned => Outcome::fail(
+                        "api.qbit",
+                        S,
+                        format!(
+                            "qBittorrent reachable at {at} but a login ban is in \
+                             cooldown ({remaining} remaining, recorded in \
+                             qbit-state.json); login not attempted, to avoid \
+                             extending the ban"
+                        ),
+                        QBIT_BAN_FIX,
+                    ),
+                    QbitCooldownKind::Rejected => Outcome::warn(
+                        "api.qbit",
+                        S,
+                        format!(
+                            "qBittorrent reachable at {at} but auth is required \
+                             (version probe HTTP {}) and a recent login was \
+                             rejected; login not attempted inside the {remaining} \
+                             cooldown (qbit-state.json), to avoid an IP ban",
+                            r.status
+                        ),
+                        format!(
+                            "if the credentials in dashboard/.env ({}) were fixed \
+                             since that failure, nyams start retries immediately; \
+                             otherwise wait out the cooldown, fix the credentials, \
+                             then nyams start",
+                            qbit_cred_env_names(target)
+                        ),
+                    ),
+                }
+            }
         },
         HttpProbe::Response(r) => Outcome::warn(
             "api.qbit",
@@ -1567,6 +2003,7 @@ pub fn qbit_diagnosis_outcome(
         &|_| false,
         &|_, _, _| HttpProbe::Refused,
         false,
+        None,
     )
 }
 
@@ -1610,6 +2047,7 @@ pub fn qbit_diagnosis_outcome_with_login(
         identity_proven,
         login,
         true,
+        None,
     )
 }
 
@@ -1631,6 +2069,7 @@ fn qbit_diagnosis_inner(
     identity_proven: &dyn Fn(&str) -> bool,
     login: &dyn Fn(&str, &str, &str) -> HttpProbe,
     creds_known: bool,
+    cooldown: Option<&QbitCooldown>,
 ) -> Outcome {
     let entered_authority = authority(&target.entered_host, target.port);
     let loopback_authority = authority("127.0.0.1", target.port);
@@ -1744,9 +2183,14 @@ fn qbit_diagnosis_inner(
         // otherwise loopback is an unproven service and the entered
         // address simply did not answer.
         let sanctioned = target.this_machine || entered_is_own;
-        let creds = if !creds_known {
-            QbitCreds::NotAttempted("no credentials available to this probe")
-        } else if sanctioned {
+        let creds = if sanctioned {
+            if let Some(cooldown) = &cooldown {
+                // Cooldown wins over spending the login (identity
+                // proof is not even consulted).
+                QbitCreds::Cooldown((*cooldown).clone())
+            } else if !creds_known {
+                QbitCreds::NotAttempted("no credentials available to this probe")
+            } else {
             match creds {
                 // Identity proof is consulted only when a login
                 // would actually be spent (not on a proven ban).
@@ -1761,6 +2205,7 @@ fn qbit_diagnosis_inner(
                 }
                 Some(_) => QbitCreds::UnprovenIdentity,
                 None => QbitCreds::Missing,
+            }
             }
         } else {
             QbitCreds::NotAttempted(
@@ -1808,7 +2253,9 @@ fn qbit_diagnosis_inner(
                 },
             );
         }
-        let creds = if creds_known {
+        let creds = if let Some(cooldown) = &cooldown {
+            QbitCreds::Cooldown((*cooldown).clone())
+        } else if creds_known {
             match creds {
                 Some((user, pass))
                     if matches!(
@@ -1977,7 +2424,16 @@ pub fn qbit_with_local_config(
     let auth_required = |probe: &HttpProbe| {
         matches!(probe, HttpProbe::Response(r) if r.status == 401 || r.status == 403)
     };
+    // Login-failure cooldown from qbit-state.json (reconcile's
+    // records and doctor's own): inside it, no login is spent.
+    let cooldown = qbit_cooldown(ctx, &target);
     let finish = |mut outcome: Outcome, auth: bool| {
+        // Record a rejected/banned login so repeated doctor runs
+        // (and the next start's prune/clear logic) respect the
+        // cooldown instead of burning another attempt.
+        if let Some(kind) = doctor_login_failure_kind(&outcome) {
+            record_qbit_cooldown(ctx, &target, kind);
+        }
         if let Some(conf) = conf {
             let hints = qbit_conf_hints(
                 conf,
@@ -1999,8 +2455,10 @@ pub fn qbit_with_local_config(
         );
         let at = target.probe_authority();
         // Identity is probed only when a login would be spent:
-        // auth required, no ban notice, credentials configured.
-        let proven = creds_ref.is_some()
+        // auth required, no ban notice, credentials configured,
+        // and no active login cooldown.
+        let proven = cooldown.is_none()
+            && creds_ref.is_some()
             && auth_required(&probe)
             && !matches!(
                 &probe,
@@ -2009,24 +2467,29 @@ pub fn qbit_with_local_config(
             )
             && identity_proven(&target.probe_host);
         let auth = auth_required(&probe);
-        let outcome = qbit_outcome_with_login(
-            &target,
-            &at,
-            &probe,
-            creds_ref,
-            proven,
-            &|user, pass| {
-                http_post_form(
-                    &target.probe_host,
-                    target.port,
-                    &target.login_path(),
-                    user,
-                    pass,
-                    &target.referer_for(&target.probe_host),
-                    ctx.probe_timeout,
-                )
-            },
-        );
+        let login = |user: &str, pass: &str| {
+            http_post_form(
+                &target.probe_host,
+                target.port,
+                &target.login_path(),
+                user,
+                pass,
+                &target.referer_for(&target.probe_host),
+                ctx.probe_timeout,
+            )
+        };
+        let outcome = match &cooldown {
+            Some(cooldown) => qbit_outcome_inner(
+                &target,
+                &at,
+                &probe,
+                &QbitCreds::Cooldown((*cooldown).clone()),
+                &login,
+            ),
+            None => {
+                qbit_outcome_with_login(&target, &at, &probe, creds_ref, proven, &login)
+            }
+        };
         return finish(outcome, auth);
     }
     // Private-IP candidate: probe loopback and the entered address
@@ -2053,7 +2516,7 @@ pub fn qbit_with_local_config(
         .parse::<IpAddr>()
         .is_ok_and(ip_is_own);
     let auth = auth_required(&loopback) || auth_required(&entered);
-    let outcome = qbit_diagnosis_outcome_with_login(
+    let outcome = qbit_diagnosis_inner(
         &target,
         &loopback,
         Some(&entered),
@@ -2073,6 +2536,8 @@ pub fn qbit_with_local_config(
                 ctx.probe_timeout,
             )
         },
+        true,
+        cooldown.as_ref(),
     );
     finish(outcome, auth)
 }
@@ -2126,4 +2591,123 @@ pub fn dashboard(ctx: &Ctx) -> Vec<Outcome> {
         port,
         http_get(host, port, "/login", &[], ctx.probe_timeout),
     )]
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const NOW: u64 = 1_700_000_000;
+
+    #[test]
+    fn cooldown_parsed_by_verify_base_and_expires() {
+        let text = r#"{"version":1,"loginFailures":[{"fingerprint":"abc","verifyBase":"http://127.0.0.1:8081","kind":"rejected","atUnix":1699999940},{"fingerprint":"def","verifyBase":"http://nas.local:8080","kind":"banned","atUnix":1699999940}],"appliedClients":{"download-client:Sonarr":"fp"}}"#;
+        let bases = vec!["http://127.0.0.1:8081".to_string()];
+        let cooldown = qbit_cooldown_in_state(text, &bases, NOW).unwrap();
+        assert_eq!(cooldown.kind, QbitCooldownKind::Rejected);
+        assert_eq!(cooldown.remaining_secs, 15 * 60 - 60);
+        // Other qBittorrent's record does not cool this one down.
+        assert!(qbit_cooldown_in_state(
+            text,
+            &["http://other.local:8080".to_string()],
+            NOW
+        )
+        .is_none());
+        // Expired and future-dated records do not suppress a login.
+        assert!(qbit_cooldown_in_state(text, &bases, NOW + 15 * 60).is_none());
+        assert!(qbit_cooldown_in_state(text, &bases, NOW - 10_000).is_none());
+        // Corrupt state is empty state, never a wedge.
+        assert!(qbit_cooldown_in_state("not json", &bases, NOW).is_none());
+    }
+
+    #[test]
+    fn doctor_record_preserves_applied_clients() {
+        let existing = r#"{"version":1,"loginFailures":[],"appliedClients":{"download-client:Sonarr":"fp-keep"}}"#;
+        let updated = qbit_state_with_doctor_record(
+            Some(existing),
+            "http://127.0.0.1:8081",
+            QbitCooldownKind::Rejected,
+            NOW,
+        )
+        .unwrap();
+        assert!(updated.contains("fp-keep"), "{updated}");
+        let cooldown = qbit_cooldown_in_state(
+            &updated,
+            &["http://127.0.0.1:8081".to_string()],
+            NOW + 30,
+        )
+        .unwrap();
+        assert_eq!(cooldown.remaining_secs, 15 * 60 - 30);
+        // Already cooling down: no duplicate record.
+        assert!(qbit_state_with_doctor_record(
+            Some(&updated),
+            "http://127.0.0.1:8081",
+            QbitCooldownKind::Rejected,
+            NOW + 30,
+        )
+        .is_none());
+        // Missing file: fresh state; IPv6 base with ']' survives
+        // a second insertion into the array.
+        let fresh = qbit_state_with_doctor_record(
+            None,
+            "http://[::1]:8080",
+            QbitCooldownKind::Banned,
+            NOW,
+        )
+        .unwrap();
+        let again = qbit_state_with_doctor_record(
+            Some(&fresh),
+            "http://127.0.0.1:8081",
+            QbitCooldownKind::Rejected,
+            NOW,
+        )
+        .unwrap();
+        assert!(again.contains("[::1]"), "{again}");
+        assert!(qbit_cooldown_in_state(
+            &again,
+            &["http://[::1]:8080".to_string()],
+            NOW
+        )
+        .is_some());
+        // Corrupt existing state is never clobbered.
+        assert!(qbit_state_with_doctor_record(
+            Some("garbage"),
+            "http://127.0.0.1:8081",
+            QbitCooldownKind::Rejected,
+            NOW,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn cooldown_suppresses_login_attempt() {
+        let target = QbitTarget::local();
+        let version = HttpProbe::Response(HttpResponse {
+            status: 403,
+            body: "Forbidden".into(),
+        });
+        let calls = Cell::new(0);
+        let cooldown = QbitCooldown {
+            kind: QbitCooldownKind::Rejected,
+            remaining_secs: 600,
+            verify_base: "http://127.0.0.1:8081".into(),
+        };
+        let out = qbit_outcome_inner(
+            &target,
+            "127.0.0.1:8081",
+            &version,
+            &QbitCreds::Cooldown(cooldown),
+            &|_, _| {
+                calls.set(calls.get() + 1);
+                HttpProbe::Response(HttpResponse {
+                    status: 204,
+                    body: String::new(),
+                })
+            },
+        );
+        assert_eq!(calls.get(), 0, "login spent inside cooldown");
+        assert!(out.detail.contains("cooldown"), "{}", out.detail);
+        assert!(out.detail.contains("login not attempted"), "{}", out.detail);
+    }
 }

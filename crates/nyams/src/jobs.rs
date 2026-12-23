@@ -14,7 +14,9 @@
 //! should use [`record_in`]/[`list_in`] with `app.install_dir` so the
 //! record lands where that install actually lives.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +27,12 @@ pub const MAX_JOBS: usize = 50;
 /// chatty failure cannot bloat `jobs.json` or the Activity page.
 const MAX_DETAIL_CHARS: usize = 2_000;
 const MAX_LABEL_CHARS: usize = 200;
+const MAX_WHEN_CHARS: usize = 64;
+/// Hard cap on `jobs.json` reads: 50 jobs x capped fields is ~120 KiB
+/// worst case, so 256 KiB is generous. A bloated/restored/hostile file
+/// is treated as empty history instead of being slurped + parsed in
+/// full on every dashboard poll.
+const MAX_JOBS_FILE_BYTES: u64 = 256 * 1024;
 
 /// One recorded operation. `when` is a display string
 /// (`YYYY-MM-DD HH:MM UTC`) because that is all the dashboard renders;
@@ -52,16 +60,18 @@ impl Job {
 
     fn from_value(v: &serde_json::Value) -> Option<Job> {
         let obj = v.as_object()?;
+        // Cap every field on read too: a legacy/crafted file must not
+        // serve a multi-MB label/detail verbatim forever just because
+        // the write-side caps did not exist when it was written.
         Some(Job {
             id: obj.get("id")?.as_u64()?,
-            label: obj.get("label")?.as_str()?.to_owned(),
-            status: obj.get("status")?.as_str()?.to_owned(),
-            when: obj.get("when")?.as_str()?.to_owned(),
-            detail: obj
-                .get("detail")
-                .and_then(|d| d.as_str())
-                .unwrap_or_default()
-                .to_owned(),
+            label: truncate_chars(obj.get("label")?.as_str()?, MAX_LABEL_CHARS),
+            status: truncate_chars(obj.get("status")?.as_str()?, MAX_LABEL_CHARS),
+            when: truncate_chars(obj.get("when")?.as_str()?, MAX_WHEN_CHARS),
+            detail: truncate_chars(
+                obj.get("detail").and_then(|d| d.as_str()).unwrap_or_default(),
+                MAX_DETAIL_CHARS,
+            ),
         })
     }
 }
@@ -97,25 +107,42 @@ fn jobs_path(install_dir: &Path) -> PathBuf {
     install_dir.join("jobs.json")
 }
 
-/// Read the persisted ring. Missing/corrupt/wrong-shape = empty vec.
+/// Read the persisted ring. Missing/corrupt/wrong-shape/oversize =
+/// empty vec. The read is byte-capped (`take(cap + 1)`): never slurp
+/// an unbounded file on the poll path.
 fn read_disk(install_dir: &Path) -> Vec<Job> {
-    let Ok(text) = std::fs::read_to_string(jobs_path(install_dir)) else {
+    let Ok(file) = std::fs::File::open(jobs_path(install_dir)) else {
         return Vec::new();
     };
+    let mut text = String::new();
+    if file
+        .take(MAX_JOBS_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .is_err()
+        || text.len() as u64 > MAX_JOBS_FILE_BYTES
+    {
+        return Vec::new();
+    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Vec::new();
     };
     let Some(items) = value.as_array() else {
         return Vec::new();
     };
-    let mut jobs: Vec<Job> = items.iter().filter_map(Job::from_value).collect();
+    // Only the newest MAX_JOBS entries can survive the trim; do not
+    // clone/convert the rest of a long legacy array.
+    let start = items.len().saturating_sub(MAX_JOBS);
+    let mut jobs: Vec<Job> = items[start..].iter().filter_map(Job::from_value).collect();
     trim(&mut jobs);
     jobs
 }
 
 /// Atomic best-effort persist: write a temp file in the same dir, then
 /// rename over `jobs.json`, so a crash mid-write cannot truncate the
-/// history. `0600` on unix (details can contain paths/errors).
+/// history. The temp file is created `O_EXCL` (`create_new`) under a
+/// unique name at mode 0600 *before* any bytes land: a pre-planted
+/// symlink at a predictable tmp path is never followed/truncated, and
+/// there is no world-readable window (details can contain paths/errors).
 fn write_disk(install_dir: &Path, jobs: &[Job]) {
     if std::fs::create_dir_all(install_dir).is_err() {
         return;
@@ -124,17 +151,41 @@ fn write_disk(install_dir: &Path, jobs: &[Job]) {
     let Ok(text) = serde_json::to_string(&values) else {
         return;
     };
-    let tmp = install_dir.join(format!(".jobs.json.tmp-{}", std::process::id()));
-    if std::fs::write(&tmp, text).is_err() {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = install_dir.join(format!(
+            ".jobs.json.tmp-{}-{seq}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        };
+        if file.write_all(text.as_bytes()).is_err() || file.sync_all().is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        drop(file);
+        if std::fs::rename(&tmp, jobs_path(install_dir)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        // Best-effort directory fsync so the rename itself is durable.
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(install_dir) {
+            let _ = dir.sync_all();
+        }
         return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    if std::fs::rename(&tmp, jobs_path(install_dir)).is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -181,9 +232,16 @@ fn now_display() -> String {
 /// Best-effort and infallible by design: recording must never fail the
 /// operation it describes. Merges with whatever is on disk first, so a
 /// CLI process and the dashboard do not clobber each other's history
-/// (last writer still wins a simultaneous race; acceptable for an
+/// (in-process writers are serialized by a lock; a simultaneous
+/// cross-process writer can still win last, acceptable for an
 /// activity feed, and the rename keeps the file itself uncorrupted).
 pub fn record_in(install_dir: &Path, label: &str, status: &str, detail: &str) {
+    // Serialize the whole read-modify-write in-process: parallel
+    // dashboard jobs / CLI threads must not lose each other's entries
+    // (or race the temp file). Cross-process writers can still race
+    // last-writer-wins; the rename keeps the file itself uncorrupted.
+    static RECORD_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jobs = read_disk(install_dir);
     if jobs.is_empty() {
         jobs = memory_for(install_dir);
@@ -270,6 +328,70 @@ mod tests {
         record_in(&dir, "big", "failed", &"x".repeat(10_000));
         let jobs = read_disk(&dir);
         assert!(jobs.last().unwrap().detail.chars().count() <= MAX_DETAIL_CHARS + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_file_is_empty_and_legacy_fields_capped_on_read() {
+        let dir = temp_dir("oversize");
+        // Valid JSON but over the byte cap: refused wholesale, no slurp.
+        let big = format!("[{}]", " ".repeat((MAX_JOBS_FILE_BYTES + 10) as usize));
+        std::fs::write(jobs_path(&dir), big).unwrap();
+        assert!(read_disk(&dir).is_empty());
+        // Legacy uncapped fields are truncated on read, not served raw.
+        let legacy = serde_json::json!([{
+            "id": 7,
+            "label": "l".repeat(5_000),
+            "status": "s".repeat(5_000),
+            "when": "w".repeat(5_000),
+            "detail": "d".repeat(50_000),
+        }]);
+        std::fs::write(jobs_path(&dir), legacy.to_string()).unwrap();
+        let jobs = read_disk(&dir);
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].label.chars().count() <= MAX_LABEL_CHARS + 1);
+        assert!(jobs[0].status.chars().count() <= MAX_LABEL_CHARS + 1);
+        assert!(jobs[0].when.chars().count() <= MAX_WHEN_CHARS + 1);
+        assert!(jobs[0].detail.chars().count() <= MAX_DETAIL_CHARS + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_records_lose_nothing_and_tmp_symlink_not_followed() {
+        let dir = temp_dir("concurrent");
+        // Pre-planted symlink at the old predictable tmp name: the
+        // O_EXCL unique-name writer must never truncate its target.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(
+            &victim,
+            dir.join(format!(".jobs.json.tmp-{}", std::process::id())),
+        );
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    record_in(&dir, &format!("job {i}"), "succeeded", "ok")
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let jobs = read_disk(&dir);
+        assert_eq!(jobs.len(), 20, "serialized record_in must keep every entry");
+        let mut ids: Vec<u64> = jobs.iter().map(|j| j.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 20, "ids must be unique under concurrency");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(jobs_path(&dir)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "jobs.json must be 0600");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,7 +33,6 @@ nav a[aria-current="page"]{color:var(--text);background:var(--surface2);box-shad
 main{padding:30px 36px 64px;max-width:1460px;width:100%;margin:0 auto;min-width:0}
 h1{font-size:30px;margin:0;letter-spacing:-.02em;text-wrap:balance}h2{font-size:16px;margin:0 0 12px;letter-spacing:.01em}
 .sub{color:var(--muted);margin:5px 0 22px;max-width:72ch}
-.page-head{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap}.page-head .spacer{flex:1}
 .btn{min-height:40px;display:inline-flex;align-items:center;gap:7px;padding:8px 15px;border:1px solid var(--rule);border-radius:10px;background:var(--surface);cursor:pointer;text-decoration:none;color:var(--text);touch-action:manipulation;font-weight:550}
 .btn:hover{border-color:var(--accent);background:var(--surface2)}.btn.primary{background:var(--accent-bg);border-color:var(--accent-bg);color:var(--on-accent);font-weight:700}
 .btn.danger{background:var(--danger-bg);color:var(--red);border-color:var(--red)}.btn:disabled{opacity:.55;cursor:not-allowed}
@@ -91,11 +90,8 @@ h1{font-size:30px;margin:0;letter-spacing:-.02em;text-wrap:balance}h2{font-size:
 .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:0 0 16px}
 .field{display:grid;gap:4px}.field label{font-size:13px;color:var(--muted)}
 .field input,.field select{min-height:42px;padding:8px 12px;border:1px solid var(--rule);border-radius:10px;background:var(--surface);color:var(--text)}
-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius);overflow:hidden}
-th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--rule);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-th{color:var(--muted);font-size:13px}
 .card{background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius);padding:18px;min-width:0}
-.stack{display:grid;gap:22px}.desc{color:var(--muted)}
+.desc{color:var(--muted)}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:7px 20px}.kv dt{color:var(--muted)}.kv dd{margin:0;overflow-wrap:anywhere}
 dialog{background:var(--surface);color:var(--text);border:1px solid var(--rule);border-radius:14px;max-width:min(560px,92vw);width:100%;padding:22px;overscroll-behavior:contain}
 dialog::backdrop{background:#000a}dialog h2{margin-top:0}
@@ -112,10 +108,8 @@ pre.logs{max-height:55vh;overflow:auto;background:var(--bg2);border:1px solid va
 @media (max-width:1180px){.cols{grid-template-columns:1fr}.hero{grid-template-columns:auto minmax(0,1fr)}.hero-actions{grid-column:1/-1;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
 @media (max-width:900px){.shell{grid-template-columns:1fr}aside.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;border-bottom:1px solid var(--rule);padding:14px 16px}nav{display:flex;margin:0;flex-wrap:wrap}.side-foot{margin:0 0 0 auto;display:flex;align-items:center}.side-status{display:none}main{padding:22px 16px 48px}}
 @media (max-width:700px){.svc-head{display:none}.svc{grid-template-columns:minmax(0,1fr) auto}.svc .num,.svc .ram{display:none}.hero{grid-template-columns:1fr;justify-items:start}}
-.nav-ic{width:9px;height:9px;border-radius:3px;background:var(--accent);flex:none;opacity:.75}
 .svc-head,.svc{grid-template-columns:minmax(165px,1.35fr) 106px 62px 104px auto;gap:10px}
 .svc-actions .btn.small{padding:5px 8px}
-.panel{overflow:hidden}
 .feed+p a{display:inline-block;padding:6px 2px}
 @media (max-width:1180px){.svc-head,.svc{grid-template-columns:minmax(165px,1.35fr) 106px 62px auto}.svc .ram,.svc-head span:nth-child(4){display:none}}
 @media (max-width:700px){.svc{grid-template-columns:minmax(0,1fr) auto}.svc-actions{grid-column:1/-1;justify-content:flex-start;flex-wrap:wrap}.hero-actions{min-width:0;width:100%}}
@@ -123,8 +117,7 @@ pre.logs{max-height:55vh;overflow:auto;background:var(--bg2);border:1px solid va
 @media (min-width:1181px){.cols{grid-template-columns:minmax(0,1.72fr) minmax(330px,1fr)}.svc-head,.svc{grid-template-columns:minmax(150px,1.25fr) 102px 56px 92px auto;gap:8px}.svc-id{gap:9px}.mono{width:36px;height:36px}}
 
 /* ---- 0.2.6 layout fixes: activity rows, doctor/warn labels, no crop ---- */
-html,body{overflow-x:clip;max-width:100%}
-.shell{width:100%}aside.side{min-width:0;overflow:hidden}main{overflow-x:clip}
+.shell{width:100%}aside.side{min-width:0}
 .activity{padding:6px 18px}
 .act-head,.act-row{display:grid;grid-template-columns:150px minmax(140px,220px) 92px minmax(0,1fr);gap:14px;align-items:start;padding:11px 4px}
 .act-head{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em;border-bottom:1px solid var(--rule)}
@@ -140,6 +133,90 @@ html,body{overflow-x:clip;max-width:100%}
 .queue.doctor-list .what{min-width:0}.queue.doctor-list .what strong{overflow-wrap:anywhere;font-weight:550}
 .feed p{overflow-wrap:anywhere}
 @media (max-width:900px){.act-head{display:none}.act-row{grid-template-columns:minmax(0,1fr) auto}.act-when{grid-column:1}.act-op{grid-column:1}.act-detail{grid-column:1/-1}}
+
+/* ---- 0.2.7 UI audit fixes (S1/S2) ----
+   Service rows respond to PANEL width (container queries), not viewport:
+   Overview's half-width panel and Services' full-width panel get the
+   layout that fits, so rows can never crop at 1181-1440px. */
+.panel{container-type:inline-size}
+.svc-head,.svc{grid-template-columns:minmax(180px,1.4fr) 108px 58px 118px auto;gap:10px}
+.svc{grid-template-areas:"id status port ram actions"}
+.svc .ram{display:grid}.svc-head span:nth-child(4){display:block}
+.svc-id{grid-area:id}.svc-status{grid-area:status}.svc-port{grid-area:port}
+.svc .ram{grid-area:ram}.svc-actions{grid-area:actions}
+.svc-id p{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+@container (max-width:800px){
+  .svc-head{display:none}
+  .svc{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"id status" "port ram" "actions actions";row-gap:6px}
+  .svc-port{display:block}.svc .ram{display:grid;text-align:right}.svc .ram .meter{display:none}
+  .svc-actions{justify-content:flex-start;flex-wrap:wrap}
+}
+/* Sidebar: short heights scroll instead of clipping Theme/Sign out */
+aside.side{height:100dvh;overflow-y:auto;overflow-x:hidden}
+aside.side nav,aside.side .brand,.side-foot{flex:none}
+main:focus,h1:focus{outline:none}
+/* Health ring colour = verdict */
+.ring{--ring:var(--amber);background:conic-gradient(var(--ring) calc(var(--p)*1%),var(--surface2) 0)}
+.ring.ok{--ring:var(--green)}.ring.warn{--ring:var(--amber)}
+.ring.bad{--ring:var(--red)}.ring.neutral{--ring:var(--muted)}
+.ring-in b{font-size:26px}
+/* 44px touch targets */
+.btn{min-height:44px}.btn.small{min-height:44px;padding:8px 12px}
+.switch{width:52px;height:44px;background:transparent;border:0}
+.switch::before{content:"";position:absolute;top:50%;left:3px;transform:translateY(-50%);width:46px;height:27px;border:1px solid var(--rule);border-radius:99px;background:var(--surface2)}
+.switch::after{top:50%;transform:translateY(-50%);left:7px}
+.switch[aria-checked="true"]{background:transparent}
+.switch[aria-checked="true"]::before{background:var(--green)}
+.switch[aria-checked="true"]::after{left:26px}
+.switch:disabled{opacity:.55;cursor:not-allowed}
+.check{min-height:44px}.check input{width:24px;height:24px;flex:none}
+.feed+p a{display:inline-flex;align-items:center;min-height:44px;padding:6px 2px}
+details summary{min-height:32px}
+/* Toast: popover top layer, above modal dialogs; dismissible */
+.toast-wrap{border:0;padding:0;margin:0;background:transparent;overflow:visible}
+.toast{display:flex;gap:10px;align-items:center}
+.toast-x{min-width:44px;min-height:44px;margin:-8px -10px -8px 0;border:0;background:transparent;color:inherit;font-size:20px;cursor:pointer;border-radius:8px}
+/* Doctor: summary, sections, fix text, collapsed passes */
+.doc-section{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:16px 0 8px}
+.doc-fix{margin:3px 0 0;color:var(--muted);font-size:13.5px;overflow-wrap:anywhere}
+.doc-passes{margin-top:16px}.doc-passes summary{cursor:pointer;color:var(--accent);padding:8px 0}
+.doc-passes ul{margin-top:8px}
+.queue.doctor-list li{grid-template-columns:72px minmax(0,1fr)}
+.sev.skip{color:var(--muted)}
+.dot.warn{background:var(--amber)}
+.act-row .sev{border:1px solid currentColor;border-radius:99px;padding:2px 8px;white-space:nowrap}
+/* Confirm dialog + dirty chip + misc S2 */
+.confirm-field{margin:12px 0}
+.confirm-field input{width:100%;min-height:44px;padding:8px 12px;border:1px solid var(--rule);border-radius:10px;background:var(--bg2);color:var(--text)}
+dialog{max-height:92dvh;overflow:auto}
+.chip.dirty{color:var(--amber);border-color:var(--amber)}
+.gauge{grid-template-columns:44px minmax(0,1fr) auto}
+.toolbar .field{flex:1 1 220px;max-width:420px}
+.toolbar .field input,.toolbar .field select{width:100%}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+/* Mobile top bar: one nav row (scrollable), status kept compact */
+@media (max-width:900px){
+  aside.side{height:auto;overflow:visible}
+  nav{flex-wrap:nowrap;overflow-x:auto;max-width:100%}
+  nav a{white-space:nowrap}
+  .side-status{display:block;border:0;padding:0;background:transparent}
+  .side-host{display:none}
+  .side-foot{flex-direction:row;align-items:center;gap:10px}
+}
+@media (max-width:640px){.brand small{display:none}.side-status{display:none}}
+@media (prefers-contrast:more){
+  :root{--muted:#c3d2ea;--rule:#41557a}
+  html[data-theme="light"]{--muted:#2c3d57;--rule:#7d93b5}
+}
+@media (forced-colors:active){
+  .dot,.qn,.badge,.pill,.chip,.sev{border:1px solid CanvasText}
+  .meter{border:1px solid CanvasText}.meter i{background:Highlight}
+  .ring{border:3px solid CanvasText;background:none}
+  .switch::before{border:1px solid CanvasText;background:Canvas}
+  .switch::after{background:CanvasText}
+  .switch[aria-checked="true"]::before{background:Highlight}
+  .mono{border:1px solid CanvasText}
+}
 </style>
 </head>
 <body>
@@ -234,10 +311,7 @@ function useRoute() {
   };
   const [route, setRoute] = useState(get);
   useEffect(() => { const f = () => { setRoute(get()); }; addEventListener("hashchange", f); return () => removeEventListener("hashchange", f); }, []);
-  useEffect(() => {
-    document.title = `Nyams · ${routes.find(([k]) => k === route)[1]}`;
-    document.querySelector("main h1")?.focus({ preventScroll: true });
-  }, [route]);
+  useEffect(() => { document.title = `Nyams · ${routes.find(([k]) => k === route)[1]}`; }, [route]);
   return route;
 }
 
@@ -247,70 +321,108 @@ function Pill({ s }) {
   return html`<span class="pill"><span class="dot ${cls}" aria-hidden="true"></span>${label}</span>`;
 }
 
+const normText = t => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const dedupeAttention = list => [...new Map(list.map(a => [`${a.title}|${a.detail}`, a])).values()];
+const jobSev = st => st === "succeeded" ? "ok" : (st === "failed" || st === "error") ? "bad"
+  : (st === "running" || st === "queued" || st === "pending") ? "warn" : "skip";
+/* Monogram letter must stay legible on light brand colours (radarr amber etc). */
+const monoText = hex => {
+  const n = parseInt(hex.slice(1), 16), [r, g, b] = [n >> 16 & 255, n >> 8 & 255, n & 255]
+    .map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
+  return (.2126 * r + .7152 * g + .0722 * b) > .32 ? "#14100a" : "#fff";
+};
 const COLORS = { jellyfin: "#7b5cd6", sonarr: "#2e9be6", radarr: "#e6b93d", lidarr: "#3fae6a", prowlarr: "#d65c5c", qbittorrent: "#4a7dd6", bazarr: "#c65cd6", seerr: "#5c8ad6", flaresolverr: "#d67b3d" };
 const ICONS = { overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', services: 'M4 6h16M4 12h16M4 18h16', activity: 'M3 12h4l3-8 4 16 3-8h4', settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2' };
-function ServiceCard({ s, act }) {
-  const ramPct = s.memoryBytes ? Math.min(100, s.memoryBytes / 4e8 * 100) : 0;
+function ServiceCard({ s, act, busy, hostBytes }) {
+  const ramPct = s.memoryBytes && hostBytes ? Math.min(100, s.memoryBytes / hostBytes * 100) : 0;
+  const bg = COLORS[s.name] || "#3b6fe0";
   return html`<article class="svc">
-    <div class="svc-id"><span class="mono" style=${`background:${COLORS[s.name] || "#3b6fe0"}`} aria-hidden="true">${s.title.slice(0, 1)}</span>
-      <div style="min-width:0"><h3 title=${s.title}>${s.title}</h3><p title=${s.description}>${s.description}</p></div></div>
-    <span><${Pill} s=${s}/></span>
-    <span class="num">${s.mode === "external" ? "External" : s.port ? `:${s.port}` : "—"}</span>
-    <span class="ram"><span class="num">${s.memoryBytes ? fmtBytes(s.memoryBytes) + " RAM" : "—"}${s.cpuPercent != null ? ` · ${s.cpuPercent}%` : ""}</span>
-      <span class="meter" role="img" aria-label=${`${s.title} memory`}><i style=${`width:${ramPct}%`}></i></span></span>
+    <div class="svc-id"><span class="mono" style=${`background:${bg};color:${monoText(bg)}`} aria-hidden="true">${s.title.slice(0, 1)}</span>
+      <div style="min-width:0"><h3 title=${s.title}>${s.title}</h3><p>${s.description}</p></div></div>
+    <span class="svc-status"><${Pill} s=${s}/></span>
+    <span class="num svc-port">${s.mode === "external" ? "External" : s.port ? `:${s.port}` : "—"}</span>
+    <span class="ram"><span class="num">${s.memoryBytes ? fmtBytes(s.memoryBytes) + " RAM" : "—"}${s.cpuPercent != null ? ` · ${s.cpuPercent}% CPU` : ""}</span>
+      ${hostBytes ? html`<span class="meter" role="img" aria-label=${`${s.title} memory ${fmtBytes(s.memoryBytes)} of ${fmtBytes(hostBytes)} host RAM`}><i style=${`width:${ramPct}%`}></i></span>` : ""}</span>
     <span class="svc-actions">
-      ${s.url && html`<a class="btn small primary" href=${s.url} target="_blank" rel="noopener noreferrer">Open</a>`}
-      <button class="btn small ghost" onClick=${() => act("manage", s)}>Manage</button>
-      <button class="btn small ghost" onClick=${() => act("logs", s)}>Logs</button>
-      <button class="switch" role="switch" aria-checked=${s.enabled} aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`}
+      ${s.url && html`<a class="btn small primary" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
+      <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>
+      <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
+      <button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled} aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`}
         onClick=${() => act("toggle", s)}></button>
     </span></article>`;
 }
-function ServiceTable({ list, act }) {
+function ServiceTable({ list, act, busy, hostBytes }) {
   return html`<div><div class="svc-head" aria-hidden="true"><span>Service</span><span>Status</span><span>Port</span><span>Memory · CPU</span><span></span></div>
-  ${list.map(s => html`<${ServiceCard} key=${s.name} s=${s} act=${act}/>` )}</div>`;
+  ${list.map(s => html`<${ServiceCard} key=${s.name} s=${s} act=${act} busy=${busy} hostBytes=${hostBytes}/>` )}</div>`;
 }
 
-function Hero({ d, act, score, verdict }) {
+function Hero({ d, act, busy, score, verdict, level, doc, stoppedEnabled }) {
   const r = d.resources;
+  const attn = dedupeAttention(d.attention);
+  const ringPct = score != null ? score : (d.summary.total ? d.summary.running / d.summary.total * 100 : 0);
+  const ringMain = score != null ? score : `${d.summary.running}/${d.summary.total}`;
+  const ringLabel = score != null ? "doctor" : "running";
+  const detail = attn.length
+    ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue below.`
+    : stoppedEnabled ? `${stoppedEnabled} enabled service${stoppedEnabled > 1 ? "s are" : " is"} stopped. Start the stack, or disable ${stoppedEnabled > 1 ? "them" : "it"} if that is intentional.`
+    : doc.scored ? `Latest doctor checks: ${doc.pass} pass, ${doc.warn} warn, ${doc.fail} fail${doc.skip ? `, ${doc.skip} skipped` : ""}.`
+    : "No warnings reported. Doctor results appear in Settings once checks run.";
   return html`<section class="hero" aria-label="Stack health">
-    <div class="ring" style=${`--p:${score}`} role="img" aria-label=${`Health score ${score} of 100`}>
-      <div class="ring-in"><b>${score}</b><span>health</span></div></div>
+    <div class="ring ${level}" style=${`--p:${ringPct}`} role="img"
+      aria-label=${score != null ? `Doctor score ${score} of 100 (${doc.pass} pass, ${doc.warn} warn, ${doc.fail} fail) — ${verdict}` : `${d.summary.running} of ${d.summary.total} services running — ${verdict}`}>
+      <div class="ring-in"><b>${ringMain}</b><span>${ringLabel}</span></div></div>
     <div><h2>${verdict}</h2>
-      <p>${d.attention.length ? `${d.attention.length} item${d.attention.length > 1 ? "s" : ""} in the fix queue on the right. Wiring (download client, mappings, indexers) reconciles itself on start.` : "Podman connected, wiring reconciled, nothing needs you."}</p>
+      <p>${detail}</p>
       <div class="chips">
         <span class="chip"><span class="dot running"></span>${d.summary.running} running</span>
         <span class="chip"><span class="dot stopped"></span>${d.summary.stopped} stopped</span>
         <span class="chip"><span class="dot external"></span>${d.summary.external} external</span>
         <span class="chip">Disk ${r.diskUsedPercent != null ? `${r.diskUsedPercent}% · ${fmtBytes(r.diskFreeBytes)} free` : "—"}</span>
         <span class="chip">RAM ${fmtBytes(r.memoryBytes)} / ${fmtBytes(r.hostMemoryBytes)}</span>
+        ${doc.scored ? html`<span class="chip">Doctor ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail</span>` : ""}
       </div></div>
     <div class="hero-actions">
-      <button class="btn primary" onClick=${() => act("start")}>Start stack</button>
-      <button class="btn" onClick=${() => act("restart")}>Restart</button>
-      <button class="btn" onClick=${() => act("update")}>Update stack</button>
-      <button class="btn" onClick=${() => act("backup")}>Back up now</button>
+      <button class="btn primary" disabled=${busy} onClick=${() => act("start")}>Start stack</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("restart")}>Restart stack</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("update")}>Update stack</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
     </div></section>`;
 }
 
-function Overview({ d, act }) {
-  const bad = d.attention.filter(a => a.sev === "bad").length;
-  const score = Math.max(5, 100 - d.attention.length * 7 - (d.summary.stopped * 4));
-  const verdict = bad ? "Needs a fix" : d.attention.length ? "Running, with warnings" : "All healthy";
+function doctorCounts(doctor) {
+  const c = { pass: 0, warn: 0, fail: 0, skip: 0 };
+  for (const x of doctor) c[x.sev === "ok" ? "pass" : x.sev === "bad" ? "fail" : x.sev === "warn" ? "warn" : "skip"]++;
+  c.scored = c.pass + c.warn + c.fail;
+  return c;
+}
+function Overview({ d, act, busy }) {
+  const attn = dedupeAttention(d.attention);
+  const doc = doctorCounts(d.doctor);
+  /* Score is the doctor pass rate (warn = half), never invented weights.
+     No doctor data -> no score; the ring shows running/total instead. */
+  const score = doc.scored ? Math.round((doc.pass + doc.warn * 0.5) / doc.scored * 100) : null;
+  const stoppedEnabled = d.services.filter(s => s.enabled && s.mode !== "external" && s.state === "stopped").length;
+  const level = (attn.some(a => a.sev === "bad") || doc.fail) ? "bad"
+    : (attn.length || doc.warn || stoppedEnabled) ? "warn" : d.services.length ? "ok" : "neutral";
+  const verdict = level === "bad" ? "Needs a fix"
+    : (attn.length || doc.warn) ? "Running, with warnings"
+    : stoppedEnabled ? "Some services are stopped"
+    : d.services.length ? "All healthy" : "No services yet";
   return html`<div class="overview"><h1 tabindex="-1">Overview</h1><p class="sub">Health, fixes, services and this machine — one screen, nothing buried.</p>
-  <${Hero} d=${d} act=${act} score=${score} verdict=${verdict}/>
+  <${Hero} d=${d} act=${act} busy=${busy} score=${score} verdict=${verdict} level=${level} doc=${doc} stoppedEnabled=${stoppedEnabled}/>
   <div class="cols">
-    <section class="panel" aria-label="Services"><h2>Services <span class="badge">${d.services.length}</span></h2>
-      ${d.services.length ? html`<${ServiceTable} list=${d.services} act=${act}/>` : html`<p class="desc">No services reported yet.</p>`}</section>
-    <${Rail} d=${d} act=${act}/>
+    <section class="panel" aria-label="Services"><h2>Services <span class="badge" aria-hidden="true">${d.services.length}</span></h2>
+      ${d.services.length ? html`<${ServiceTable} list=${d.services} act=${act} busy=${busy} hostBytes=${d.resources.hostMemoryBytes}/>` : html`<p class="desc">No services reported yet.</p>`}</section>
+    <${Rail} d=${d} act=${act} busy=${busy}/>
   </div></div>`;
 }
 
-function FixQueue({ d, act }) {
-  return html`<section class="panel" aria-label="Needs attention"><h2>Fix queue ${d.attention.length > 0 && html`<span class="badge warn">${d.attention.length}</span>`}</h2>
-        ${d.attention.length ? html`<ol class="queue">${d.attention.map((a, i) => html`<li key=${a.title}>
-          <span class="qn ${a.sev}">${i + 1}</span><div><strong>${a.title}</strong><p>${a.detail}</p>
-          <button class="btn small ${a.sev === "bad" ? "primary" : ""}" onClick=${() => act("fix", a)}>${a.fix}</button></div></li>`)}</ol>`
+function FixQueue({ d, act, busy }) {
+  const attn = dedupeAttention(d.attention);
+  return html`<section class="panel" aria-label="Needs attention"><h2>Fix queue ${attn.length > 0 && html`<span class="badge warn" aria-hidden="true">${attn.length}</span>`}</h2>
+        ${attn.length ? html`<ul class="queue">${attn.map((a, i) => html`<li key=${`${a.title}|${a.detail}|${i}`}>
+          <span class="qn ${a.sev}" aria-hidden="true">!</span><div><strong><span class="sr-only">${a.sev === "bad" ? "Problem: " : "Warning: "}</span>${a.title}</strong><p>${a.detail}</p>
+          <button class="btn small ${a.sev === "bad" ? "primary" : ""}" disabled=${busy} aria-label=${`${a.fix} — ${a.title}`} onClick=${() => act("fix", a)}>${a.fix}</button></div></li>`)}</ul>`
         : html`<p class="desc">Nothing needs attention.</p>`}</section>`;
 }
 function Machine({ d }) {
@@ -318,25 +430,32 @@ function Machine({ d }) {
   const ramPct = r.memoryBytes != null && r.hostMemoryBytes ? Math.min(100, r.memoryBytes / r.hostMemoryBytes * 100) : 0;
   return html`<section class="panel" aria-label="This machine"><h2>This machine</h2>
         <div class="gauge"><span class="lbl">CPU</span><span class="meter" role="img" aria-label=${`CPU ${r.cpuPercent ?? "unknown"} percent`}><i style=${`width:${Math.min(100, r.cpuPercent || 0)}%`}></i></span><b>${r.cpuPercent != null ? `${r.cpuPercent}%` : "—"}</b></div>
-        <div class="gauge"><span class="lbl">RAM</span><span class="meter" role="img" aria-label="RAM usage"><i style=${`width:${ramPct}%`}></i></span><b>${fmtBytes(r.memoryBytes)}</b></div>
+        <div class="gauge"><span class="lbl">RAM</span><span class="meter" role="img" aria-label=${`RAM ${fmtBytes(r.memoryBytes)} of ${fmtBytes(r.hostMemoryBytes)}${r.hostMemoryBytes ? `, ${Math.round(ramPct)} percent` : ""}`}><i style=${`width:${ramPct}%`}></i></span><b>${fmtBytes(r.memoryBytes)}</b></div>
         <div class="gauge"><span class="lbl">Disk</span><span class="meter" role="img" aria-label=${`Disk ${r.diskUsedPercent ?? "unknown"} percent full`}><i class=${r.diskUsedPercent >= 85 ? "hot" : ""} style=${`width:${r.diskUsedPercent || 0}%`}></i></span><b>${r.diskUsedPercent != null ? `${r.diskUsedPercent}%` : "—"}</b></div>
         <p class="path">Media folder<br/><strong style="color:var(--text)">${d.mediaDirectory}</strong><br/>${fmtBytes(r.diskFreeBytes)} free</p></section>`;
 }
 function Feed({ d }) {
   return html`<section class="panel" aria-label="Recent activity"><h2>Recent activity</h2>
-        ${d.jobs.length ? html`<ul class="feed">${d.jobs.map(j => html`<li key=${j.id}><span class="dot ${j.status === "succeeded" ? "running" : "stopped"}" style="margin-top:7px"></span>
-          <div><strong>${j.label}</strong><p>${trunc(j.detail, 160)}</p></div><span class="when">${j.when}</span></li>`)}</ul>`
+        ${d.jobs.length ? html`<ul class="feed">${d.jobs.map(j => html`<li key=${j.id}><span class="dot ${{ ok: "running", bad: "stopped", warn: "warn", skip: "" }[jobSev(j.status)]}" style="margin-top:7px" aria-hidden="true"></span>
+          <div><strong>${j.label}</strong> <span class="sev ${jobSev(j.status)}">${j.status}</span>
+          ${String(j.detail || "").length > 160
+            ? html`<p>${trunc(j.detail, 160)}</p><details><summary>Full detail</summary><p>${j.detail}</p></details>`
+            : html`<p>${j.detail}</p>`}</div><span class="when">${j.when}</span></li>`)}</ul>`
         : html`<p class="desc">No operations yet. Actions you run will appear here with their real result.</p>`}
         <p style="margin:14px 0 0"><a href="#/activity">All activity →</a></p></section>`;
 }
-function Rail({ d, act }) {
-  return html`<div class="rail"><${FixQueue} d=${d} act=${act}/> <${Machine} d=${d}/> <${Feed} d=${d}/></div>`;
+function Rail({ d, act, busy }) {
+  return html`<div class="rail"><${FixQueue} d=${d} act=${act} busy=${busy}/> <${Machine} d=${d}/> <${Feed} d=${d}/></div>`;
 }
 
-function Services({ d, act }) {
+function Services({ d, act, busy }) {
   const [q, setQ] = useState(""); const [f, setF] = useState("all");
-  const list = d.services.filter(s => (f === "all" || (f === "attention" ? s.state !== "running" && s.mode !== "external" : s.state === f || s.mode === f))
-    && (s.title + s.description).toLowerCase().includes(q.toLowerCase()));
+  const needsAttention = s => s.enabled && s.mode !== "external" && s.state !== "running";
+  const counts = { running: d.services.filter(s => s.state === "running").length,
+    attention: d.services.filter(needsAttention).length,
+    external: d.services.filter(s => s.mode === "external").length };
+  const list = d.services.filter(s => (f === "all" || (f === "attention" ? needsAttention(s) : s.state === f || s.mode === f))
+    && `${s.title} ${s.name} ${s.description} ${s.port || ""} ${s.state} ${s.mode}`.toLowerCase().includes(q.toLowerCase()));
   return html`<h1 tabindex="-1">Services</h1>
   <p class="sub">Open, restart, read logs, or disable any app. Wiring between apps is reconciled automatically — no manual Sonarr/Radarr edits.</p>
   <div class="toolbar">
@@ -344,11 +463,11 @@ function Services({ d, act }) {
       <input id="q" name="q" type="search" autocomplete="off" placeholder="e.g. sonarr…" value=${q} onInput=${e => setQ(e.target.value)}/></div>
     <div class="field"><label for="f">Show</label>
       <select id="f" name="f" value=${f} onChange=${e => setF(e.target.value)}>
-        <option value="all">All ${d.services.length}</option><option value="running">Running</option>
-        <option value="attention">Needs attention</option><option value="external">External</option></select></div>
+        <option value="all">All ${d.services.length}</option><option value="running">Running ${counts.running}</option>
+        <option value="attention">Needs attention ${counts.attention}</option><option value="external">External ${counts.external}</option></select></div>
     <a class="btn primary" href="/configure#/settings">Edit configuration</a>
   </div>
-  ${list.length ? html`<section class="panel"><${ServiceTable} list=${list} act=${act}/></section>`
+  ${list.length ? html`<section class="panel"><${ServiceTable} list=${list} act=${act} busy=${busy} hostBytes=${d.resources.hostMemoryBytes}/></section>`
     : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
 }
 
@@ -360,7 +479,7 @@ function Activity({ d }) {
   ${d.jobs.map(j => html`<article class="act-row" key=${j.id}>
     <span class="act-when">${j.when}</span>
     <strong class="act-op">${j.label}</strong>
-    <span><span class="sev ${j.status === "succeeded" ? "ok" : "bad"}">${j.status}</span></span>
+    <span><span class="sev ${jobSev(j.status)}">${j.status}</span></span>
     <div class="act-detail">${String(j.detail || "").length > 280
       ? html`<p>${trunc(j.detail, 280)}</p><details><summary>Full detail</summary><pre>${j.detail}</pre></details>`
       : html`<p>${j.detail}</p>`}</div>
@@ -373,17 +492,18 @@ function Activity({ d }) {
    password fields are blank = keep current. The qBittorrent
    password is ONE canonical field (QBITTORRENT_PASSWORD, both
    local and external mode) — there is no external-password field. */
-function Settings({ d, act, say, reload }) {
+function Settings({ d, act, say, reload, busy }) {
   const [cfg, setCfg] = useState(null);
   const [cfgErr, setCfgErr] = useState("");
   const [form, setForm] = useState(null);
+  const [baseline, setBaseline] = useState(null);
   const [saving, setSaving] = useState(false);
   const loadCfg = () => {
     setCfgErr("");
     api("/api/config").then(c => {
       if (c && c.error) throw new Error(c.error);
       setCfg(c);
-      setForm({
+      const f = {
         MEDIA_DIRECTORY: c.MEDIA_DIRECTORY ?? "",
         MEDIA_SERVICE: c.MEDIA_SERVICE ?? "jellyfin",
         TZ: c.TZ ?? "",
@@ -394,7 +514,9 @@ function Settings({ d, act, say, reload }) {
         USE_VPN: !!c.USE_VPN,
         NYAMS_ADMIN_PASSWORD: "",
         QBITTORRENT_PASSWORD: "",
-      });
+      };
+      setForm(f);
+      setBaseline(JSON.stringify(f));
     }).catch(e => setCfgErr(e.message));
   };
   useEffect(loadCfg, []);
@@ -403,8 +525,11 @@ function Settings({ d, act, say, reload }) {
     if (!form || saving) return;
     const payload = { ...form };
     for (const k of ["PUID", "PGID", "NYAMS_DASHBOARD_PORT"]) {
-      const n = Number(payload[k]);
-      if (!Number.isInteger(n) || n < 0) return say(`${k} must be a whole number — nothing was saved.`, true);
+      const raw = String(payload[k] ?? "").trim();
+      const n = Number(raw);
+      const [lo, hi] = k === "NYAMS_DASHBOARD_PORT" ? [1, 65535] : [0, 4294967295];
+      if (!raw || !Number.isInteger(n) || n < lo || n > hi)
+        return say(`${k} must be a whole number between ${lo} and ${hi} — nothing was saved.`, true);
       payload[k] = n;
     }
     if (!payload.NYAMS_ADMIN_PASSWORD) delete payload.NYAMS_ADMIN_PASSWORD; // blank = keep
@@ -416,7 +541,9 @@ function Settings({ d, act, say, reload }) {
         body: JSON.stringify(payload),
       });
       setCfg(saved);
-      setForm(f => ({ ...f, NYAMS_ADMIN_PASSWORD: "", QBITTORRENT_PASSWORD: "" }));
+      const clean = { ...form, NYAMS_ADMIN_PASSWORD: "", QBITTORRENT_PASSWORD: "" };
+      setForm(clean);
+      setBaseline(JSON.stringify(clean));
       say(saved._note || "Configuration saved.");
       reload();
       if (apply) await act("apply");
@@ -426,6 +553,18 @@ function Settings({ d, act, say, reload }) {
   };
   const mediaOptions = ["jellyfin", "silo", "plex"];
   if (form && !mediaOptions.includes(form.MEDIA_SERVICE)) mediaOptions.push(form.MEDIA_SERVICE);
+  const mediaLabel = o => o[0].toUpperCase() + o.slice(1);
+  const dirty = !!(form && baseline && JSON.stringify(form) !== baseline);
+  /* Cross-surface dedupe: a config warning already announced in the fix
+     queue or as a doctor row (same page, below) is not repeated here. */
+  const announced = [...dedupeAttention(d.attention).flatMap(a => [a.title, a.detail]),
+    ...d.doctor.flatMap(c => [c.detail || c.label, c.fix])].map(normText).filter(t => t.length > 12);
+  const allWarnings = [...new Set(cfg?._warnings || [])];
+  const warnings = allWarnings.filter(w => {
+    const n = normText(w);
+    return !announced.some(t => t.includes(n) || n.includes(t));
+  });
+  const suppressedWarnings = allWarnings.length - warnings.length;
   return html`<h1 tabindex="-1">Settings</h1>
   <p class="sub">Configuration, health checks, and the dangerous stuff — clearly separated.</p>
   <h2>Configuration</h2>
@@ -439,14 +578,15 @@ function Settings({ d, act, say, reload }) {
         <dt>Updates</dt><dd>Manual — “Update stack” pulls and recreates; nothing auto-updates in the background</dd>
         <dt>Version</dt><dd>Nyams ${d.version}</dd>
       </dl>
-      ${[...new Set(cfg._warnings || [])].length > 0 && html`<ul class="queue doctor-list" style="margin-top:12px">
-        ${[...new Set(cfg._warnings || [])].map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
+      ${warnings.length > 0 && html`<ul class="queue doctor-list" style="margin-top:12px">
+        ${warnings.map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
+      ${suppressedWarnings > 0 && html`<p class="desc">${suppressedWarnings} configuration warning${suppressedWarnings > 1 ? "s are" : " is"} already shown in the fix queue / doctor checks — not repeated here.</p>`}
       <div class="form-grid">
         <div class="field"><label for="cfg-media">Media folder</label>
           <input id="cfg-media" type="text" value=${form.MEDIA_DIRECTORY} onInput=${e => set("MEDIA_DIRECTORY", e.target.value)}/></div>
         <div class="field"><label for="cfg-service">Media server</label>
           <select id="cfg-service" value=${form.MEDIA_SERVICE} onChange=${e => set("MEDIA_SERVICE", e.target.value)}>
-            ${mediaOptions.map(o => html`<option key=${o} value=${o}>${o}</option>`)}</select></div>
+            ${mediaOptions.map(o => html`<option key=${o} value=${o}>${mediaLabel(o)}</option>`)}</select></div>
         <div class="field"><label for="cfg-tz">Timezone</label>
           <input id="cfg-tz" type="text" value=${form.TZ} onInput=${e => set("TZ", e.target.value)}/></div>
         <div class="field"><label for="cfg-puid">PUID</label>
@@ -464,41 +604,84 @@ function Settings({ d, act, say, reload }) {
         <label class="check"><input type="checkbox" checked=${form.USE_VPN} onChange=${e => set("USE_VPN", e.target.checked)}/> Route downloads through VPN (gluetun)</label>
       </div>
       <div class="actions" style="margin-top:14px">
-        <button class="btn primary" disabled=${saving} onClick=${() => save(true)}>${saving ? "Saving…" : "Save and apply"}</button>
-        <button class="btn" disabled=${saving} onClick=${() => save(false)}>Save only</button>
-        <button class="btn" onClick=${() => act("backup")}>Back up now</button>
-        <button class="btn" onClick=${() => act("restore")}>Restore backup…</button>
+        <button class="btn primary" disabled=${saving || busy} onClick=${() => save(true)}>${saving ? "Saving…" : "Save and apply"}</button>
+        <button class="btn" disabled=${saving || busy} onClick=${() => save(false)}>Save only</button>
+        <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
+        <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
+        ${dirty && html`<span class="chip dirty" role="status">Unsaved changes</span>`}
       </div>
       <p class="desc">“Save and apply” saves, then queues a stack start so the new configuration, wiring and containers take effect. Dashboard host/port and password changes take effect on dashboard restart.</p>
     </div>`}
   </div>
   <h2 style="margin-top:26px">Health checks (doctor)</h2>
-  ${d.doctor.length ? html`<ul class="queue doctor-list">${[...new Map(d.doctor.map(c => [c.id + c.label, c])).values()].map(c => html`<li key=${c.label}>
-    <span class="sev ${c.sev}">${c.sev === "ok" ? "Pass" : c.sev === "bad" ? "Fail" : c.sev === "skip" ? "Skip" : "Check"}</span><div class="what"><strong>${c.label}</strong></div></li>`)}</ul>`
-  : html`<p class="desc">No health checks reported.</p>`}
+  ${d.doctor.length ? html`<${DoctorList} doctor=${d.doctor}/>` : html`<p class="desc">No health checks reported.</p>`}
   <h2 style="margin-top:26px">Danger zone</h2>
   <div class="card"><p class="desc">Stop removes containers but keeps all data. Destroy deletes configuration and container data — media files are never touched, and you must type the stack name.</p>
-    <div class="actions"><button class="btn" onClick=${() => act("stop")}>Stop stack</button>
-    <button class="btn danger" onClick=${() => act("destroy")}>Destroy stack…</button></div></div>`;
+    <div class="actions"><button class="btn" disabled=${busy} onClick=${() => act("stop")}>Stop stack</button>
+    <button class="btn danger" disabled=${busy} onClick=${() => act("destroy")}>Destroy stack…</button></div></div>`;
 }
 
-function Sidebar({ d, route, warn, theme, act }) {
+const SEV_LABEL = { ok: "Pass", warn: "Warn", bad: "Fail", skip: "Skip" };
+function DoctorList({ doctor }) {
+  const rows = [...new Map(doctor.map(c => [`${c.id}|${c.label}`, c])).values()];
+  const counts = doctorCounts(rows);
+  const problems = rows.filter(c => c.sev !== "ok");
+  const passes = rows.filter(c => c.sev === "ok");
+  const sections = [...new Set(problems.map(c => c.section || "Checks"))];
+  const row = (c, i) => html`<li key=${`${c.id}|${c.label}|${i}`}>
+    <span class="sev ${c.sev}">${SEV_LABEL[c.sev] || "Warn"}</span>
+    <div class="what"><strong>${c.detail || c.label}</strong>
+    ${c.fix && html`<p class="doc-fix">Fix: ${c.fix}</p>`}</div></li>`;
+  return html`<div>
+    <p class="desc" role="status">${counts.pass} pass · ${counts.warn} warn · ${counts.fail} fail${counts.skip ? ` · ${counts.skip} skipped` : ""}</p>
+    ${problems.length
+      ? sections.map(sec => html`<div key=${sec}><h3 class="doc-section">${sec}</h3>
+          <ul class="queue doctor-list">${problems.filter(c => (c.section || "Checks") === sec).map(row)}</ul></div>`)
+      : html`<p class="desc">Every check passed.</p>`}
+    ${passes.length > 0 && html`<details class="doc-passes"><summary>Passing checks (${passes.length})</summary>
+      <ul class="queue doctor-list">${passes.map((c, i) => html`<li key=${`${c.id}|${c.label}|${i}`}>
+        <span class="sev ok">Pass</span><div class="what"><strong>${c.section ? `${c.section}: ` : ""}${c.detail || c.label}</strong></div></li>`)}</ul></details>`}
+  </div>`;
+}
+
+function Sidebar({ d, route, warn, theme, themeName, act, busy }) {
+  const navLabel = k => k === "overview" && warn > 0 ? `Overview, ${warn} need${warn > 1 ? "" : "s"} attention`
+    : k === "services" ? `Services, ${d.services.length} total` : null;
   return html`<aside class="side">
-    <div class="brand"><span class="mark" aria-hidden="true">N</span>NYAMS<small>media stack manager</small></div>
+    <div class="brand"><span class="mark" aria-hidden="true">N</span>Nyams<small>media stack manager</small></div>
     <nav aria-label="Main">${routes.map(([k, label]) => html`
-      <a key=${k} href=${`#/${k}`} aria-current=${route === k ? "page" : null}>
+      <a key=${k} href=${`#/${k}`} aria-current=${route === k ? "page" : null} aria-label=${navLabel(k)}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${ICONS[k]}/></svg>${label}
-      ${k === "overview" && warn > 0 && html`<span class="badge warn" aria-label=${`${warn} need attention`}>${warn}</span>`}
-      ${k === "services" && html`<span class="badge">${d.services.length}</span>`}</a>`)}</nav>
+      ${k === "overview" && warn > 0 && html`<span class="badge warn" aria-hidden="true">${warn}</span>`}
+      ${k === "services" && html`<span class="badge" aria-hidden="true">${d.services.length}</span>`}</a>`)}</nav>
     <div class="side-foot">
       <div class="side-status"><strong>${d.summary.running} of ${d.summary.total} running</strong>
-        ${location.host}<br/>Nyams ${d.version}</div>
+        <span class="side-host">${location.host}<br/>Nyams ${d.version}</span></div>
       <div class="side-actions">
-        <button class="btn small" onClick=${theme} aria-label="Toggle light or dark theme">Theme</button>
-        <button class="btn small" onClick=${() => act("signout")}>Sign out</button>
+        <button class="btn small" onClick=${theme} aria-pressed=${themeName === "dark"}
+          aria-label=${`Switch to ${themeName === "dark" ? "light" : "dark"} theme`}>${themeName === "dark" ? "Dark" : "Light"} theme</button>
+        <button class="btn small" disabled=${busy} onClick=${() => act("signout")}>Sign out</button>
       </div>
     </div>
   </aside>`;
+}
+
+function Toast({ toast, close }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !el.showPopover) return;
+    try {
+      /* Re-show on every toast so it re-tops above any dialog opened since. */
+      if (toast) { if (el.matches(":popover-open")) el.hidePopover(); el.showPopover(); }
+      if (!toast && el.matches(":popover-open")) el.hidePopover();
+    } catch (_) { /* popover unsupported: fixed-position fallback still shows */ }
+  }, [toast]);
+  return html`<div ref=${ref} popover="manual" class="toast-wrap"
+    role=${toast && toast.bad ? "alert" : "status"} aria-live=${toast && toast.bad ? "assertive" : "polite"}>
+    ${toast && html`<div class="toast ${toast.bad ? "bad" : ""}"><span>${toast.msg}</span>
+      <button class="toast-x" aria-label="Dismiss notification" onClick=${close}>×</button></div>`}
+  </div>`;
 }
 
 function App() {
@@ -509,15 +692,24 @@ function App() {
   const [toast, setToast] = useState(null);
   const [manage, setManage] = useState(null);
   const [logs, setLogs] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(null);
+  const [confirmText, setConfirmText] = useState("");
+  const [confirmFile, setConfirmFile] = useState("");
+  const [confirmErr, setConfirmErr] = useState("");
+  const [themeName, setThemeName] = useState(() =>
+    document.documentElement.dataset.theme === "light" ? "light" : "dark");
   const dlg = useRef(null);
   const logsDlg = useRef(null);
-  const busy = useRef(false);
+  const confirmDlg = useRef(null);
   const toastTimer = useRef(null);
+  const prevRoute = useRef(null);
 
   const say = (msg, bad = false) => {
     setToast({ msg, bad });
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), bad ? 9000 : 5000);
+    /* Errors stay until dismissed; successes auto-expire. */
+    if (!bad) toastTimer.current = setTimeout(() => setToast(null), 5000);
   };
 
   const load = async () => {
@@ -540,22 +732,57 @@ function App() {
   }, []);
   const refreshSoon = () => { setTimeout(load, 1500); setTimeout(load, 4500); };
   useEffect(() => { if (manage && dlg.current && !dlg.current.open) dlg.current.showModal(); }, [manage]);
+  useEffect(() => {
+    if (confirm && confirmDlg.current && !confirmDlg.current.open) {
+      confirmDlg.current.showModal();
+      confirmDlg.current.querySelector("input")?.focus();
+    }
+  }, [confirm]);
+  /* Focus the page heading on route change, once data exists (not on
+     first load, and never via the skip link's hash). */
+  useEffect(() => {
+    if (!d) return;
+    if (prevRoute.current === null) { prevRoute.current = route; return; }
+    if (prevRoute.current !== route) {
+      prevRoute.current = route;
+      document.querySelector("main h1")?.focus({ preventScroll: true });
+    }
+  }, [route, d]);
   /* logs updates loading -> loaded while open; showModal on an open dialog throws. */
   useEffect(() => { if (logs && logsDlg.current && !logsDlg.current.open) logsDlg.current.showModal(); }, [logs]);
 
   const queued = label => { say(`${label} queued — the real result lands in Activity.`); refreshSoon(); };
 
+  const backupSuggestions = () => [...new Set((d?.jobs || [])
+    .flatMap(j => `${j.label || ""} ${j.detail || ""}`.match(/[\w.-]+\.tar\.gz/g) || []))];
+
   const act = async (kind, obj) => {
     if (kind === "manage") return setManage(obj);
     if (kind === "configure") { location.href = "/configure#/settings"; return; }
-    if (busy.current) return say("Still sending the previous action — wait for its answer first.", true);
-    busy.current = true;
+    if (kind === "destroy" || kind === "restore") {
+      setManage(null);
+      setConfirmText("");
+      setConfirmErr("");
+      setConfirmFile(kind === "restore" ? (backupSuggestions()[0] || "") : "");
+      setConfirm(kind === "destroy"
+        ? { kind, service: obj?.name, expected: obj?.name || "nyams",
+            title: obj ? `Destroy ${obj.title}?` : "Destroy the stack?",
+            body: `This deletes ${obj ? `${obj.title}'s` : "the stack's"} stored configuration and container data. Media files are never deleted.`,
+            confirmLabel: "Destroy" }
+        : { kind, expected: "restore", title: "Restore a backup?",
+            body: "Restoring overwrites the current install configuration and container data. Media files are never deleted. Backups stored elsewhere: use `nyams restore <path>` in a terminal.",
+            confirmLabel: "Restore" });
+      return;
+    }
+    if (busy) return say("Still sending the previous action — wait for its answer first.", true);
+    setBusy(true);
     try {
       const svc = obj && obj.name ? obj.name : undefined;
       const target = obj && obj.title ? obj.title : "stack";
       switch (kind) {
         case "start": case "restart": case "stop": case "update":
           await postAction({ kind, service: svc });
+          setManage(null); /* close dialog so the result is visible, not stale */
           queued(`${kind[0].toUpperCase() + kind.slice(1)} ${target}`);
           break;
         case "apply": /* saved configuration: regenerate + up + reconcile */
@@ -579,31 +806,6 @@ function App() {
           } catch (e) {
             setLogs({ title: target, output: null, error: e.message });
           }
-          break;
-        }
-        case "destroy": {
-          const expected = svc || "nyams";
-          const typed = prompt(
-            `Destroy ${svc ? `${target}'s stored configuration and container data` : "the stack configuration and container data"}? ` +
-            `Media files are never deleted. Type ${expected} to confirm:`);
-          if (typed === null) return;
-          await postAction({ kind: "destroy", service: svc, confirm: typed });
-          setManage(null);
-          queued(`Destroy ${target}`);
-          break;
-        }
-        case "restore": {
-          const file = prompt(
-            "Restore which backup? Enter the backup filename from the backups folder " +
-            "(e.g. nyams-backup-….tar.gz, as shown in Activity after a backup). " +
-            "Backups stored elsewhere: use `nyams restore <path>` in a terminal.");
-          if (!file) return;
-          const typed = prompt(
-            `Restoring ${file.trim()} overwrites the current install configuration and container data. ` +
-            "Media files are never deleted. Type restore to confirm:");
-          if (typed === null) return;
-          await postAction({ kind: "restore", file: file.trim(), confirm: typed });
-          queued(`Restore ${file.trim()}`);
           break;
         }
         case "fix": {
@@ -655,19 +857,48 @@ function App() {
     } catch (e) {
       say(e.message, true);
     } finally {
-      busy.current = false;
+      setBusy(false);
     }
   };
 
+  const submitConfirm = async () => {
+    if (!confirm || busy) return;
+    const file = confirmFile.trim();
+    if (confirm.kind === "restore" && (!file || /[/\\]/.test(file)))
+      return setConfirmErr("Enter a bare backup filename from the backups folder (no path), e.g. nyams-backup-….tar.gz.");
+    if (confirmText.trim() !== confirm.expected)
+      return setConfirmErr(`Type ${confirm.expected} exactly to confirm — nothing was sent.`);
+    setBusy(true);
+    setConfirmErr("");
+    try {
+      if (confirm.kind === "destroy")
+        await postAction({ kind: "destroy", service: confirm.service, confirm: confirmText.trim() });
+      else
+        await postAction({ kind: "restore", file, confirm: confirmText.trim() });
+      const label = confirm.kind === "destroy"
+        ? `Destroy ${confirm.service || "stack"}` : `Restore ${file}`;
+      setConfirm(null);
+      queued(label);
+    } catch (e) {
+      setConfirmErr(e.message); /* stay open with the server's own error */
+    } finally { setBusy(false); }
+  };
+
   const theme = () => {
-    const el = document.documentElement;
-    const next = el.dataset.theme === "dark" ? "light" : "dark";
-    el.dataset.theme = next;
+    const next = themeName === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    setThemeName(next);
     try { localStorage.setItem("nyams-theme", next); } catch (_) { /* private mode */ }
+  };
+  const skipToContent = e => {
+    e.preventDefault(); /* never touch location.hash: routing owns it */
+    const target = document.querySelector("main h1") || document.getElementById("main");
+    target?.focus({ preventScroll: false });
+    target?.scrollIntoView();
   };
 
   if (!d) {
-    return html`<main id="main">
+    return html`<main id="main" tabindex="-1">
       ${loadErr
         ? html`<div class="card" role="alert"><h1 tabindex="-1">Cannot load your stack</h1>
             <p class="desc">${loadErr}</p>
@@ -675,33 +906,34 @@ function App() {
             <div class="actions"><button class="btn primary" onClick=${load}>Retry</button>
             <button class="btn" onClick=${() => act("signout")}>Sign out</button></div></div>`
         : html`<p role="status">Loading your stack…</p>`}
-      <div role="status" aria-live="polite">${toast && html`<div class="toast ${toast.bad ? "bad" : ""}">${toast.msg}</div>`}</div>
+      <${Toast} toast=${toast} close=${() => setToast(null)}/>
     </main>`;
   }
-  const warn = d.attention.length;
-  return html`<div class="shell"><a class="skip" href="#main">Skip to content</a>
-  <${Sidebar} d=${d} route=${route} warn=${warn} theme=${theme} act=${act}/>
-  <main id="main">
+  const warn = dedupeAttention(d.attention).length;
+  const manageSvc = manage ? (d.services.find(x => x.name === manage.name) || manage) : null;
+  return html`<div class="shell" aria-busy=${busy}><a class="skip" href="#main" onClick=${skipToContent}>Skip to content</a>
+  <${Sidebar} d=${d} route=${route} warn=${warn} theme=${theme} themeName=${themeName} act=${act} busy=${busy}/>
+  <main id="main" tabindex="-1">
     ${loadErr && html`<p class="err-banner" role="alert">Could not refresh: ${loadErr}
       Showing the last data received${lastOk ? ` at ${lastOk}` : ""} — it may be stale.
       <button class="btn small" onClick=${load}>Retry</button></p>`}
     ${d.error && html`<p class="err-banner" role="alert">${d.error}</p>`}
-    ${route === "overview" && html`<${Overview} d=${d} act=${act}/>`}
-    ${route === "services" && html`<${Services} d=${d} act=${act}/>`}
+    ${route === "overview" && html`<${Overview} d=${d} act=${act} busy=${busy}/>`}
+    ${route === "services" && html`<${Services} d=${d} act=${act} busy=${busy}/>`}
     ${route === "activity" && html`<${Activity} d=${d}/>`}
-    ${route === "settings" && html`<${Settings} d=${d} act=${act} say=${say} reload=${load}/>`}
-  <div role="status" aria-live="polite">${toast && html`<div class="toast ${toast.bad ? "bad" : ""}">${toast.msg}</div>`}</div>
-  ${manage && html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${() => setManage(null)}>
-    <h2 id="manage-title">Manage ${manage.title}</h2>
-    <dl class="kv"><dt>Status</dt><dd>${manage.mode === "external" ? "External" : manage.state}</dd>
-    <dt>Address</dt><dd>${manage.url || "—"}</dd>
-    <dt>Memory</dt><dd>${fmtBytes(manage.memoryBytes)}</dd>
+    ${route === "settings" && html`<${Settings} d=${d} act=${act} say=${say} reload=${load} busy=${busy}/>`}
+  <${Toast} toast=${toast} close=${() => setToast(null)}/>
+  ${manageSvc && html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${() => setManage(null)}>
+    <h2 id="manage-title">Manage ${manageSvc.title}</h2>
+    <dl class="kv"><dt>Status</dt><dd>${manageSvc.mode === "external" ? "External" : manageSvc.state}</dd>
+    <dt>Address</dt><dd>${manageSvc.url || "—"}</dd>
+    <dt>Memory</dt><dd>${fmtBytes(manageSvc.memoryBytes)}</dd>
     <dt>Wiring</dt><dd>Reconciled automatically on start — download client, mappings, indexers.</dd></dl>
     <div class="actions" style="margin-top:16px">
-      <button class="btn" onClick=${() => act("restart", manage)}>Restart</button>
-      <button class="btn" onClick=${() => act("update", manage)}>Update</button>
-      <button class="btn" onClick=${() => act("logs", manage)}>Logs</button>
-      <button class="btn danger" onClick=${() => act("destroy", manage)}>Destroy…</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("restart", manageSvc)}>Restart ${manageSvc.title}</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("update", manageSvc)}>Update ${manageSvc.title}</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("logs", manageSvc)}>Logs</button>
+      <button class="btn danger" disabled=${busy} onClick=${() => act("destroy", manageSvc)}>Destroy…</button>
       <span style="flex:1"></span>
       <button class="btn primary" onClick=${() => dlg.current.close()}>Done</button>
     </div></dialog>`}
@@ -713,6 +945,33 @@ function App() {
     <div class="actions" style="margin-top:16px">
       <span style="flex:1"></span>
       <button class="btn primary" onClick=${() => logsDlg.current.close()}>Done</button>
+    </div></dialog>`}
+  ${confirm && html`<dialog ref=${confirmDlg} aria-labelledby="confirm-title" onClose=${() => setConfirm(null)}>
+    <h2 id="confirm-title">${confirm.title}</h2>
+    <p class="desc">${confirm.body}</p>
+    ${confirm.kind === "restore" && html`<div class="field confirm-field">
+      <label for="confirm-file">Backup filename (in the backups folder)</label>
+      <input id="confirm-file" type="text" list="backup-suggestions" autocomplete="off"
+        placeholder="nyams-backup-….tar.gz" value=${confirmFile}
+        onInput=${e => setConfirmFile(e.target.value)}/>
+      <datalist id="backup-suggestions">${backupSuggestions().map(f => html`<option key=${f} value=${f}></option>`)}</datalist>
+      ${backupSuggestions().length
+        ? html`<p class="desc">Suggestions come from backup jobs in Activity; the most recent is filled in.</p>`
+        : html`<p class="desc">No backup job in Activity yet — type the filename from the backups folder.</p>`}
+    </div>`}
+    <div class="field confirm-field">
+      <label for="confirm-text">Type <strong>${confirm.expected}</strong> to confirm</label>
+      <input id="confirm-text" type="text" autocomplete="off" value=${confirmText}
+        onInput=${e => setConfirmText(e.target.value)}
+        onKeyDown=${e => { if (e.key === "Enter") submitConfirm(); }}/>
+    </div>
+    ${confirmErr && html`<p class="err-banner" role="alert">${confirmErr}</p>`}
+    <div class="actions" style="margin-top:16px">
+      <button class="btn" onClick=${() => confirmDlg.current.close()}>Cancel</button>
+      <span style="flex:1"></span>
+      <button class="btn danger" disabled=${busy || confirmText.trim() !== confirm.expected
+          || (confirm.kind === "restore" && !confirmFile.trim())}
+        onClick=${submitConfirm}>${busy ? "Sending…" : confirm.confirmLabel}</button>
     </div></dialog>`}</main></div>`;
 }
 render(html`<${App}/>`, document.getElementById("app"));

@@ -6,34 +6,37 @@
 //! opening with `info:`/`warning:` notes print as-is, see
 //! `format_error`); prompts and normal output to stdout.
 //!
-//! Module contract this file dispatches against (all take `&App` first,
-//! all print their own progress/results, `Err(String)` = failure):
-//!   stack::{start,stop,restart}(&App, &[String]) -> Result<(), String>
-//!   stack::remove(&App, &[String]) -> Result<(), String>  // [] = all + networks
-//!   stack::destroy_containers(&App, media: bool) -> Result<(), String>
+//! Module contract this file dispatches against (all take `&App`
+//! first unless noted; `Ok(String)` is printed to stdout by `finish`,
+//! `Err(String)` = failure exit 1):
+//!   stack::{start,stop,restart,recycle}(&App, &[String])
+//!       -> Result<String, String>
+//!   stack::remove(&App) -> Result<String, String>  // all + networks
 //!   stack::status_text(&App, &[String]) -> Result<(String, bool), String>
 //!       // bool = every checked service is up (drives exit 0 vs 1)
-//!   stack::logs(&App, &str, follow: bool, tail: Option<u32>) -> Result<(), String>
-//!   stack::regenerate(&App) -> Result<(), String>  // not CLI-dispatched:
-//!       // owned by configure/dashboard save path, no command maps to it
-//!   reconcile::{reconcile_all,sync_prowlarr}(&App) -> Result<(), String>
-//!   dashboard_api::serve(&App, port: u16, open_browser: bool,
-//!                        start_path: &str) -> Result<(), String>
-//!   autostart::{enable,disable,status,ensure_dashboard}(&App)
+//!   stack::logs(&App, &str, follow: bool, tail: u32)
+//!       -> Result<String, String>
+//!   stack::regenerate(&App)  // not CLI-dispatched: owned by the
+//!       // configure/dashboard save path, no command maps to it
+//!   reconcile::sync_prowlarr(&App) -> Result<String, String>
+//!   dashboard_api::serve(App, port: Option<u16>, open_browser: bool)
 //!       -> Result<(), String>
-//!   backup_ops::backup(&App, Option<&Path>, media: bool, list: bool,
-//!                      verify: Option<&Path>) -> Result<(), String>
+//!   autostart::{enable,disable}(&App) -> Result<String, String>
+//!   autostart::status_with_code(&App) -> (String, bool)
+//!       // bool = autostart actually enabled (drives exit 0 vs 1)
+//!   backup_ops::backup(&App, Option<PathBuf>, media: bool, list: bool,
+//!                      verify: Option<PathBuf>) -> Result<String, String>
 //!       // precedence verify > list > create lives in backup_ops
-//!   backup_ops::restore(&App, &Path) -> Result<(), String>
+//!   backup_ops::restore(&App, &Path, yes: bool) -> Result<String, String>
 //!   doctor_ops::doctor(&App, json: bool, fix: bool) -> i32
-//!   update::update(&App, &[String]) -> Result<(), String>
-//!   vpn::check_vpn(&App) -> Result<(), String>
+//!   update::update(&App, &[String]) -> Result<String, String>
+//!   vpn::check_vpn(&App) -> Result<String, String>
+//!       // verdict is in the text; only PASS exits 0 (see dispatch)
 //!
 //! Confirmations live here, not in the operation modules: those stay
 //! non-interactive. Cancel is always exit 0.
 
 use std::io::Write;
-use std::path::PathBuf;
 
 use nyams_cli::{exit, AutostartAction, Command, Confirm};
 
@@ -100,7 +103,18 @@ fn dispatch(cmd: Command) -> i32 {
                 if fix {
                     eprintln!("warning: doctor --fix skipped: config is corrupt, fix .env first");
                 }
-                let app = App::load_fallback();
+                // Same install-dir resolution as load: doctor must
+                // diagnose the install that failed to load, never a
+                // CWD-relative guess when NYAMS_INSTALL_DIR/HOME are
+                // empty. Unresolvable = exit 1, no diagnosis of the
+                // wrong directory dressed up as this install's.
+                let app = match App::load_fallback() {
+                    Ok(app) => app,
+                    Err(fallback_err) => {
+                        eprintln!("error: {fallback_err}");
+                        return exit::FAILURE;
+                    }
+                };
                 let code = doctor_ops::doctor(&app, json, false);
                 return if code == exit::OK { exit::FAILURE } else { code };
             }
@@ -110,7 +124,11 @@ fn dispatch(cmd: Command) -> i32 {
 
     // Validate named services against the compose file on disk.
     // No compose file (or unreadable) = empty list = accept all,
-    // per nyams_cli::validate_services pass-through semantics.
+    // per nyams_cli::validate_services pass-through semantics. The
+    // legacy name `watchtower` is always accepted there: it is no
+    // longer in the generated compose, but naming it must still reach
+    // the stack/update code that migrates/removes/rejects it with a
+    // clear message instead of dying as an unknown service.
     let known = compose_service_names(&app.compose_path());
     if let Err(e) = nyams_cli::validate_services(&cmd, &known) {
         eprintln!("{e}");
@@ -124,15 +142,23 @@ fn dispatch(cmd: Command) -> i32 {
         Command::Bare => {
             // Start the stack if configured, then serve the dashboard
             // in the foreground either way (first run = setup panel).
+            // Opening the dashboard anyway must not launder a failed
+            // start into exit 0: once the dashboard exits, the
+            // command still reports the start failure.
+            let mut start_failed = false;
             if app.compose_path().exists() {
                 match stack::start(&app, &[]) {
                     Ok(msg) => print_text(&msg),
-                    Err(e) => { eprintln!("warning: containers failed to start: {e}"); eprintln!("warning: opening dashboard anyway"); }
+                    Err(e) => {
+                        start_failed = true;
+                        eprintln!("warning: containers failed to start: {e}");
+                        eprintln!("warning: opening dashboard anyway");
+                    }
                 }
             } else if let Err(e) = ensure_install_dir(&app) {
                 return fail(e);
             }
-            finish_unit(dashboard_api::serve(app, None, true))
+            bare_exit(start_failed, dashboard_api::serve(app, None, true))
         }
 
         Command::Install => {
@@ -144,13 +170,15 @@ fn dispatch(cmd: Command) -> i32 {
             println!(
                 "Opening the NYAMS setup and management dashboard. Press Ctrl+C to close it."
             );
-finish_unit(dashboard_api::serve(app, None, true))
+            finish_unit(dashboard_api::serve(app, None, true))
         }
 
         Command::Dashboard { port, open_browser } => {
-            // Port precedence: --port > NYAMS_DASHBOARD_PORT (.env) > 8765
-            // (the config default). Busy port errors inside serve.
-finish_unit(dashboard_api::serve(app, port, open_browser))
+            // Port precedence: --port > NYAMS_DASHBOARD_PORT (process
+            // env, else .env) > 8765 (the config default). Busy port
+            // errors inside serve, unless our current dashboard is
+            // already answering there.
+            finish_unit(dashboard_api::serve(app, port, open_browser))
         }
 
         Command::Start { services } => finish(stack::start(&app, &services)),
@@ -266,18 +294,37 @@ fn compose_service_names(compose_path: &std::path::Path) -> Vec<String> {
     }
 }
 
-/// `__complete-services`: never load config, never error. Install dir
-/// resolution mirrors App::load minus the .env INSTALL_DIRECTORY
-/// override (reading that would mean loading config).
+/// `__complete-services`: never load config, never error. Install
+/// dir resolution is exactly `App::load`'s (NYAMS_INSTALL_DIR wins,
+/// empty counts as unset, `INSTALL_DIRECTORY` in `.env` is not a
+/// redirect) — completion must offer the services of the install
+/// the command will actually act on. Unresolvable = no completions,
+/// never a CWD-relative compose file.
 fn complete_service_names() -> Vec<String> {
-    let install_dir = match std::env::var_os("NYAMS_INSTALL_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => match std::env::var_os("HOME") {
-            Some(home) => PathBuf::from(home).join(".config/nyams"),
-            None => return Vec::new(),
-        },
+    complete_service_names_from(
+        std::env::var_os("NYAMS_INSTALL_DIR"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn complete_service_names_from(
+    nyams_install_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Vec<String> {
+    let Ok(install_dir) = App::resolve_install_dir(nyams_install_dir, home) else {
+        return Vec::new();
     };
     compose_service_names(&install_dir.join("podman-compose.yml"))
+}
+
+/// Bare `nyams` exit: a failed stack start stays a failure (exit 1)
+/// even though the dashboard opened anyway and later exited cleanly.
+fn bare_exit(start_failed: bool, serve_result: Result<(), String>) -> i32 {
+    match serve_result {
+        Ok(()) if start_failed => exit::FAILURE,
+        Ok(()) => exit::OK,
+        Err(e) => fail(e),
+    }
 }
 
 fn ensure_install_dir(app: &App) -> Result<(), String> {
@@ -367,7 +414,73 @@ fn confirm_yes_no(message: &str, yes_flag: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::format_error;
+    use super::{bare_exit, complete_service_names_from, format_error};
+    use nyams_cli::exit;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmp(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nyams-app-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bare_exit_keeps_start_failure_a_failure() {
+        assert_eq!(bare_exit(false, Ok(())), exit::OK);
+        // Dashboard opened anyway and exited cleanly: still exit 1.
+        assert_eq!(bare_exit(true, Ok(())), exit::FAILURE);
+        assert_eq!(bare_exit(false, Err("bind failed".into())), exit::FAILURE);
+        assert_eq!(bare_exit(true, Err("bind failed".into())), exit::FAILURE);
+    }
+
+    #[test]
+    fn completion_resolves_install_dir_like_load() {
+        let root = tmp("complete");
+        let custom = root.join("custom");
+        let default_install = root.join(".config/nyams");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(&default_install).unwrap();
+        std::fs::write(
+            custom.join("podman-compose.yml"),
+            "services:\n  sonarr:\n    image: x\n",
+        )
+        .unwrap();
+        std::fs::write(
+            default_install.join("podman-compose.yml"),
+            "services:\n  radarr:\n    image: x\n",
+        )
+        .unwrap();
+        let home = Some(root.clone().into_os_string());
+        // NYAMS_INSTALL_DIR wins over the default install.
+        assert_eq!(
+            complete_service_names_from(
+                Some(custom.clone().into_os_string()),
+                home.clone()
+            ),
+            vec!["sonarr".to_string()]
+        );
+        // Empty NYAMS_INSTALL_DIR = unset (was: read ./podman-compose.yml).
+        assert_eq!(
+            complete_service_names_from(Some(OsString::new()), home),
+            vec!["radarr".to_string()]
+        );
+        // Nothing names an install: silent empty, never an error
+        // and never a CWD guess.
+        assert!(complete_service_names_from(None, None).is_empty());
+        assert!(
+            complete_service_names_from(Some(OsString::new()), Some(OsString::new()))
+                .is_empty()
+        );
+    }
 
     #[test]
     fn format_error_keeps_info_notes_off_the_error_line() {

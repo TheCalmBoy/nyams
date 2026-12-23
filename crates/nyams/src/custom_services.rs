@@ -32,10 +32,24 @@
 //! services (loopback-only ports, volume roots, no secret
 //! interpolation) lives in the compose crate's `render`, so direct
 //! API callers get the same guarantees.
+//!
+//! Volume secret-mount defence is layered here because this module
+//! knows the on-disk layout: parsing rejects install-relative
+//! mounts of `config/` (except the service's own `config/<name>`),
+//! `data/` (except `data/<name>`), `backups/`, `.env*` and other
+//! secret-bearing files, plus any interpolation other than the
+//! `${MEDIA_DIRECTORY}`/`${INSTALL_DIRECTORY}` source root (target
+//! and suffix included — compose interpolates the whole string).
+//! Loading additionally canonicalizes existing volume sources, so a
+//! symlink inside the install/media tree cannot escape to `$HOME`,
+//! `/etc`, the podman socket dir, or back into the install's secret
+//! areas. This file can arrive via backup restore, i.e. it is not
+//! necessarily authored by the person running it.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use nyams_compose::{CustomService, PortSpec};
 
@@ -47,15 +61,27 @@ const ALLOWED_KEYS: &[&str] = &["image", "container_name", "ports", "volumes", "
 /// without the user's services (orphaning their containers) must
 /// never happen silently.
 pub fn load_custom_services(install_dir: &Path) -> Result<Vec<CustomService>, String> {
+    load_custom_services_with_media(install_dir, None)
+}
+
+/// As `load_custom_services`, plus the configured media directory so
+/// `${MEDIA_DIRECTORY}` volume sources can be canonicalized and
+/// checked for symlink escape. Callers that know the media dir
+/// (stack regeneration) should prefer this: without it, media-root
+/// symlink escapes can only be caught lexically.
+pub fn load_custom_services_with_media(
+    install_dir: &Path,
+    media_dir: Option<&Path>,
+) -> Result<Vec<CustomService>, String> {
     let path = install_dir.join("custom-services.yml");
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
-            "refusing to read symlinked custom-services file: {}",
+            "refusing to read custom-services file that is not a regular file: {}",
             path.display()
         ));
     }
@@ -66,9 +92,297 @@ pub fn load_custom_services(install_dir: &Path) -> Result<Vec<CustomService>, St
             meta.len()
         ));
     }
-    let text = fs::read_to_string(&path)
+    // Bounded read from the opened handle: a swap to a FIFO/huge
+    // file between the metadata check and the read cannot block or
+    // OOM the loader.
+    let mut text = String::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text))
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    parse_custom_services(&text).map_err(|e| format!("{}: {e}", path.display()))
+    if text.len() as u64 > MAX_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_BYTES} bytes; refusing to parse",
+            path.display()
+        ));
+    }
+    let services =
+        parse_custom_services(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    for service in &services {
+        for volume in &service.volumes {
+            validate_volume_on_disk(service, volume, install_dir, media_dir)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(services)
+}
+
+/// Every `$VAR`/`${VAR...}` reference with its byte position (`$$`
+/// is compose's escaped literal dollar and is skipped).
+fn interpolation_refs(value: &str) -> Vec<(usize, String)> {
+    let bytes = value.as_bytes();
+    let mut refs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
+        let start = if bytes.get(i + 1) == Some(&b'{') {
+            i + 2
+        } else {
+            i + 1
+        };
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end > start {
+            refs.push((i, value[start..end].to_string()));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    refs
+}
+
+/// Split `source:target[:mode]` the way compose validation does.
+/// `None` = malformed; compose render reports that precisely, this
+/// module only needs the source for secret-mount checks.
+fn volume_source(volume: &str) -> Option<&str> {
+    let mut parts: Vec<&str> = volume.split(':').collect();
+    if matches!(
+        parts.last(),
+        Some(
+            &"ro" | &"rw" | &"z" | &"Z" | &"U" | &"shared" | &"slave" | &"private"
+                | &"rshared" | &"rslave" | &"rprivate" | &"nocopy"
+        )
+    ) {
+        parts.pop();
+    }
+    if parts.len() != 2 {
+        return None;
+    }
+    Some(parts[0])
+}
+
+/// If `source` is rooted at `${VAR}`/`$VAR`, return (var, rest).
+fn rooted_source(source: &str) -> Option<(&'static str, &str)> {
+    for var in ["MEDIA_DIRECTORY", "INSTALL_DIRECTORY"] {
+        for prefix in [format!("${{{var}}}"), format!("${var}")] {
+            if let Some(rest) = source.strip_prefix(&prefix) {
+                if rest.is_empty() || rest.starts_with('/') {
+                    return Some((var, rest.trim_start_matches('/')));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Path components with empty/`.` dropped (`..` is rejected by the
+/// caller before this is trusted).
+fn components(rest: &str) -> Vec<&str> {
+    rest.split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect()
+}
+
+/// Install-relative volume source must not reach nyams' secrets:
+/// other services' config/data, backups (archives contain `.env`),
+/// `.env*`, or nyams' own state/compose files. A service may mount
+/// its own `config/<name>` / `data/<name>` subtree.
+fn check_install_rest(service: &str, rest: &[&str], volume: &str) -> Result<(), String> {
+    let reject = |why: &str| {
+        Err(format!(
+            "custom service {service:?}: volume {volume:?} {why}; secrets never \
+             enter custom containers (mount a named volume, a media subdir, or \
+             config/{service} / data/{service} instead)"
+        ))
+    };
+    let Some(first) = rest.first() else {
+        return reject("mounts the whole install directory (contains .env secrets)");
+    };
+    match *first {
+        "config" | "data" => {
+            if rest.get(1) != Some(&service) {
+                return reject(&format!(
+                    "mounts {first}/ outside its own {first}/{service} directory \
+                     (other services' config/data holds API keys and databases)"
+                ));
+            }
+        }
+        "backups" | "tmp_backup" => {
+            return reject("mounts the backups directory (archives contain .env secrets)");
+        }
+        "jobs.json" | "qbit-state.json" | "dashboard.log" | "podman-compose.yml"
+        | "custom-services.yml" | ".nyams-install" => {
+            return reject("mounts a nyams state/config file");
+        }
+        f if f.starts_with(".env") || f.starts_with(".jobs") => {
+            return reject("mounts a secrets file (.env*)");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Lexical volume checks, applied at parse time to every service
+/// (disabled ones too: a dangerous mount must fail loudly when the
+/// file is read, not when someone toggles the service on).
+fn validate_volume_lexical(service: &str, volume: &str) -> Result<(), String> {
+    // Compose interpolates the WHOLE volume string: the only legal
+    // reference is the media/install root at position 0. A secret
+    // in the target (`/x:/${SONARR_API_KEY}`) or suffix
+    // (`${MEDIA_DIRECTORY}/${SONARR_API_KEY}:/x`) would land in the
+    // mount path, visible in /proc/mounts and podman inspect.
+    for (pos, var) in interpolation_refs(volume) {
+        let root_ok = pos == 0
+            && matches!(var.as_str(), "MEDIA_DIRECTORY" | "INSTALL_DIRECTORY")
+            && volume_source(volume)
+                .and_then(rooted_source)
+                .is_some_and(|(root_var, _)| root_var == var);
+        if !root_ok {
+            return Err(format!(
+                "custom service {service:?}: volume {volume:?} interpolates \
+                 ${{{var}}}; only a ${{MEDIA_DIRECTORY}}/${{INSTALL_DIRECTORY}} \
+                 source root may be interpolated (secrets never enter custom \
+                 containers)"
+            ));
+        }
+    }
+    let Some(source) = volume_source(volume) else {
+        return Ok(()); // malformed shape: compose render reports it
+    };
+    if source.split('/').any(|c| c == "..") {
+        return Err(format!(
+            "custom service {service:?}: volume {volume:?} escapes its allowed \
+             folder with '..'"
+        ));
+    }
+    if let Some((var, rest)) = rooted_source(source) {
+        if var == "INSTALL_DIRECTORY" {
+            check_install_rest(service, &components(rest), volume)?;
+        }
+    }
+    Ok(())
+}
+
+/// Canonical form of `path`, resolving symlinks in the nearest
+/// existing ancestor when the tail does not exist yet (a volume
+/// source dir is often created by the container on first start).
+fn canonical_nearest(path: &Path) -> PathBuf {
+    let mut anc = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = anc.canonicalize() {
+            let mut out = canon;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match anc.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                anc.pop();
+            }
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
+/// On-disk volume checks at load time: literal install paths get
+/// the same secret-mount rules as `${INSTALL_DIRECTORY}` ones, and
+/// existing sources are canonicalized so symlinks cannot escape
+/// their root or sneak back into the install's secret areas.
+fn validate_volume_on_disk(
+    service: &CustomService,
+    volume: &str,
+    install_dir: &Path,
+    media_dir: Option<&Path>,
+) -> Result<(), String> {
+    let Some(source) = volume_source(volume) else {
+        return Ok(());
+    };
+    // Named volume: no separators, no interpolation.
+    if !source.contains('/') && !source.contains('$') {
+        return Ok(());
+    }
+    let install_canon = canonical_nearest(install_dir);
+    let (resolved, root_canon, root_name) = match rooted_source(source) {
+        Some(("INSTALL_DIRECTORY", rest)) => (
+            canonical_nearest(&install_dir.join(rest)),
+            Some(install_canon.clone()),
+            "install",
+        ),
+        Some(("MEDIA_DIRECTORY", rest)) => match media_dir {
+            Some(media) => (
+                canonical_nearest(&media.join(rest)),
+                Some(canonical_nearest(media)),
+                "media",
+            ),
+            // Media root unknown to this caller: lexical checks
+            // already ran; symlink containment needs the root.
+            None => return Ok(()),
+        },
+        Some(_) => unreachable!("rooted_source only yields the two roots"),
+        None => {
+            if !source.starts_with('/') {
+                return Ok(()); // relative: compose render rejects
+            }
+            let literal = Path::new(source);
+            // Literal path under the install (lexically, before any
+            // symlink resolution) gets the secret-mount rules.
+            for base in [install_dir, install_canon.as_path()] {
+                if let Ok(rest) = literal.strip_prefix(base) {
+                    let rest: Vec<&str> = rest
+                        .components()
+                        .map(|c| c.as_os_str().to_str().unwrap_or(""))
+                        .collect();
+                    check_install_rest(&service.name, &rest, volume)?;
+                }
+            }
+            let root = media_dir.and_then(|media| {
+                let media_canon = canonical_nearest(media);
+                (literal.starts_with(media) || literal.starts_with(&media_canon))
+                    .then_some(media_canon)
+            });
+            (canonical_nearest(literal), root, "media")
+        }
+    };
+    // Symlink escape: the resolved source must stay under its root.
+    if let Some(root) = &root_canon {
+        if resolved != *root && !resolved.starts_with(root) {
+            return Err(format!(
+                "custom service {:?}: volume {volume:?} resolves to {}, outside \
+                 the {root_name} directory {} (symlink escape); refusing",
+                service.name,
+                resolved.display(),
+                root.display()
+            ));
+        }
+    }
+    // Wherever it came from, a source resolving into the install
+    // must pass the secret-mount rules on its resolved rest
+    // (e.g. config/<own> symlinked to ../backups or config/sonarr).
+    if resolved == install_canon {
+        return check_install_rest(&service.name, &[], volume);
+    }
+    if let Ok(rest) = resolved.strip_prefix(&install_canon) {
+        let rest: Vec<&str> = rest
+            .components()
+            .map(|c| c.as_os_str().to_str().unwrap_or(""))
+            .collect();
+        // Media legitimately inside the install (install/media/…)
+        // is not a secret area; check_install_rest allows it.
+        check_install_rest(&service.name, &rest, volume)?;
+    }
+    Ok(())
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -398,6 +712,9 @@ pub fn parse_custom_services(text: &str) -> Result<Vec<CustomService>, String> {
                 ));
             }
         }
+        for volume in &raw.volumes {
+            validate_volume_lexical(&name, volume)?;
+        }
         let ports = raw
             .ports
             .iter()
@@ -471,6 +788,109 @@ services:
             let err = parse_custom_services(&text).unwrap_err();
             assert!(err.contains("unsupported setting"), "{key}: {err}");
         }
+    }
+
+    fn with_volume(volume: &str) -> String {
+        format!(
+            "services:\n  mine:\n    image: docker.io/library/nginx:latest\n    \
+             volumes:\n      - \"{volume}\"\n"
+        )
+    }
+
+    #[test]
+    fn rejects_secret_volume_mounts() {
+        for volume in [
+            "${INSTALL_DIRECTORY}/config:/config",
+            "${INSTALL_DIRECTORY}/config/sonarr:/config",
+            "${INSTALL_DIRECTORY}/data/sonarr:/data",
+            "${INSTALL_DIRECTORY}/backups:/backups:ro",
+            "${INSTALL_DIRECTORY}/.env:/x:ro",
+            "${INSTALL_DIRECTORY}/.env.pre-rust:/x:ro",
+            "${INSTALL_DIRECTORY}/jobs.json:/x:ro",
+            "${INSTALL_DIRECTORY}/podman-compose.yml:/x:ro",
+            "${INSTALL_DIRECTORY}:/x",
+            "${INSTALL_DIRECTORY}/./config:/x",
+            "${MEDIA_DIRECTORY}/../config:/x",
+            // Interpolation outside the source root: target + suffix.
+            "${MEDIA_DIRECTORY}/x:/${SONARR_API_KEY}",
+            "${MEDIA_DIRECTORY}/${SONARR_API_KEY}:/x",
+            "${MEDIA_DIRECTORY}/x:/x:${SONARR_API_KEY}",
+            "$HOME/.config/nyams:/x",
+        ] {
+            assert!(
+                parse_custom_services(&with_volume(volume)).is_err(),
+                "must reject {volume}"
+            );
+        }
+        for volume in [
+            "${INSTALL_DIRECTORY}/config/mine:/config",
+            "${INSTALL_DIRECTORY}/config/mine/sub:/config",
+            "${INSTALL_DIRECTORY}/data/mine:/data",
+            "${INSTALL_DIRECTORY}/mine:/config",
+            "${MEDIA_DIRECTORY}/mine:/media:ro",
+            "${MEDIA_DIRECTORY}:/media:ro",
+            "mine-data:/data",
+            "/home/user/media/mine:/media",
+        ] {
+            assert!(
+                parse_custom_services(&with_volume(volume)).is_ok(),
+                "must allow {volume}: {:?}",
+                parse_custom_services(&with_volume(volume)).err()
+            );
+        }
+    }
+
+    #[test]
+    fn load_rejects_symlink_escapes_and_literal_secret_mounts() {
+        let root = std::env::temp_dir().join(format!(
+            "nyams-custom-vol-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("nyams");
+        let media = root.join("media");
+        let outside = root.join("outside");
+        for d in [&install, &media, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::create_dir_all(install.join("backups")).unwrap();
+        fs::create_dir_all(media.join("mine")).unwrap();
+        // Symlinks: install/mine -> outside, media/link -> outside,
+        // config/mine -> ../backups (secret area via own-name path).
+        std::os::unix::fs::symlink(&outside, install.join("mine")).unwrap();
+        std::os::unix::fs::symlink(&outside, media.join("link")).unwrap();
+        fs::create_dir_all(install.join("config")).unwrap();
+        std::os::unix::fs::symlink(install.join("backups"), install.join("config/mine"))
+            .unwrap();
+
+        let write = |volume: &str| {
+            fs::write(install.join("custom-services.yml"), with_volume(volume)).unwrap();
+        };
+        for volume in [
+            "${INSTALL_DIRECTORY}/mine:/config",
+            "${INSTALL_DIRECTORY}/config/mine:/config",
+            "${MEDIA_DIRECTORY}/link:/media",
+        ] {
+            write(volume);
+            let err = load_custom_services_with_media(&install, Some(&media)).unwrap_err();
+            assert!(
+                err.contains("symlink escape") || err.contains("backups"),
+                "{volume}: {err}"
+            );
+        }
+        // Literal path into the install's backups: parse alone
+        // cannot know the install root, load must catch it.
+        write(&format!("{}/backups:/x:ro", install.display()));
+        assert!(load_custom_services_with_media(&install, Some(&media)).is_err());
+        // Legit media subdir loads fine.
+        write("${MEDIA_DIRECTORY}/mine:/media:ro");
+        assert_eq!(
+            load_custom_services_with_media(&install, Some(&media))
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

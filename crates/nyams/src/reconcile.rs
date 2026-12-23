@@ -86,7 +86,7 @@ use std::time::Duration;
 
 use nyams_arr::{
     build_create_application, build_create_client, field_value, healed_external_qbit_url,
-    is_private_or_local_ip, is_this_machine, own_interface_ips, plan_application,
+    is_masked_secret, is_private_or_local_ip, is_this_machine, own_interface_ips, plan_application,
     plan_download_client_with_hosts, plan_host_proxy_fix,
     plan_remote_path_mapping_with_hosts, retry_connection_refused,
     translate_container_path_to_host, translate_host_path_to_container, Action, ApiError,
@@ -638,6 +638,71 @@ fn login_fingerprint(verify_base: &str, username: &str, password: &str) -> Strin
     secret_fingerprint("nyams-qbit-login-v1", &[verify_base, username, password])
 }
 
+/// Doctor-recorded ban cooldown remaining, from `qbit-state.json`
+/// text. Doctor (std-only, no credential fingerprint) records a
+/// proven ban as a `doctor:<verifyBase>` fingerprint; a ban is
+/// IP-level, so reconcile honours it by verifyBase regardless of
+/// credentials — logging in (or adoption-logging in) inside it
+/// only deepens the ban. Doctor-recorded *rejected* records are
+/// doctor's own cooldown only: reconcile's fingerprint check
+/// below is the credential-exact gate for starts.
+fn doctor_ban_remaining_in_state(text: &str, bases: &[String], now: u64) -> Option<u64> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let records = value.get("loginFailures")?.as_array()?;
+    records
+        .iter()
+        .filter(|record| {
+            record
+                .get("fingerprint")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|fp| fp.starts_with("doctor:"))
+                && record.get("kind").and_then(serde_json::Value::as_str)
+                    == Some("banned")
+                && record
+                    .get("verifyBase")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|base| bases.iter().any(|b| b == base))
+        })
+        .filter_map(|record| record.get("atUnix").and_then(serde_json::Value::as_u64))
+        .filter(|at| *at <= now.saturating_add(300))
+        .map(|at| {
+            LoginFailureKind::Banned
+                .cooldown_secs()
+                .saturating_sub(now.saturating_sub(at))
+        })
+        .filter(|remaining| *remaining > 0)
+        .max()
+}
+
+fn doctor_ban_cooldown(app: &App, target: &QbitTarget) -> Option<u64> {
+    let text =
+        std::fs::read_to_string(app.install_dir.join("qbit-state.json")).ok()?;
+    let scheme = if target.use_ssl { "https" } else { "http" };
+    let entered_host = if target.entered_host.contains(':') {
+        format!("[{}]", target.entered_host)
+    } else {
+        target.entered_host.clone()
+    };
+    let mut bases = vec![
+        target.verify_base.clone(),
+        format!("{scheme}://{entered_host}:{}", target.port),
+    ];
+    if !target.url_base.is_empty() {
+        bases.push(format!(
+            "{scheme}://{entered_host}:{}/{}",
+            target.port, target.url_base
+        ));
+        bases.push(format!(
+            "http://127.0.0.1:{}/{}",
+            target.port, target.url_base
+        ));
+    }
+    if target.this_machine {
+        bases.push(format!("http://127.0.0.1:{}", target.port));
+    }
+    doctor_ban_remaining_in_state(&text, &bases, now_unix())
+}
+
 /// Human cooldown remainder: `14m`, `45s`.
 fn cooldown_text(remaining_secs: u64) -> String {
     if remaining_secs >= 60 {
@@ -647,13 +712,17 @@ fn cooldown_text(remaining_secs: u64) -> String {
     }
 }
 
-/// Is this stored secret field a Servarr mask (`********`) or
-/// empty — i.e. unverifiable from a GET, not a readable value?
+/// Is this stored secret field a Servarr mask (`********`) —
+/// i.e. unverifiable from a GET, not a readable value? Empty,
+/// absent, or a short all-`*` value is NOT masked: it is
+/// verifiably wrong (a cleared password/API key), and treating
+/// it as masked made the masked-noop check skip the repairing
+/// PUT forever. Same definition as the planner's
+/// `is_masked_secret` (>= 4 stars), so the two can never drift.
 fn secret_field_masked(value: Option<&serde_json::Value>) -> bool {
-    match value.and_then(serde_json::Value::as_str) {
-        Some(text) => text.is_empty() || text.chars().all(|c| c == '*'),
-        None => true,
-    }
+    value
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_masked_secret)
 }
 
 /// Local qBittorrent.conf facts worth surfacing when the login
@@ -1353,6 +1422,21 @@ fn verify_qbit_inner(
     state: &mut QbitState,
 ) -> (String, QbitGate) {
     if target.username.is_empty() || target.password.is_empty() {
+        // A doctor-recorded IP ban blocks even the adoption login.
+        if let Some(remaining) = doctor_ban_cooldown(app, target) {
+            return (
+                format!(
+                    "qBittorrent: IP banned after failed logins at {}; login not retried (ban cooldown {} left, recorded by doctor); {}",
+                    target.verify_base,
+                    cooldown_text(remaining),
+                    qbit_ban_restart_hint(target.local)
+                ),
+                QbitGate::BlockClientWrites(
+                    "qBittorrent has banned this IP; download client left untouched so Servarr does not deepen the ban"
+                        .to_string(),
+                ),
+            );
+        }
         // No `.env` pair to attempt (an empty login would only count
         // towards a ban; external auth may also be bypassed). Stored
         // Arr credentials, if any, get the single attempt instead.
@@ -1360,7 +1444,15 @@ fn verify_qbit_inner(
     }
     let fingerprint =
         login_fingerprint(&target.verify_base, &target.username, &target.password);
-    if let Some((kind, remaining)) = state.cooldown_remaining(&fingerprint, now_unix()) {
+    // Credential-exact cooldown, or a doctor-recorded IP ban for
+    // this qBittorrent (credential-independent).
+    let cooldown = state
+        .cooldown_remaining(&fingerprint, now_unix())
+        .or_else(|| {
+            doctor_ban_cooldown(app, target)
+                .map(|remaining| (LoginFailureKind::Banned, remaining))
+        });
+    if let Some((kind, remaining)) = cooldown {
         match kind {
             LoginFailureKind::Banned => {
                 return (
@@ -1651,7 +1743,7 @@ fn applied_client_key(kind: ArrKind) -> String {
 }
 
 /// Managed client whose every readable field already matches the
-/// desired client and whose password field is masked/empty in the
+/// desired client and whose password field is masked in the
 /// GET (Sonarr/Radarr v3 mask it as `********`; Lidarr v1 returns
 /// it readable, which is why Lidarr no-ops and Sonarr/Radarr used
 /// to PUT — and re-test the connection — on every start). The
@@ -1851,7 +1943,26 @@ where
                     kind.name()
                 );
             };
+            // Duplicate guard: before any retry POST, re-list — if
+            // the first create actually landed (response lost), the
+            // managed client exists and re-POSTing would duplicate
+            // it (planners only ever find the first).
+            let create_attempts = std::cell::Cell::new(0u32);
             let (result, attempts) = client_write_with_retry(retry_deadline, sleep, || {
+                create_attempts.set(create_attempts.get() + 1);
+                if create_attempts.get() > 1 {
+                    if let Ok(existing) = client.download_clients() {
+                        if existing.iter().any(|c| {
+                            c.get("implementation")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("QBittorrent")
+                                && c.get("name").and_then(serde_json::Value::as_str)
+                                    == Some(MANAGED_CLIENT_NAME)
+                        }) {
+                            return Ok(());
+                        }
+                    }
+                }
                 client.create_download_client(&payload).map(|_| ())
             });
             match result {
@@ -2329,6 +2440,12 @@ fn managed_application_masked_noop(
         && secret_field_masked(field_value(app, "apiKey"))
 }
 
+/// Indexer sync is a side effect, not a no-op: trigger it only
+/// when an application was actually created/updated this run.
+fn prowlarr_should_trigger_sync(synced: usize, changed: usize) -> bool {
+    synced > 0 && changed > 0
+}
+
 fn prowlarr_report(
     app: &App,
     t: &Arc<dyn Transport>,
@@ -2379,6 +2496,11 @@ fn prowlarr_report(
     };
     let mut any_error = false;
     let (mut synced, mut skipped) = (0usize, 0usize);
+    // Applications actually created/updated this run. The indexer
+    // sync fires only when something changed: firing it on every
+    // all-already-correct start queues a full sync (and fullSync
+    // can stomp Arr-side indexer edits) on a no-op run.
+    let mut changed = 0usize;
     // Fetched lazily, once, only if an application must be created.
     let mut schema: Option<Result<Vec<serde_json::Map<String, serde_json::Value>>, String>> = None;
 
@@ -2452,12 +2574,30 @@ fn prowlarr_report(
                     ));
                     continue;
                 };
-                let (result, attempts) =
-                    prowlarr_write_with_retry(|| client.create_application(&payload));
+                // Duplicate guard, as for download clients: re-list
+                // before any retry POST; if the managed application
+                // already landed, do not create a second one.
+                let create_attempts = std::cell::Cell::new(0u32);
+                let managed_name = kind.managed_app_name();
+                let (result, attempts) = prowlarr_write_with_retry(|| {
+                    create_attempts.set(create_attempts.get() + 1);
+                    if create_attempts.get() > 1 {
+                        if let Ok(existing) = client.applications() {
+                            if existing.iter().any(|a| {
+                                a.get("name").and_then(serde_json::Value::as_str)
+                                    == Some(managed_name.as_str())
+                            }) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    client.create_application(&payload)
+                });
                 match result {
                     Ok(()) => {
                         record_applied(state);
                         synced += 1;
+                        changed += 1;
                         lines.push(format!(
                             "Prowlarr/{}: application created (fullSync, categories {cats}){}",
                             kind.name(),
@@ -2495,6 +2635,7 @@ fn prowlarr_report(
                     Ok(()) => {
                         record_applied(state);
                         synced += 1;
+                        changed += 1;
                         lines.push(format!(
                             "Prowlarr/{}: application updated (fullSync, categories {cats}){}",
                             kind.name(),
@@ -2517,7 +2658,12 @@ fn prowlarr_report(
         }
     }
 
-    if synced > 0 {
+    // A skipped enabled app is an error even when others synced:
+    // sync-prowlarr must not exit 0 with an enabled app unwired.
+    if skipped > 0 {
+        any_error = true;
+    }
+    if prowlarr_should_trigger_sync(synced, changed) {
         match client.trigger_indexer_sync() {
             Ok(()) => lines.push("Prowlarr: indexer sync triggered".to_string()),
             Err(e) => {
@@ -2525,6 +2671,11 @@ fn prowlarr_report(
                 lines.push(format!("Prowlarr: indexer sync failed: {e}"));
             }
         }
+    } else if synced > 0 {
+        lines.push(
+            "Prowlarr: indexer sync not triggered (applications already correct; nothing changed)"
+                .to_string(),
+        );
     } else {
         lines.push("Prowlarr: indexer sync not triggered (no application synced)".to_string());
     }
@@ -2540,9 +2691,11 @@ fn prowlarr_report(
 
 /// `nyams sync-prowlarr`: register/update every enabled Arr in Prowlarr
 /// (local or external) with fullSync + sync categories, then trigger an
-/// indexer sync. Err carries the full report when Prowlarr itself is
-/// disabled/unconfigured/unreachable or any application failed, so no
-/// detail is lost either way.
+/// indexer sync only if an application changed. Err carries the full
+/// report when Prowlarr itself is disabled/unconfigured/unreachable
+/// or any enabled application failed/was skipped, so no detail is
+/// lost either way. No enabled Arr apps is a deliberate config, not
+/// a missing-keys failure.
 pub fn sync_prowlarr(app: &App) -> Result<String, String> {
     let t = transport();
     let state = shared_qbit_state(app);
@@ -2551,14 +2704,19 @@ pub fn sync_prowlarr(app: &App) -> Result<String, String> {
         Err(_) => return Err("Prowlarr: internal error while reconciling (no changes reported)".to_string()),
     };
     let mut text = report.lines.join("\n");
-    // All enabled apps skipped (or none enabled) synced nothing:
-    // that is a failure, not a success with skipped lines.
-    if report.fatal.is_none() && report.synced == 0 {
+    // All enabled apps skipped synced nothing: that is a failure,
+    // not a success with skipped lines. None enabled at all is a
+    // deliberate configuration and succeeds with nothing to do.
+    if report.fatal.is_none() && report.synced == 0 && report.skipped > 0 {
         text.push_str(&format!(
             "\nProwlarr: nothing synced ({} enabled app(s) skipped); set the missing API keys/URLs, then run `nyams sync-prowlarr` again",
             report.skipped
         ));
         return Err(text);
+    }
+    if report.fatal.is_none() && report.synced == 0 && report.skipped == 0 {
+        text.push_str("\nProwlarr: nothing to sync (no enabled Arr apps)");
+        return Ok(text);
     }
     if report.fatal.is_some() || report.any_error {
         Err(text)
@@ -2611,6 +2769,244 @@ pub fn report_has_core_failure(report: &str) -> bool {
 }
 
 // ---------------------------------------------------------------- entry point
+
+// ---------------------------------------------------------------- Bazarr
+
+/// YAML single-quoted scalar (apostrophes doubled). Seed values
+/// were unquoted, so an adopted key containing `:`/`#`/a leading
+/// special character corrupted the seed; managed values are
+/// always quoted now.
+fn yaml_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Desired Bazarr `config.yaml` sections: `(section, [(key,
+/// yaml-formatted value)])`. Bazarr wiring used to be seed-once
+/// in provision (always local Sonarr/Radarr by DNS with the
+/// then-current local keys), so a rotated Arr key, an
+/// external/disabled Arr, or a mode switch silently left dead
+/// subtitles with a successful start. Reconcile now manages the
+/// `general.use_*` flags and the `sonarr:`/`radarr:` sections
+/// from the same endpoint derivation as the Arr apps, every run.
+#[allow(clippy::type_complexity)]
+fn bazarr_desired_sections(
+    app: &App,
+    bazarr_host_network: bool,
+) -> Result<Vec<(String, Vec<(String, String)>)>, String> {
+    let mut general: Vec<(String, String)> = Vec::new();
+    let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (kind, service, enabled, mode, external_url, external_key, local_key, ..) in
+        arr_specs(app)
+    {
+        if !matches!(kind, ArrKind::Sonarr | ArrKind::Radarr) {
+            continue;
+        }
+        general.push((
+            format!("use_{service}"),
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
+        if !enabled {
+            // use_*=false makes the stale section inert; leave the
+            // user's values there for when it is re-enabled.
+            continue;
+        }
+        let (ip, port, apikey, base_url, ssl) = match mode {
+            Mode::Local => {
+                if local_key.trim().is_empty() {
+                    return Err(format!(
+                        "{} API key is not set; cannot wire Bazarr to it",
+                        kind.name()
+                    ));
+                }
+                (
+                    if bazarr_host_network {
+                        "127.0.0.1".to_string()
+                    } else {
+                        service.to_string()
+                    },
+                    kind.default_port(),
+                    local_key.trim().to_string(),
+                    String::new(),
+                    false,
+                )
+            }
+            Mode::External => {
+                if external_url.trim().is_empty() || external_key.trim().is_empty() {
+                    return Err(format!(
+                        "external {} URL/API key not both set; cannot wire Bazarr to it",
+                        kind.name()
+                    ));
+                }
+                let parsed = parse_url(external_url)
+                    .map_err(|e| format!("external {} URL: {e}", kind.name()))?;
+                let ssl = parsed.scheme == "https";
+                let port = parsed.port.unwrap_or(if ssl { 443 } else { 80 });
+                // Host-native Arr on this machine, seen from the
+                // Bazarr container: gateway (bridge) or loopback
+                // (host-net). HTTPS keeps the entered host (TLS
+                // name validation); another machine is verbatim.
+                let ip = if !ssl && is_this_machine(&parsed.host) {
+                    if bazarr_host_network {
+                        "127.0.0.1".to_string()
+                    } else {
+                        "host.containers.internal".to_string()
+                    }
+                } else {
+                    parsed.host.clone()
+                };
+                let base_url = if parsed.url_base.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{}", parsed.url_base)
+                };
+                (ip, port, external_key.trim().to_string(), base_url, ssl)
+            }
+        };
+        sections.push((
+            service.to_string(),
+            vec![
+                ("ip".into(), yaml_quote(&ip)),
+                ("port".into(), port.to_string()),
+                ("apikey".into(), yaml_quote(&apikey)),
+                ("base_url".into(), yaml_quote(&base_url)),
+                ("ssl".into(), if ssl { "true" } else { "false" }.to_string()),
+            ],
+        ));
+    }
+    let mut out = vec![("general".to_string(), general)];
+    out.extend(sections);
+    Ok(out)
+}
+
+/// Apply managed sections to existing YAML text, preserving every
+/// other line (Bazarr fills in and owns the rest of the file).
+/// Line-based on purpose: the managed shape is flat
+/// `section:` + indented `key: value`, and a full YAML round-trip
+/// would reformat/drop comments in a user-owned file.
+fn update_yaml_sections(
+    yaml: &str,
+    sections: &[(String, Vec<(String, String)>)],
+) -> String {
+    fn top_level_name(line: &str) -> Option<&str> {
+        if line.is_empty()
+            || line.starts_with(|ch: char| ch.is_whitespace())
+            || line.starts_with('#')
+        {
+            return None;
+        }
+        line.split_once(':').map(|(name, _)| name.trim())
+    }
+    let mut lines: Vec<String> = yaml.lines().map(str::to_string).collect();
+    for (section, keys) in sections {
+        // Locate (or append) the section, then each key inside it;
+        // recomputed per key because inserts shift indices.
+        if !lines.iter().any(|l| top_level_name(l) == Some(section.as_str())) {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("{section}:"));
+        }
+        for (key, value) in keys {
+            let start = lines
+                .iter()
+                .position(|l| top_level_name(l) == Some(section.as_str()))
+                .expect("section just ensured");
+            // `section: {}` / inline value: normalise to a block
+            // header so keys can live under it.
+            if lines[start].trim_end() != format!("{section}:") {
+                lines[start] = format!("{section}:");
+            }
+            let end = (start + 1..lines.len())
+                .find(|&i| top_level_name(&lines[i]).is_some())
+                .unwrap_or(lines.len());
+            let existing = (start + 1..end).find(|&i| {
+                let trimmed = lines[i].trim_start();
+                trimmed
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.trim() == key)
+                    && lines[i].starts_with(|ch: char| ch.is_whitespace())
+            });
+            match existing {
+                Some(i) => {
+                    let indent_len = lines[i].len() - lines[i].trim_start().len();
+                    let indent = lines[i][..indent_len].to_string();
+                    lines[i] = format!("{indent}{key}: {value}");
+                }
+                None => {
+                    // Insert at the section end, before trailing
+                    // blank lines that separate it from the next.
+                    let mut at = end;
+                    while at > start + 1 && lines[at - 1].trim().is_empty() {
+                        at -= 1;
+                    }
+                    lines.insert(at, format!("  {key}: {value}"));
+                }
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Reconcile local Bazarr's Sonarr/Radarr wiring in its
+/// config.yaml. External Bazarr's config is not ours to edit;
+/// that is reported, not silently claimed wired.
+fn reconcile_bazarr(app: &App) -> Option<String> {
+    let c = &app.cfg;
+    if !c.bazarr_enabled {
+        return None;
+    }
+    if c.bazarr_mode == Mode::External {
+        return Some(
+            "Bazarr: external; its Sonarr/Radarr wiring is not managed by nyams \
+             (check Bazarr settings point at the configured Sonarr/Radarr)"
+                .to_string(),
+        );
+    }
+    let path = app
+        .install_dir
+        .join("config/bazarr/config/config.yaml");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            return Some(format!(
+                "Bazarr: wiring failed: cannot read {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    let (host_network, note) = match app.podman.is_host_network("bazarr") {
+        Ok(v) => (v, String::new()),
+        Err(e) => (
+            false,
+            format!(" (network mode of bazarr unknown: {e}; assumed bridge)"),
+        ),
+    };
+    let sections = match bazarr_desired_sections(app, host_network) {
+        Ok(s) => s,
+        Err(reason) => return Some(format!("Bazarr: wiring failed: {reason}")),
+    };
+    let updated = update_yaml_sections(&existing, &sections);
+    if updated == existing {
+        return Some(format!(
+            "Bazarr: Sonarr/Radarr wiring already correct{note}"
+        ));
+    }
+    match nyams_config::atomic_write(&path, &updated) {
+        Ok(true) => Some(format!(
+            "Bazarr: Sonarr/Radarr wiring updated in config.yaml{note} \
+             (restart Bazarr to apply: nyams restart bazarr)"
+        )),
+        Ok(false) => Some(format!(
+            "Bazarr: Sonarr/Radarr wiring already correct{note}"
+        )),
+        Err(e) => Some(format!(
+            "Bazarr: wiring failed: cannot write {}: {e}",
+            path.display()
+        )),
+    }
+}
 
 fn clone_app(app: &App) -> App {
     App {
@@ -2810,6 +3206,16 @@ pub fn reconcile_all(app: &App) -> String {
     }
     lines.extend(arr_lines);
     lines.extend(prowlarr_lines);
+    // Bazarr Sonarr/Radarr wiring (managed config.yaml sections;
+    // provision only seeds the file once).
+    match catch_unwind(AssertUnwindSafe(|| reconcile_bazarr(app))) {
+        Ok(Some(line)) => lines.push(line),
+        Ok(None) => {}
+        Err(_) => lines.push(
+            "Bazarr: internal error while reconciling wiring (other apps unaffected)"
+                .to_string(),
+        ),
+    }
     lines.join("\n")
 }
 
@@ -2878,15 +3284,12 @@ mod tests {
                 "/data/downloads".to_string()
             )
         );
-        // Only Series exists: siblings follow its capitalized style,
-        // actual on-disk spelling is preserved.
+        // Partial tree (only SERIES, only Music): TRaSH, never flip
+        // roots onto invented siblings (upgrade audit S1-3).
         let layout = detect_layout_from_names(&names(&["SERIES"]), &[]);
-        assert_eq!(layout.paths().0, "/data/SERIES");
-        assert_eq!(layout.paths().1, "/data/Movies");
-        // Music variants count as an existing tree too.
+        assert_eq!(layout, Layout::Trash);
         let layout = detect_layout_from_names(&names(&["Music", "torrents"]), &[]);
-        assert_eq!(layout.paths().2, "/data/Music");
-        assert_eq!(layout.paths().3, "/data/torrents");
+        assert_eq!(layout, Layout::Trash);
         // Lowercase tree stays lowercase.
         let layout = detect_layout_from_names(&names(&["tv", "movies"]), &[]);
         assert_eq!(layout.paths().0, "/data/tv");
@@ -4409,6 +4812,121 @@ mod tests {
         let mut drifted = desired_application_fingerprint(&desired);
         drifted.push('x');
         assert_ne!(drifted, desired_application_fingerprint(&desired));
+    }
+
+    #[test]
+    fn empty_secret_is_not_masked() {
+        let value = |s: &str| serde_json::Value::String(s.to_string());
+        assert!(secret_field_masked(Some(&value("********"))));
+        // Cleared/short/absent secrets are verifiably wrong, not
+        // masked: they must force the repairing PUT.
+        assert!(!secret_field_masked(Some(&value(""))));
+        assert!(!secret_field_masked(Some(&value("*"))));
+        assert!(!secret_field_masked(Some(&value("***"))));
+        assert!(!secret_field_masked(Some(&value("hunter2"))));
+        assert!(!secret_field_masked(None));
+    }
+
+    #[test]
+    fn doctor_recorded_ban_cooldown_is_honoured() {
+        let now = 1_700_000_000;
+        let bases = vec!["http://127.0.0.1:8081".to_string()];
+        let banned = r#"{"loginFailures":[{"fingerprint":"doctor:http://127.0.0.1:8081","verifyBase":"http://127.0.0.1:8081","kind":"banned","atUnix":1699999940}]}"#;
+        assert_eq!(
+            doctor_ban_remaining_in_state(banned, &bases, now),
+            Some(60 * 60 - 60)
+        );
+        // Doctor rejected records are doctor's cooldown only;
+        // reconcile's fingerprint gate handles starts.
+        let rejected = banned.replace("banned", "rejected");
+        assert_eq!(doctor_ban_remaining_in_state(&rejected, &bases, now), None);
+        // Expired / other base / corrupt: no block.
+        assert_eq!(
+            doctor_ban_remaining_in_state(banned, &bases, now + 60 * 60),
+            None
+        );
+        assert_eq!(
+            doctor_ban_remaining_in_state(
+                banned,
+                &["http://nas.local:8080".to_string()],
+                now
+            ),
+            None
+        );
+        assert_eq!(doctor_ban_remaining_in_state("garbage", &bases, now), None);
+    }
+
+    #[test]
+    fn prowlarr_indexer_sync_only_when_changed() {
+        assert!(prowlarr_should_trigger_sync(1, 1));
+        assert!(prowlarr_should_trigger_sync(3, 1));
+        // All already correct: no sync side effect on a no-op run.
+        assert!(!prowlarr_should_trigger_sync(3, 0));
+        assert!(!prowlarr_should_trigger_sync(0, 0));
+    }
+
+    #[test]
+    fn bazarr_yaml_sections_heal_rotation_and_preserve_rest() {
+        // Seed-once shape with a rotated-away Sonarr key, wrong
+        // use flags, and user-owned sections that must survive.
+        let yaml = "auth:\n  apikey: bazarr-key\n  type: null\ngeneral:\n  use_sonarr: true\n  use_radarr: true\n  theme: dark\nsonarr:\n  ip: sonarr\n  port: 8989\n  apikey: old-rotated-key\n  base_url: ''\n  ssl: false\nradarr:\n  ip: radarr\n  port: 7878\n  apikey: radarr-key\n  base_url: ''\n  ssl: false\nsubtitles:\n  language: en\n";
+        let sections = vec![
+            (
+                "general".to_string(),
+                vec![
+                    ("use_sonarr".to_string(), "true".to_string()),
+                    ("use_radarr".to_string(), "false".to_string()),
+                ],
+            ),
+            (
+                "sonarr".to_string(),
+                vec![
+                    ("ip".to_string(), yaml_quote("nas.local")),
+                    ("port".to_string(), "8990".to_string()),
+                    ("apikey".to_string(), yaml_quote("new:key#1")),
+                    ("base_url".to_string(), yaml_quote("/sonarr")),
+                    ("ssl".to_string(), "true".to_string()),
+                ],
+            ),
+        ];
+        let updated = update_yaml_sections(yaml, &sections);
+        assert!(updated.contains("apikey: 'new:key#1'"), "{updated}");
+        assert!(!updated.contains("old-rotated-key"), "{updated}");
+        assert!(updated.contains("use_radarr: false"), "{updated}");
+        assert!(updated.contains("theme: dark"), "{updated}");
+        assert!(updated.contains("language: en"), "{updated}");
+        assert!(updated.contains("apikey: bazarr-key"), "{updated}");
+        // Idempotent: applying again changes nothing.
+        assert_eq!(update_yaml_sections(&updated, &sections), updated);
+        // Missing section is appended; missing keys are inserted.
+        let sparse = "general:\n  use_sonarr: false\n";
+        let updated = update_yaml_sections(sparse, &sections);
+        assert!(updated.contains("use_sonarr: true"), "{updated}");
+        assert!(updated.contains("sonarr:\n  ip: 'nas.local'"), "{updated}");
+        assert_eq!(update_yaml_sections(&updated, &sections), updated);
+    }
+
+    #[test]
+    fn bazarr_desired_sections_external_and_disabled() {
+        let (mut app, dir) = adopt_app("bazarr-desired");
+        app.cfg.sonarr_mode = Mode::External;
+        app.cfg.sonarr_external_url = "https://nas.local:8990/sonarr".into();
+        app.cfg.sonarr_external_api_key = "ext-sonarr-key".into();
+        app.cfg.radarr_enabled = false;
+        let sections = bazarr_desired_sections(&app, false).unwrap();
+        let general = &sections[0].1;
+        assert!(general.contains(&("use_sonarr".into(), "true".into())));
+        assert!(general.contains(&("use_radarr".into(), "false".into())));
+        // External Sonarr wired verbatim (https host kept), disabled
+        // Radarr gets no managed section.
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        let sonarr = &sections[1].1;
+        assert!(sonarr.contains(&("ip".into(), "'nas.local'".into())));
+        assert!(sonarr.contains(&("port".into(), "8990".into())));
+        assert!(sonarr.contains(&("apikey".into(), "'ext-sonarr-key'".into())));
+        assert!(sonarr.contains(&("base_url".into(), "'/sonarr'".into())));
+        assert!(sonarr.contains(&("ssl".into(), "true".into())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

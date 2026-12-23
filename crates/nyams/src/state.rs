@@ -6,7 +6,7 @@
 //! `status` on doctor rows, `machine{...}`) so both consumers work.
 //!
 //! Contracts with sibling modules:
-//! - `crate::jobs::list() -> Vec<serde_json::Value>`, already shaped
+//! - `crate::jobs::list_in(&app.install_dir) -> Vec<serde_json::Value>`, already shaped
 //!   `{id,label,status,when,detail}` (passed through untouched).
 //! - `crate::doctor_ops::outcomes(&App) -> Vec<nyams_doctor::doctor::Outcome>`.
 //!
@@ -558,7 +558,10 @@ fn build(app: &App) -> String {
             })
         })
         .collect();
-    let jobs = crate::jobs::list();
+    // This install's ring, not the default dir's: records go through
+    // record_in(app.install_dir), so reading list() showed empty/stale
+    // Activity for any non-default install.
+    let jobs = crate::jobs::list_in(&app.install_dir);
 
     // ---- machine / resources (podman cpu% is per-core: divide by host)
     let cpu_percent = round(cpu_sum / host_cpus, 1);

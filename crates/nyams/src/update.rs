@@ -6,11 +6,16 @@
 //! `compose up --remove-orphans` to drop once it is out of the
 //! generated compose file.
 //!
-//! Pipeline: disk preflight → snapshot containers → `compose pull` →
-//! `compose up -d <targets>` (podman-compose recreates a service only
-//! when its image/config actually changed, so unchanged services are
-//! not restarted — the old pull-all/restart-all behaviour) → health
-//! gate via `list_containers` → record the outcome as a job.
+//! Pipeline: disk preflight → regenerate compose (never pull/up a
+//! stale file) → snapshot containers → `compose pull` → recovering
+//! `compose up -d <targets>` (the same ladder as `start`: verified
+//! ports/duplicates, per-service recovery; podman-compose recreates
+//! a service only when its image/config actually changed, so
+//! unchanged services are not restarted) → health gate via
+//! `list_containers` → record the outcome as a job. Targets are
+//! intersected with the desired compose services: an orphan or
+//! legacy Watchtower container never poisons the pull, and a named
+//! service outside desired is a clear error before anything runs.
 //!
 //! Deliberately not here (design-doc scope, later rounds): digest
 //! pre-check without pulling (`podman manifest inspect`), rollback to
@@ -129,7 +134,11 @@ fn by_service(containers: &[ContainerStatus]) -> BTreeMap<String, &ContainerStat
 /// after gluetun itself, or they keep a stale netns. Detect them from
 /// their live NetworkMode (`container:<gluetun-id-or-name>`) instead
 /// of hard-coding which services the user routed through the VPN.
-fn gluetun_dependents(app: &App, containers: &[ContainerStatus]) -> Vec<String> {
+fn gluetun_dependents(
+    app: &App,
+    containers: &[ContainerStatus],
+    desired: &[String],
+) -> Vec<String> {
     let Some(gluetun) = containers.iter().find(|c| c.service_or_name() == "gluetun") else {
         return Vec::new();
     };
@@ -145,6 +154,22 @@ fn gluetun_dependents(app: &App, containers: &[ContainerStatus]) -> Vec<String> 
                 || mode == "service:gluetun"
             {
                 deps.push(svc.to_owned());
+            }
+        }
+    }
+    // Inspect failure must not silently strand a tenant: union in
+    // the config-declared VPN tenants that are in desired.
+    if app.cfg.use_vpn {
+        let mut tenants = vec!["qbittorrent"];
+        if app.cfg.use_prowlarr_vpn {
+            tenants.push("prowlarr");
+        }
+        if app.cfg.use_sabnzbd_vpn {
+            tenants.push("sabnzbd");
+        }
+        for tenant in tenants {
+            if desired.iter().any(|d| d == tenant) && !deps.iter().any(|d| d == tenant) {
+                deps.push(tenant.to_string());
             }
         }
     }
@@ -242,6 +267,27 @@ fn update_inner(app: &App, services: &[String]) -> Result<String, String> {
 
     let mut notes = disk_preflight(app)?;
 
+    // Regenerate first: pulling/up'ing a stale compose file rides
+    // along config edits never applied, removed custom services,
+    // and a legacy Watchtower still in the old file. The rendered
+    // desired set is also the authority for target filtering.
+    let rendered = crate::stack::regenerate(app)
+        .map_err(|e| format!("could not regenerate compose before update: {e}"))?;
+    for warning in &rendered.warnings {
+        notes.push(format!("warning: {warning}"));
+    }
+    let desired = rendered.desired.services.clone();
+    // Named-but-not-desired: clear error, no pull, no doomed ups.
+    let unknown: Vec<&String> = services.iter().filter(|s| !desired.contains(s)).collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "service(s) {} are not in the desired compose configuration \
+             (disabled, external, or unknown; desired: {}); nothing was pulled or restarted",
+            unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+            desired.join(", ")
+        ));
+    }
+
     // Snapshot before: decides targets for update-all, which services
     // were running (only those get recreated — updating must not start
     // a stack the user deliberately stopped), and change reporting.
@@ -255,15 +301,25 @@ fn update_inner(app: &App, services: &[String]) -> Result<String, String> {
     let mut targets: Vec<String> = if explicit {
         services.to_vec()
     } else {
-        before_map
+        // Update-all targets come from existing containers, but only
+        // desired ones: an orphan/disabled/legacy container in ps
+        // must not poison `pull` for the whole update.
+        let (kept, excluded): (Vec<String>, Vec<String>) = before_map
             .keys()
-            .filter(|s| s.as_str() != "watchtower")
             .cloned()
-            .collect()
+            .partition(|s| desired.contains(s));
+        if !excluded.is_empty() {
+            notes.push(format!(
+                "warning: not updating container(s) outside the desired compose \
+                 configuration (orphan/disabled/legacy): {}; run `nyams start` to clean up",
+                excluded.join(", ")
+            ));
+        }
+        kept
     };
     // Gluetun first, its netns dependents right after it.
     if targets.iter().any(|s| s == "gluetun") {
-        for dep in gluetun_dependents(app, &before) {
+        for dep in gluetun_dependents(app, &before, &desired) {
             if !targets.contains(&dep) {
                 notes.push(format!(
                     "{dep} shares gluetun's network namespace; recreating it too"
@@ -300,10 +356,13 @@ fn update_inner(app: &App, services: &[String]) -> Result<String, String> {
         .collect();
 
     if !recreate.is_empty() || targets.is_empty() {
-        let refs: Vec<&str> = recreate.iter().map(String::as_str).collect();
-        app.podman
-            .up(&refs)
-            .map_err(|e| format!("images pulled, but recreate failed: {}", err_string(&e)))?;
+        // Same recovering ladder as start: a half-recreated update
+        // (exit 125, portless-running) is recovered and verified,
+        // not left half-down with a bare error.
+        let (_output, recovery_notes) =
+            crate::stack::compose_up_recovering(app, &recreate, &desired, false)
+                .map_err(|e| format!("images pulled, but recreate failed: {e}"))?;
+        notes.extend(recovery_notes);
     }
 
     // Change report: a recreated service gets a new container id.
@@ -326,7 +385,7 @@ fn update_inner(app: &App, services: &[String]) -> Result<String, String> {
     let gate_targets: Vec<String> = if targets.is_empty() {
         after_map
             .keys()
-            .filter(|s| s.as_str() != "watchtower")
+            .filter(|s| desired.contains(s))
             .cloned()
             .collect()
     } else {

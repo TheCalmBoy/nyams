@@ -1,7 +1,10 @@
 //! Doctor engine: registry of checks, parallel runner, shared context.
-//! Std-only. Read-only: doctor never mutates; its single qBittorrent
-//! login attempt (api.qbit only, to tell ban from bad credentials)
-//! is never retried.
+//! Std-only. Read-only with one safety exception: doctor never
+//! mutates the stack, but its single qBittorrent login attempt
+//! (api.qbit only, to tell ban from bad credentials, never
+//! retried) respects and records the login-failure cooldown in
+//! `qbit-state.json` — the same file reconcile uses — so repeated
+//! `nyams doctor` runs cannot walk into the IP ban.
 pub mod api;
 pub mod check;
 pub mod config;
@@ -99,32 +102,28 @@ pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
     let mut out: Vec<Outcome> = std::thread::scope(|scope| {
         let handles: Vec<_> = parallel_checks
             .iter()
-            .map(|c| scope.spawn(move || run_one(c)))
+            .map(|c| (c.id, c.section, scope.spawn(move || run_one(c))))
             .collect();
         // api.qbit on this thread, concurrently with the spawned
         // checks, so its verdict can be handed to wiring below.
         let mut out: Vec<Outcome> = qbit_checks.iter().flat_map(|c| run_one(c)).collect();
-        out.extend(
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default()),
-        );
+        out.extend(join_all(handles));
         let verdict = api::qbit_login_verdict();
         let handles: Vec<_> = wiring_checks
             .iter()
             .map(|c| {
                 let verdict = verdict.clone();
-                scope.spawn(move || {
-                    api::set_qbit_login_verdict(verdict);
-                    run_one(c)
-                })
+                (
+                    c.id,
+                    c.section,
+                    scope.spawn(move || {
+                        api::set_qbit_login_verdict(verdict);
+                        run_one(c)
+                    }),
+                )
             })
             .collect();
-        out.extend(
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default()),
-        );
+        out.extend(join_all(handles));
         out
     });
     out.sort_by_key(|o| (o.section as u8, o.status.rank()));
@@ -132,6 +131,78 @@ pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
     out
 }
 
+/// Join check threads; a thread that fails to join is a FAIL row,
+/// never a silently dropped check (a dropped FAIL used to exit 0).
+fn join_all(
+    handles: Vec<(
+        &'static str,
+        Section,
+        std::thread::ScopedJoinHandle<'_, Vec<Outcome>>,
+    )>,
+) -> Vec<Outcome> {
+    handles
+        .into_iter()
+        .flat_map(|(id, section, h)| {
+            h.join().unwrap_or_else(|_| {
+                vec![Outcome::fail(
+                    id,
+                    section,
+                    "check thread died (bug in doctor); result unknown",
+                    "report this bug; re-run nyams doctor --json and include the output",
+                )]
+            })
+        })
+        .collect()
+}
+
+/// Exit 1 on any FAIL, and on WARN rows that mean the core stack
+/// is broken or unproven: service-API WARNs (qBit auth required
+/// with no credentials, unproven qBit identity, wrong-urlBase
+/// HTTP answers, login unverified) and wiring WARNs (Arr reaches
+/// something auth-required whose identity/credentials were not
+/// verified). Those used to exit 0 — a stack with wrong qBit
+/// credentials and unproven wiring reported success to scripts.
+/// Advisory WARNs (disk nearly full, LAN exposure, stale-but-healed
+/// LAN IP is api.qbit and does count, dashboard not running) keep
+/// exiting 0: they are not proof the stack does not work, and
+/// permanent advisory WARNs must not make doctor unusable as a
+/// health gate. `api.dashboard` is excluded for the same reason
+/// (deliberately-off dashboard is a choice).
 pub fn exit_code(outcomes: &[Outcome]) -> i32 {
-    i32::from(outcomes.iter().any(|o| o.status == Status::Fail))
+    let core_broken = outcomes.iter().any(|o| {
+        o.status == Status::Fail
+            || (o.status == Status::Warn
+                && (o.section == Section::Wiring
+                    || (o.section == Section::Api && o.id != "api.dashboard")))
+    });
+    i32::from(core_broken)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_core_warn_fails_advisory_warn_passes() {
+        let warn = |id: &str, section: Section| {
+            Outcome::warn(id, section, "detail", "fix")
+        };
+        // Broken/unproven core wiring must not exit 0.
+        assert_eq!(exit_code(&[warn("api.qbit", Section::Api)]), 1);
+        assert_eq!(exit_code(&[warn("wiring.sonarr_qbit", Section::Wiring)]), 1);
+        assert_eq!(exit_code(&[warn("api.sonarr", Section::Api)]), 1);
+        // Advisory warnings still pass.
+        assert_eq!(exit_code(&[warn("disk.media", Section::Host)]), 0);
+        assert_eq!(exit_code(&[warn("compose.lanport", Section::Config)]), 0);
+        assert_eq!(exit_code(&[warn("api.dashboard", Section::Api)]), 0);
+        assert_eq!(
+            exit_code(&[Outcome::pass("api.qbit", Section::Api, "ok")]),
+            0
+        );
+        assert_eq!(
+            exit_code(&[Outcome::fail("disk.media", Section::Host, "full", "free")]),
+            1
+        );
+        assert_eq!(exit_code(&[]), 0);
+    }
 }

@@ -36,7 +36,12 @@
 //!   (the Python dict grew unbounded per source IP on LAN bind).
 //! - Server-side sessions: 32 bytes from /dev/urandom, only
 //!   SHA-256(sid) stored (memory dump never leaks live sids), bound to
-//!   a credential fingerprint so password rotation revokes sessions,
+//!   a credential fingerprint so password rotation revokes sessions.
+//!   With `Config::password_source` set, the running server re-reads
+//!   the password (throttled) and hot-swaps digest+fingerprint on
+//!   change, clearing every session: rotating the password in .env /
+//!   the settings UI kills the old password and all sessions within
+//!   ~a second, no restart needed.
 //!   absolute TTL (default 24h, no sliding), cap 64, evict oldest.
 //!   Cookie: HttpOnly, SameSite=Strict, Path=/.
 //! - Host allowlist (loopback spellings interchangeable) and Origin
@@ -69,7 +74,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, };
 
 pub const DEFAULT_PORT: u16 = 8765;
@@ -110,6 +115,12 @@ pub struct Config {
     /// Returns (status, content_type, body).
     /// Auth + CSRF already enforced by the server before this runs.
     pub api_handler: Arc<dyn Fn(&str, &str, &[u8]) -> (u16, &'static str, String) + Send + Sync>,
+    /// Optional live password source (e.g. re-read .env). When set,
+    /// the server polls it (throttled, never on /healthz) and, on a
+    /// changed valid password, hot-swaps the credential and revokes
+    /// all sessions immediately — rotation does not wait for a
+    /// restart. `None`/invalid values keep the current credential.
+    pub password_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 impl Config {
@@ -121,6 +132,7 @@ impl Config {
             extra_hosts: Vec::new(),
             state_json: Arc::new(|| "{\"services\":[]}".to_string()),
             api_handler: Arc::new(|_, _, _| (404, "application/json", "{\"error\":\"not found\"}".to_string())),
+            password_source: None,
         }
     }
 }
@@ -131,9 +143,26 @@ struct Session {
     seq: u64,
 }
 
-struct Inner {
+/// The live credential: digest for login, fingerprint binding
+/// sessions/CSRF. Behind a lock so rotation can hot-swap both
+/// atomically; sessions minted under the old fingerprint then fail
+/// validation (and are cleared eagerly on rotation).
+struct Credential {
     password_digest: [u8; 32],
     fingerprint: [u8; 32],
+}
+
+fn credential_for(password: &str) -> Credential {
+    Credential {
+        password_digest: sha256(password.as_bytes()),
+        fingerprint: sha256(format!("nyams-session-credential\0{password}").as_bytes()),
+    }
+}
+
+struct Inner {
+    credential: RwLock<Credential>,
+    /// Last password_source poll (throttle: at most ~2/s).
+    credential_checked: Mutex<Option<Instant>>,
     /// Per-process random secret keying login CSRF tokens. Deliberately
     /// unrelated to the password: a token derived from the password
     /// digest (the old scheme) handed every unauthenticated visitor a
@@ -200,15 +229,19 @@ fn validate_password(password: &str) -> io::Result<()> {
 impl Dashboard {
     /// Construct, refusing an empty/`changeme` password with an error
     /// the integrator can surface cleanly. Prefer this over `new`.
-    pub fn try_new(cfg: Config) -> io::Result<Self> {
+    pub fn try_new(mut cfg: Config) -> io::Result<Self> {
         validate_password(&cfg.password)?;
-        let fingerprint = sha256(format!("nyams-session-credential\0{}", cfg.password).as_bytes());
+        let credential = credential_for(&cfg.password);
+        // Only the digest is kept: drop the plaintext from the stored
+        // config so a memory dump / Debug print cannot leak it.
+        cfg.password.clear();
+        cfg.password.shrink_to_fit();
         let mut login_csrf_secret = [0u8; 32];
         login_csrf_secret.copy_from_slice(&random_bytes(32));
         Ok(Dashboard {
             inner: Arc::new(Inner {
-                password_digest: sha256(cfg.password.as_bytes()),
-                fingerprint,
+                credential: RwLock::new(credential),
+                credential_checked: Mutex::new(None),
                 login_csrf_secret,
                 sessions: Mutex::new(HashMap::new()),
                 session_seq: Mutex::new(0),
@@ -228,9 +261,14 @@ impl Dashboard {
         Self::try_new(cfg).expect("refusing to serve dashboard with empty/'changeme' admin password")
     }
 
-    /// Rotate the password: new fingerprint => all sessions revoked.
-    /// (In the real binary this is just "restart / reload .env"; exposed
-    /// here so the revocation invariant is testable.)
+    /// Rotate the password now: new digest+fingerprint, every
+    /// existing session revoked, old password stops working
+    /// immediately. Returns false (keeping the current credential)
+    /// for an empty/`changeme` password or an unchanged one.
+    pub fn rotate_password(&self, new_password: &str) -> bool {
+        apply_password(&self.inner, new_password)
+    }
+
     pub fn active_conns(&self) -> usize {
         self.inner.active.load(Ordering::SeqCst)
     }
@@ -238,10 +276,8 @@ impl Dashboard {
     /// Bind and serve forever. Busy port is a clear error, never a
     /// silently randomized port (the bug that started all this).
     pub fn serve(&self, addr: &str) -> io::Result<()> {
-        // Re-checked here (and in serve_listener) as defence in depth:
-        // even if a future constructor path skipped validation, an
-        // empty/'changeme' password is never actually served.
-        validate_password(&self.inner.cfg.password)?;
+        // Password was validated in try_new (the only constructor);
+        // the plaintext is not retained to re-check here.
         let listener = TcpListener::bind(addr).map_err(|e| {
             io::Error::new(e.kind(), format!(
                 "dashboard cannot bind {addr}: {e}. Is another nyams dashboard \
@@ -251,7 +287,6 @@ impl Dashboard {
     }
 
     pub fn serve_listener(&self, listener: TcpListener) -> io::Result<()> {
-        validate_password(&self.inner.cfg.password)?;
         let mut accept_errors: u32 = 0;
         for stream in listener.incoming() {
             let stream = match stream {
@@ -573,6 +608,51 @@ fn rate_release(inner: &Inner, ip: IpAddr) {
     inner.failures.lock().unwrap().remove(&ip);
 }
 
+fn fingerprint(inner: &Inner) -> [u8; 32] {
+    inner.credential.read().unwrap_or_else(|e| e.into_inner()).fingerprint
+}
+
+/// Hot-swap the credential if `new_password` is valid and different:
+/// swap digest+fingerprint, then clear every session (they are bound
+/// to the old fingerprint and would fail anyway; clearing makes the
+/// revocation immediate and total). Invalid/unchanged = no-op false,
+/// so a transiently corrupt .env never locks the admin out or
+/// downgrades to a placeholder.
+fn apply_password(inner: &Inner, new_password: &str) -> bool {
+    if validate_password(new_password).is_err() {
+        return false;
+    }
+    let next = credential_for(new_password);
+    {
+        let mut cred = inner.credential.write().unwrap_or_else(|e| e.into_inner());
+        if ct_eq(&cred.password_digest, &next.password_digest) {
+            return false;
+        }
+        *cred = next;
+    }
+    inner.sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    true
+}
+
+/// Poll `password_source` (throttled to ~2/s) and rotate if the
+/// password on disk changed. Called per request except /healthz, so
+/// a settings-UI / .env rotation revokes the old password + sessions
+/// on the very next request instead of at some future restart.
+fn refresh_credential(inner: &Inner) {
+    let Some(source) = &inner.cfg.password_source else { return };
+    {
+        let mut checked = inner.credential_checked.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if checked.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500)) {
+            return;
+        }
+        *checked = Some(now);
+    }
+    if let Some(password) = source() {
+        apply_password(inner, &password);
+    }
+}
+
 fn create_session(inner: &Inner) -> String {
     let sid = b64url(&random_bytes(32));
     let key = sha256(sid.as_bytes());
@@ -592,7 +672,7 @@ fn create_session(inner: &Inner) -> String {
     }
     sessions.insert(key, Session {
         expires: now + inner.cfg.session_ttl,
-        fingerprint: inner.fingerprint,
+        fingerprint: fingerprint(inner),
         seq: my_seq,
     });
     sid
@@ -604,13 +684,13 @@ fn session_sid(inner: &Inner, req: &Request) -> Option<String> {
     let key = sha256(sid.as_bytes());
     let mut sessions = inner.sessions.lock().unwrap();
     match sessions.get(&key) {
-        Some(s) if s.expires > Instant::now() && ct_eq(&s.fingerprint, &inner.fingerprint) => Some(sid),
+        Some(s) if s.expires > Instant::now() && ct_eq(&s.fingerprint, &fingerprint(inner)) => Some(sid),
         Some(_) => { sessions.remove(&key); None }
         None => None,
     }
 }
 fn csrf_for(inner: &Inner, sid: &str) -> String {
-    hex(&sha256(format!("nyams-csrf\0{sid}\0{}", hex(&inner.fingerprint)).as_bytes()))
+    hex(&sha256(format!("nyams-csrf\0{sid}\0{}", hex(&fingerprint(inner))).as_bytes()))
 }
 /// Fresh login CSRF token per render: `<random nonce>.<MAC>`, where
 /// the MAC is keyed by the per-process random `login_csrf_secret`.
@@ -672,7 +752,7 @@ fn session_valid(inner: &Inner, req: &Request) -> bool {
     let key = sha256(sid.as_bytes());
     let mut sessions = inner.sessions.lock().unwrap();
     match sessions.get(&key) {
-        Some(s) if s.expires > Instant::now() && ct_eq(&s.fingerprint, &inner.fingerprint) => true,
+        Some(s) if s.expires > Instant::now() && ct_eq(&s.fingerprint, &fingerprint(inner)) => true,
         Some(_) => { sessions.remove(&key); false }
         None => false,
     }
@@ -1368,6 +1448,13 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
         }
     }
 
+    // Password rotation takes effect now, not at restart: re-read
+    // the configured source (throttled) before any auth decision.
+    // /healthz is unauthenticated and probed often; skip it.
+    if req.path != "/healthz" {
+        refresh_credential(inner);
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET" | "HEAD", "/login") => {
             let next = safe_next(&form_field(req.query.as_bytes(), "next").unwrap_or_default());
@@ -1397,7 +1484,8 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
             // Digest both sides: constant-time, non-ASCII safe, and a
             // short user-set password is accepted (doctor warns; login
             // must not fail on length).
-            if ct_eq(&sha256(supplied.as_bytes()), &inner.password_digest) {
+            let digest = inner.credential.read().unwrap_or_else(|e| e.into_inner()).password_digest;
+            if ct_eq(&sha256(supplied.as_bytes()), &digest) {
                 rate_release(inner, peer.ip());
                 let sid = create_session(inner);
                 let cookie = format!(
@@ -1613,5 +1701,54 @@ mod tests {
         assert_eq!(log.due(start + Duration::from_secs(4)), None);
         assert_eq!(log.due(start + Duration::from_secs(5)), Some(2));
         assert_eq!(log.due(start + Duration::from_secs(11)), Some(0));
+    }
+
+    #[test]
+    fn password_rotation_revokes_sessions_and_old_password() {
+        let dash = Dashboard::try_new(Config::new("old-password-1")).unwrap();
+        let sid = create_session(&dash.inner);
+        let req = Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: vec![("cookie".into(), format!("{SESSION_COOKIE}={sid}"))],
+            body: Vec::new(),
+            peer: "127.0.0.1:54321".parse().unwrap(),
+        };
+        assert!(session_valid(&dash.inner, &req));
+        // Unchanged / invalid rotations are no-ops, session survives.
+        assert!(!dash.rotate_password("old-password-1"));
+        assert!(!dash.rotate_password(""));
+        assert!(!dash.rotate_password("changeme"));
+        assert!(session_valid(&dash.inner, &req));
+        // Real rotation: session revoked, old digest gone, new live.
+        assert!(dash.rotate_password("new-password-2"));
+        assert!(!session_valid(&dash.inner, &req), "rotation must revoke sessions");
+        assert!(dash.inner.sessions.lock().unwrap().is_empty());
+        let digest = dash.inner.credential.read().unwrap().password_digest;
+        assert!(ct_eq(&sha256(b"new-password-2"), &digest));
+        assert!(!ct_eq(&sha256(b"old-password-1"), &digest));
+        // Plaintext is not retained in the stored config.
+        assert!(dash.inner.cfg.password.is_empty());
+    }
+
+    #[test]
+    fn password_source_poll_rotates_without_restart() {
+        let current = Arc::new(Mutex::new("first-password".to_string()));
+        let mut cfg = Config::new("first-password");
+        let source = current.clone();
+        cfg.password_source = Some(Arc::new(move || Some(source.lock().unwrap().clone())));
+        let dash = Dashboard::try_new(cfg).unwrap();
+        let sid = create_session(&dash.inner);
+        refresh_credential(&dash.inner); // unchanged on disk: no-op
+        assert_eq!(dash.inner.sessions.lock().unwrap().len(), 1);
+        *current.lock().unwrap() = "rotated-password".to_string();
+        // Bypass the 500ms throttle the way time passing would.
+        *dash.inner.credential_checked.lock().unwrap() = None;
+        refresh_credential(&dash.inner);
+        assert!(dash.inner.sessions.lock().unwrap().is_empty(),
+            "session {sid} must be revoked by the source poll");
+        let digest = dash.inner.credential.read().unwrap().password_digest;
+        assert!(ct_eq(&sha256(b"rotated-password"), &digest));
     }
 }

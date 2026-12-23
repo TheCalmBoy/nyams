@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform: Arch Linux / Linux](https://img.shields.io/badge/platform-Arch%20Linux%20%7C%20Linux-lightgrey.svg)](#installation)
 
-NYAMS is a single Rust binary for installing and managing a media server stack with Podman. Arch Linux and rootless Podman are the primary target. The dashboard login is password-only (`NYAMS_ADMIN_PASSWORD` in `~/.config/nyams/.env`; there is no username).
+NYAMS is a single Rust binary for installing and managing a media server stack with Podman. Arch Linux and rootless Podman are the primary target. The dashboard login is password-only (`NYAMS_ADMIN_PASSWORD` in the install directory's `.env`; there is no username). The install directory is `$NYAMS_INSTALL_DIR` when that is set (non-empty), otherwise `~/.config/nyams` — every command, `nyams doctor` and shell completion included, uses that same directory, and `INSTALL_DIRECTORY` in `.env` mirrors it rather than redirecting to a different install.
 
 NYAMS began as a file copy of [A-Hendo/pyams](https://github.com/A-Hendo/pyams). It uses [rogsme/yams](https://github.com/rogsme/yams) as an upstream feature reference. The project is early in its development.
 
@@ -35,7 +35,8 @@ NYAMS configures these services in its Compose stack:
 - **Library automation:** Sonarr, Radarr, and Lidarr.
 - **Indexer and subtitles:** Prowlarr and Bazarr.
 - **Optional VPN and indexer proxy:** Gluetun and FlareSolverr.
-- **Container updates:** Watchtower.
+
+Watchtower is removed, not an included or opt-in service: it is never generated or started, and `WATCHTOWER_ENABLED`/`WATCHTOWER_OPT_IN` in an old `.env` do not bring it back. `nyams start`/`restart` disable it and remove its legacy container; use `nyams update` for image updates.
 
 Jellyfin receives NYAMS's automatic first-run setup. Emby, Plex, and Silo are launched with persistent configuration and media mounts; finish their first-run setup in their web interfaces. Silo is pre-release and its configuration or migrations may change; back up its data and secret key before updating.
 
@@ -49,13 +50,9 @@ Install Podman and its Compose provider from the Arch repositories:
 sudo pacman -S --needed podman podman-compose
 ```
 
-NYAMS runs Podman rootless. Podman itself does not need a daemon. The Watchtower service connects through Podman's rootless API socket; enable that socket for your user:
+NYAMS runs Podman rootless. Podman itself does not need a daemon, and NYAMS needs no Podman API socket (the legacy Watchtower container that held it is removed).
 
-```bash
-systemctl --user enable --now podman.socket
-```
-
-If you want the user socket to start at boot when you are not logged in, enable lingering for your account:
+If you want the dashboard autostart unit to start at boot when you are not logged in, enable lingering for your account:
 
 ```bash
 sudo loginctl enable-linger "$USER"
@@ -87,11 +84,11 @@ nyams
 nyams install
 ```
 
-The setup page asks for your user and group IDs, timezone, media server, media directory, service placement, credentials, VPN settings, and optional add-ons. It validates the values before writing the Podman Compose file. On Linux, the default IDs are taken from the current user. The media directory defaults to `~/media/nyams`; configuration and service data live under `~/.config/nyams`.
+The setup page asks for your user and group IDs, timezone, media server, media directory, service placement, credentials, VPN settings, and optional add-ons. It validates the values before writing the Podman Compose file. On Linux, the default IDs are taken from the current user. The media directory defaults to `~/media/nyams`; configuration and service data live under the install directory (`$NYAMS_INSTALL_DIR`, else `~/.config/nyams`). To use a different install directory, set `NYAMS_INSTALL_DIR` for every `nyams` invocation (the dashboard autostart unit pins the directory it was enabled from); editing `INSTALL_DIRECTORY` in `.env` alone does not move the install.
 
-The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `~/.config/nyams/config` and `~/.config/nyams/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
+The control center has an overview, a searchable service list, live resource readings, service logs, and an activity view. Use **Configuration** to reopen the complete setup page. Changes are saved and applied to the stack, and the activity view shows command output while Podman works. Local services can be started, stopped, restarted, paused, resumed, updated, or removed. **Remove container** keeps configuration and data; **Destroy service data** first disables the service, then removes its container and its service-specific folders under `<install>/config` and `<install>/data`. It does not delete the media library. Extra Compose services can also be toggled and managed.
 
-The control center listens on the dedicated port `8765` (override with `NYAMS_DASHBOARD_PORT` in `.env` or `nyams dashboard --port <port>`; if the port is taken it says so instead of silently moving). Open `http://127.0.0.1:8765/` and sign in with the password only: `NYAMS_ADMIN_PASSWORD` from `~/.config/nyams/.env` (no username; a legacy `NYAMS_ADMIN_USERNAME` is ignored) (generated on first launch if missing; failed sign-ins are rate-limited, sessions are HttpOnly cookies). There is no random token in the URL — old token bookmarks redirect to the sign-in page. Only expose it on your LAN (`NYAMS_DASHBOARD_HOST=0.0.0.0`) on a trusted home network: sign-in is plaintext HTTP. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again. To autostart it at login (systemd user unit): `nyams autostart enable`; `nyams start` then also ensures it is running. Check with `nyams autostart status` (exit 0 only when enabled), disable with `nyams autostart disable`. After upgrading nyams, restart a running dashboard (`systemctl --user restart nyams-dashboard` if autostart is on) so it picks up new code.
+The control center listens on the dedicated port `8765` (override with `NYAMS_DASHBOARD_PORT` in the process environment or `.env`, or `nyams dashboard --port <port>`; if the port is taken it says so instead of silently moving). Open `http://127.0.0.1:8765/` and sign in with the password only: `NYAMS_ADMIN_PASSWORD` from `<install>/.env` (no username; a legacy `NYAMS_ADMIN_USERNAME` is ignored) (generated on first launch if missing; failed sign-ins are rate-limited, sessions are HttpOnly cookies). There is no random token in the URL — old token bookmarks redirect to the sign-in page. Only expose it on your LAN (`NYAMS_DASHBOARD_HOST=0.0.0.0`) on a trusted home network: sign-in is plaintext HTTP. Local service web pages themselves bind to this computer only (`127.0.0.1`) by default, so open them from this computer unless you deliberately expose a service to the LAN (see Security defaults). Stop the dashboard with Ctrl+C. Run `nyams dashboard --port 8765` to open it without bringing the stack up again. To autostart it at login (systemd user unit): `nyams autostart enable`; `nyams start` then also ensures it is running. Check with `nyams autostart status` (exit 0 only when enabled), disable with `nyams autostart disable`. After upgrading nyams, `nyams start` detects a stale (pre-upgrade) dashboard and restarts it automatically; no manual unit restart is needed.
 
 The dashboard layout takes visual inspiration from the [Tabler](https://github.com/tabler/tabler) open-source admin UI kit (MIT). NYAMS serves its own local HTML and CSS and does not fetch UI assets from a CDN.
 
@@ -101,16 +98,16 @@ NYAMS invokes `podman compose` with the `podman-compose` provider and explicitly
 
 NYAMS is local-first by default:
 
-- **Loopback ports.** Every published service port in the generated Compose file is bound to `127.0.0.1`, so service web pages are reachable from this computer only, not from your LAN. To deliberately expose one service on the LAN, edit its port in the generated `podman-compose.yml` from `"127.0.0.1:8096:8096"` to `"8096:8096"` (and re-apply that edit if you re-save setup, which regenerates the file). Only do this on a trusted network, after setting a strong admin password in that service.
+- **Loopback ports.** Every published service port in the generated Compose file is bound to `127.0.0.1`, so service web pages are reachable from this computer only, not from your LAN. To deliberately expose a media/request front-end on the LAN, set `LAN_SERVICES` in `.env` (comma-separated; only `jellyfin`, `emby`, `plex`, `silo`, and `seerr` may be opted in — Arr/qBittorrent admin UIs stay loopback-only) and restart; do not hand-edit the generated `podman-compose.yml`, which is regenerated on start/save. Only do this on a trusted network, after setting a strong admin password in that service.
 - **No default password.** There is no known default admin password. NYAMS generates a random per-install admin password once and stores it as `NYAMS_ADMIN_PASSWORD` in its protected `.env` file (keep it with your backups; a value you set there yourself is kept). First-run setup uses it for each app's admin sign-in. When `NYAMS_ADMIN_PASSWORD` is unset or empty, NYAMS sets no known password at all: Jellyfin's first-run wizard and each Arr app's first sign-in let you set the admin password yourself, and qBittorrent prints a temporary password to its container log. Authentication is required for local addresses too, and qBittorrent has no LAN auth whitelist.
 - **Configure-once init.** Each service's first-run script runs a single time and then records a `.nyams-init-done` marker in that service's config folder (`config/<service>/.nyams-init-done`). Restarts and updates never reset your credentials or auth settings. Delete the marker to run first-run setup again. Upgrading an existing install runs the scripts one final time, which enables required authentication, removes qBittorrent's old LAN whitelist, and applies `NYAMS_ADMIN_PASSWORD` if set; to opt out of that one run, create the marker files in each service's config folder before upgrading.
 - **Gluetun, FlareSolverr, and Unpackerr are not LAN services.** Gluetun's HTTP proxy, Shadowsocks, and control ports are not published at all (they are unauthenticated); FlareSolverr and Unpackerr are loopback-only like everything else.
-- **Watchtower is label-scoped.** It runs with `WATCHTOWER_LABEL_ENABLE=true` and only updates containers labelled `com.centurylinklabs.watchtower.enable=true`, which NYAMS puts on its own services except Gluetun (updating Gluetun would strand services sharing its network namespace) and Watchtower itself. Other containers on the host are never touched. Watchtower still needs the Podman socket, which is equivalent to control of your rootless containers, so leave it off if you do not want automatic updates.
+- **Watchtower is removed.** It held the Podman socket (equivalent to control of your rootless containers) and auto-updated with no rollback, so NYAMS no longer generates or starts it at all — there is no opt-in, and `WATCHTOWER_ENABLED`/`WATCHTOWER_OPT_IN` in an old `.env` are migrated to `false`. `nyams start`/`restart` remove the legacy NYAMS-managed Watchtower container (a foreign container that merely shares the name is left alone); image updates are the explicit `nyams update` command.
 - **Healthchecks.** Core services (Jellyfin, Sonarr, Radarr, Lidarr, Prowlarr, Bazarr, qBittorrent, SABnzbd) carry Compose healthchecks against their local web endpoints, so `podman ps` shows real health instead of just "running".
 
 ### Image versions and reproducibility
 
-Service images in the templates float (`:latest`, or untagged, which means the same): a fresh install gets current upstream images, and Watchtower (if you enable it) auto-updates labelled services. That is convenient, not reproducible — two installs a week apart can run different code, and an upstream change can break a working stack.
+Service images in the templates float (`:latest`, or untagged, which means the same): a fresh install gets current upstream images, and nothing auto-updates them afterwards (Watchtower is removed) — `nyams update` pulls and recreates only when you run it. Floating tags are convenient, not reproducible — two installs a week apart can run different code, and an upstream change can break a working stack.
 
 To pin services you care about, set `NYAMS_IMAGE_OVERRIDES` in the protected `.env` file to a comma-separated `service=image` list, then re-save setup in the dashboard so the generated Compose file picks it up:
 
@@ -118,7 +115,7 @@ To pin services you care about, set `NYAMS_IMAGE_OVERRIDES` in the protected `.e
 NYAMS_IMAGE_OVERRIDES="sonarr=lscr.io/linuxserver/sonarr@sha256:<64-hex-digest>,jellyfin=lscr.io/linuxserver/jellyfin:10.10.7"
 ```
 
-Use a digest (`@sha256:...`, from the registry or `podman image inspect`) for an exact pin; a version tag pins the release line but can still move. NYAMS validates overrides on every save: a malformed reference or unknown service name fails the save before anything is written, and an override for a disabled/external service is reported and ignored. The process environment variable of the same name takes precedence over `.env`. Note Watchtower will still try to update a pinned service to its pinned reference; leave Watchtower off for a fully frozen stack.
+Use a digest (`@sha256:...`, from the registry or `podman image inspect`) for an exact pin; a version tag pins the release line but can still move. NYAMS validates overrides on every save: a malformed reference or unknown service name fails the save before anything is written, and an override for a disabled/external service is reported and ignored. The process environment variable of the same name takes precedence over `.env`. `nyams update` pulls a pinned service's pinned reference, so a digest-pinned stack stays frozen until you change the pin.
 
 Generated files are deterministic: the same configuration renders byte-identical `.env` (sorted keys, unknown keys/comments preserved) and `podman-compose.yml` (sorted keys) on every save. Backups strip owner identity and pin the gzip header; set `SOURCE_DATE_EPOCH=<unix-seconds>` when running `nyams backup` to also pin member timestamps, making identical content produce an identical archive (file mtimes inside are then the epoch, not the originals).
 
@@ -153,7 +150,7 @@ NYAMS runs Silo's integrated container on port `8090`, using your media director
 ```text
 nyams
 nyams install
-nyams dashboard [--port 8765] [--no-browser]
+nyams dashboard [--port 8765] [--open-browser|--no-browser]
 nyams autostart [enable|disable|status]
 nyams completions <fish|bash|zsh>
 nyams start [service ...]
@@ -167,12 +164,17 @@ nyams doctor [--json] [--fix]
 nyams check-vpn
 nyams sync-prowlarr
 nyams backup [destination] [--media] [--list] [--verify <backup-file>]
-nyams restore <backup-file>
-nyams remove
-nyams destroy
+nyams restore <backup-file> [--yes]
+nyams remove [--yes]
+nyams destroy [--yes] [--media]
+nyams --version
+nyams --help
+nyams help <command>
 ```
 
-`remove` removes containers and networks while preserving local data. `destroy` removes the installation data and media directories after confirmation.
+All commands act on the same install directory: `$NYAMS_INSTALL_DIR` when set (non-empty), else `~/.config/nyams`. `remove` removes containers and networks while preserving local data. `destroy` removes containers, networks, volumes, the dashboard autostart unit, and the installation directory after confirmation; the media directory is deleted only with `--media` (which asks for a second, typed confirmation unless `--yes` is given).
+
+Exit codes are uniform: `0` for success (including a cancelled confirmation), `1` for a runtime failure, and `2` for a usage error (unknown command/flag/service or a bad value). In particular, `nyams status` exits `1` when any desired or named service is down, `nyams doctor` exits `1` only on a `FAIL` row (warnings exit `0`; a failed `--fix` repair also exits `1`), `nyams check-vpn` exits `0` only on `PASS`, `nyams autostart status` exits `0` only when autostart is actually enabled, and bare `nyams` exits `1` if starting the stack failed even though the dashboard opened anyway. Naming the legacy `watchtower` service migrates/removes it (`start`/`stop`/`restart`/`recycle`) or is rejected as an update target (`update`); it is never started.
 
 ## Notes
 
