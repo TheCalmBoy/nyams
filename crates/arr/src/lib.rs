@@ -80,10 +80,20 @@ pub enum ApiError {
     Redirect { service: &'static str, status: u16 },
     /// Response was not the JSON shape the API promises.
     Malformed { service: &'static str, what: &'static str, detail: String },
-    /// qBittorrent IP ban after failed logins. Do not retry credentials.
+    /// qBittorrent IP ban after failed logins (HTTP 403 with a
+    /// "Your IP address has been banned" body). Reachable, but do
+    /// not retry credentials until qBittorrent is restarted.
     Banned,
-    /// qBittorrent login rejected (`Fails.` body) — one attempt was made.
+    /// qBittorrent login rejected (HTTP 200, `Fails.` body): the
+    /// credentials are wrong. Reachable, and explicitly NOT a ban —
+    /// one attempt was made and it is never retried automatically.
     LoginFailed,
+    /// qBittorrent answered HTTP 401/403 without a ban body:
+    /// reachable, but authentication is required or the Host header
+    /// was rejected (host-header validation). Neither a ban nor
+    /// "not reachable", and the credentials are not proven wrong.
+    /// `body` is a sanitized excerpt, never the password.
+    QbitForbidden { url: String, status: u16, body: String },
 }
 
 impl fmt::Display for ApiError {
@@ -108,10 +118,42 @@ impl fmt::Display for ApiError {
             }
             ApiError::Banned => write!(
                 f,
-                "qBittorrent has banned this IP after failed logins; restart qBittorrent or wait for the ban to expire, then fix the credentials before retrying"
+                "qBittorrent is reachable but has banned this IP after too many \
+                 failed logins (HTTP 403, \"Your IP address has been banned\"); \
+                 fix the username/password in nyams config first, restart \
+                 qBittorrent to clear the ban, then run nyams start once — \
+                 do not retry the login before restarting qBittorrent"
             ),
-            ApiError::LoginFailed => {
-                write!(f, "qBittorrent login failed; check username/password (not retried, to avoid an IP ban)")
+            ApiError::LoginFailed => write!(
+                f,
+                "qBittorrent is reachable but rejected the login (HTTP 200 \
+                 \"Fails.\"): the username/password in nyams config are wrong \
+                 — this is not an IP ban and qBittorrent is not unreachable; \
+                 fix the credentials to match the qBittorrent Web UI login, \
+                 then retry once (not retried automatically, because repeated \
+                 failures cause an IP ban)"
+            ),
+            ApiError::QbitForbidden { url, status, body } => {
+                let lower = body.to_ascii_lowercase();
+                let fix = if lower.contains("host header") {
+                    "the Host header was rejected: add the host name nyams/Arr \
+                     use (e.g. host.containers.internal) to qBittorrent \
+                     Options > Web UI > server domains, or turn off host \
+                     header validation there"
+                } else {
+                    "authentication is required or the Host header was \
+                     rejected: check qBittorrent Options > Web UI (bypass \
+                     authentication / whitelisted subnets, and server domains \
+                     for host header validation — add host.containers.internal \
+                     if Arr reaches qBittorrent by that name)"
+                };
+                write!(
+                    f,
+                    "qBittorrent is reachable at {url} but answered HTTP {status} \
+                     without an IP-ban message ({body}); this is not a ban, \
+                     not unreachable, and does not prove the credentials are \
+                     wrong — {fix}; do not retry the login repeatedly"
+                )
             }
         }
     }
@@ -1484,6 +1526,68 @@ pub fn build_create_application(
 
 // ---------------------------------------------------------------- qBittorrent
 
+/// True only for qBittorrent's IP-ban body ("Your IP address has
+/// been banned after too many failed authentication attempts.").
+/// A bare 403 is NOT a ban: qBittorrent also answers 403 for
+/// auth-required and Host-header-validation rejections, and calling
+/// those a ban sends the user restarting qBittorrent for nothing
+/// while the real fix (credentials / server domains) goes unmade.
+pub fn qbit_body_is_ban(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("banned")
+}
+
+/// Classification of one qBittorrent login response. The five cases
+/// users actually hit must never collapse into each other:
+/// `Ok.` = logged in, `Fails.` = wrong credentials (not a ban),
+/// 403 + ban body = IP ban, 403/401 otherwise = auth required or
+/// Host header rejected (reachable, credentials unproven), and no
+/// response at all = unreachable (transport error, not this enum).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QbitLoginOutcome {
+    /// HTTP 200, `Ok.` body (session cookie still to be checked).
+    Ok,
+    /// HTTP 200, `Fails.` body: wrong username/password.
+    WrongCredentials,
+    /// HTTP 403 with the ban body: restart qBittorrent, don't retry.
+    Banned,
+    /// HTTP 401/403 without a ban body: auth required / Host header.
+    Forbidden,
+    /// Anything else (redirect, 5xx, unexpected 200 body): neither
+    /// success nor proof about the credentials.
+    Unexpected { status: u16 },
+}
+
+/// Pure login-response classification, shared by `verify_login` and
+/// doctor/wiring reporting so every surface names the same case.
+pub fn classify_qbit_login_response(status: u16, body: &[u8]) -> QbitLoginOutcome {
+    let text = String::from_utf8_lossy(body);
+    match status {
+        200 if text.trim() == "Ok." => QbitLoginOutcome::Ok,
+        200 if text.trim() == "Fails." => QbitLoginOutcome::WrongCredentials,
+        403 if qbit_body_is_ban(body) => QbitLoginOutcome::Banned,
+        401 | 403 => QbitLoginOutcome::Forbidden,
+        _ => QbitLoginOutcome::Unexpected { status },
+    }
+}
+
+/// Sanitized one-line excerpt of a qBittorrent error body for
+/// `QbitForbidden`: credential-looking values redacted, and the
+/// exact password (raw and form-encoded) scrubbed even if the
+/// server echoed it bare. The password is never logged.
+fn qbit_error_excerpt(body: &[u8], password: Option<&Secret>) -> String {
+    let mut excerpt = summarize_error_body(body);
+    if let Some(password) = password {
+        for needle in [password.expose().to_string(), form_encode(password.expose())] {
+            if !needle.is_empty() {
+                excerpt = excerpt.replace(&needle, "<redacted>");
+            }
+        }
+    }
+    excerpt
+}
+
 /// Minimal qBittorrent WebUI client: credential verification + doctor.
 /// Ban avoidance is correctness: exactly one login attempt per call,
 /// success is the `Ok.` body (failure is `Fails.` with HTTP 200).
@@ -1509,7 +1613,12 @@ impl QbitClient {
         &self.base
     }
 
-    /// One login attempt. Returns the session cookie pair on success.
+    /// Exactly ONE login attempt, never retried: repeated failures
+    /// ban the IP, and a second attempt could turn wrong
+    /// credentials into a ban. Returns the session cookie pair on
+    /// success. A transport failure stays `Unreachable` (the only
+    /// "not reachable" case); every HTTP answer is classified by
+    /// status + body via [`classify_qbit_login_response`].
     pub fn verify_login(&self, username: &str, password: &Secret) -> ApiResult<String> {
         let form = format!(
             "username={}&password={}",
@@ -1528,14 +1637,42 @@ impl QbitClient {
             Some(form.as_bytes()),
             Duration::from_secs(10),
         )?;
-        if resp.status == 403 {
-            // qBit bans the IP after repeated failures; body says so.
-            return Err(ApiError::Banned);
-        }
-        check_status("qBittorrent", resp.status, &resp.body)?;
-        let body = String::from_utf8_lossy(&resp.body);
-        if body.trim() != "Ok." {
-            return Err(ApiError::LoginFailed);
+        match classify_qbit_login_response(resp.status, &resp.body) {
+            QbitLoginOutcome::Ok => {}
+            QbitLoginOutcome::WrongCredentials => return Err(ApiError::LoginFailed),
+            QbitLoginOutcome::Banned => return Err(ApiError::Banned),
+            QbitLoginOutcome::Forbidden => {
+                return Err(ApiError::QbitForbidden {
+                    url: self.base.clone(),
+                    status: resp.status,
+                    body: qbit_error_excerpt(&resp.body, Some(password)),
+                })
+            }
+            QbitLoginOutcome::Unexpected { status } => {
+                // Redirects are refused (credentials never forwarded);
+                // an unexpected 200 body is not proof the credentials
+                // are wrong, so it is not LoginFailed either.
+                return Err(match status {
+                    200..=299 => ApiError::Malformed {
+                        service: "qBittorrent",
+                        what: "login",
+                        detail: format!(
+                            "HTTP {status} with unexpected body ({}), expected \
+                             \"Ok.\" or \"Fails.\"",
+                            qbit_error_excerpt(&resp.body, Some(password))
+                        ),
+                    },
+                    301 | 302 | 303 | 307 | 308 => ApiError::Redirect {
+                        service: "qBittorrent",
+                        status,
+                    },
+                    _ => ApiError::Http {
+                        service: "qBittorrent",
+                        status,
+                        body: qbit_error_excerpt(&resp.body, Some(password)),
+                    },
+                })
+            }
         }
         // Cookie is SID, newer qBit QBT_SID_<port>: replay whatever came.
         let cookie = resp
@@ -1559,8 +1696,19 @@ impl QbitClient {
             None,
             Duration::from_secs(10),
         )?;
-        if resp.status == 403 {
-            return Err(ApiError::Banned);
+        // Same 403 split as login: ban body = Banned, any other
+        // 401/403 = reachable but auth required / Host header
+        // rejected (QbitForbidden), never a bare "not reachable".
+        match resp.status {
+            403 if qbit_body_is_ban(&resp.body) => return Err(ApiError::Banned),
+            401 | 403 => {
+                return Err(ApiError::QbitForbidden {
+                    url: self.base.clone(),
+                    status: resp.status,
+                    body: qbit_error_excerpt(&resp.body, None),
+                })
+            }
+            _ => {}
         }
         check_status("qBittorrent", resp.status, &resp.body)?;
         Ok(String::from_utf8_lossy(&resp.body).trim().to_string())
@@ -1749,7 +1897,10 @@ pub fn healed_external_qbit_url(
 pub enum QbitProbe {
     /// 200 with a qBittorrent version string.
     Qbit(String),
-    /// 403: IP ban after failed logins, or auth required.
+    /// 403 with the ban body: IP ban after failed logins.
+    Banned,
+    /// 401/403 without a ban body: reachable, but auth required or
+    /// the Host header was rejected. Not a ban, not down.
     Forbidden,
     /// Connection refused: nothing listening there.
     Refused,
@@ -1758,6 +1909,42 @@ pub enum QbitProbe {
     Timeout,
     /// Answered, but not qBittorrent (other service / other status).
     Other(String),
+}
+
+/// Classify one HTTP response to the unauthenticated version probe
+/// (`GET /api/v2/app/version`). A 403 is split by body exactly like
+/// login: ban body = [`QbitProbe::Banned`], anything else =
+/// [`QbitProbe::Forbidden`] (reachable; auth/Host header). Callers
+/// map connect errors themselves: refused = [`QbitProbe::Refused`],
+/// timeout = [`QbitProbe::Timeout`] — the only "not reachable"
+/// cases, so a reachable-but-403 qBit is never reported as down.
+pub fn qbit_probe_from_http(status: u16, body: &[u8]) -> QbitProbe {
+    match status {
+        200 => {
+            let text = String::from_utf8_lossy(body);
+            let version = text.trim();
+            // qBit answers a bare version ("v5.0.3"); a login page or
+            // another service's 200 is not qBittorrent.
+            let digits = version.strip_prefix('v').unwrap_or(version);
+            if !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && digits.contains('.')
+            {
+                QbitProbe::Qbit(version.to_string())
+            } else {
+                QbitProbe::Other(format!(
+                    "HTTP 200 with non-version body ({})",
+                    summarize_error_body(body)
+                ))
+            }
+        }
+        403 if qbit_body_is_ban(body) => QbitProbe::Banned,
+        401 | 403 => QbitProbe::Forbidden,
+        _ => QbitProbe::Other(format!(
+            "HTTP {status} ({})",
+            summarize_error_body(body)
+        )),
+    }
 }
 
 /// Classified qBit reachability, with a user-facing message.
@@ -1775,8 +1962,12 @@ pub enum QbitDiagnosis {
     ProxyHijack { entered: String },
     /// Nothing listening on loopback (refused): qBit down / wrong port.
     Down { port: u16 },
-    /// 403 on loopback: ban or auth required. Never retry logins.
+    /// 403 with the ban body: IP ban. Restart qBittorrent to clear
+    /// it; never retry logins before that.
     Banned,
+    /// 401/403 without a ban body at `entered`: reachable, but auth
+    /// required or Host header rejected. Not a ban, not unreachable.
+    Forbidden { entered: String },
     /// Answers on the entered LAN address but refused on loopback,
     /// or times out even on loopback: bound to one interface only,
     /// or a firewall is dropping it.
@@ -1801,9 +1992,23 @@ impl QbitDiagnosis {
                 "qBittorrent not reachable on 127.0.0.1:{port} (connection refused):                  qBittorrent is down or its Web UI port is not {port}; start qBittorrent                  and check the Web UI port"
             ),
             QbitDiagnosis::Banned => {
-                "qBittorrent answered 403 on 127.0.0.1 (IP-banned after failed logins,                  or auth required): restart qBittorrent to clear the ban and fix the                  credentials before retrying; logins are not retried"
+                "qBittorrent is reachable but answered HTTP 403 \"Your IP address \
+                 has been banned\" after too many failed logins: fix the \
+                 username/password in nyams config first, restart qBittorrent \
+                 to clear the ban, then run nyams start once — do not retry \
+                 the login before restarting qBittorrent"
                     .to_string()
             }
+            QbitDiagnosis::Forbidden { entered } => format!(
+                "qBittorrent is reachable at {entered} but answered HTTP 403 \
+                 without an IP-ban message: authentication is required or the \
+                 Host header was rejected — this is not a ban and qBittorrent \
+                 is not unreachable; check qBittorrent Options > Web UI \
+                 (bypass authentication / whitelisted subnets, and server \
+                 domains for host header validation — add \
+                 host.containers.internal if Arr reaches qBittorrent by that \
+                 name), and do not retry the login repeatedly"
+            ),
             QbitDiagnosis::BindOrFirewall { entered, port } => format!(
                 "qBittorrent answers at {entered}:{port} but not on 127.0.0.1:{port}                  (or times out even on loopback): it is bound to one interface only or a                  firewall is dropping it; set the qBittorrent Web UI bind address to *                  (all interfaces) and check `ss -tlnp` / firewall rules for {port}"
             ),
@@ -1832,7 +2037,12 @@ pub fn diagnose_qbit(
 ) -> QbitDiagnosis {
     let entered = authority_host_port(entered_host, port);
     match loopback {
-        QbitProbe::Forbidden => QbitDiagnosis::Banned,
+        // Reachable on loopback: ban vs auth/Host-header is decided
+        // by the 403 body (see qbit_probe_from_http), never merged.
+        QbitProbe::Banned => QbitDiagnosis::Banned,
+        QbitProbe::Forbidden => QbitDiagnosis::Forbidden {
+            entered: authority_host_port("127.0.0.1", port),
+        },
         QbitProbe::Qbit(version) => {
             let private_entered =
                 is_private_or_local_ip(entered_host) && !is_this_machine_alias(entered_host);
@@ -1848,6 +2058,7 @@ pub fn diagnose_qbit(
                 // machine's LAN spelling or another machine), not
                 // a stale address to heal away. Healthy.
                 Some(QbitProbe::Qbit(_))
+                | Some(QbitProbe::Banned)
                 | Some(QbitProbe::Forbidden)
                 | Some(QbitProbe::Other(_)) => {
                     QbitDiagnosis::Healthy { version: version.clone() }
@@ -1871,7 +2082,10 @@ pub fn diagnose_qbit(
             Some(QbitProbe::Qbit(_)) => {
                 QbitDiagnosis::BindOrFirewall { entered, port }
             }
-            Some(QbitProbe::Forbidden) => QbitDiagnosis::Banned,
+            Some(QbitProbe::Banned) => QbitDiagnosis::Banned,
+            // Reachable at the entered address, just forbidden:
+            // never "down / not reachable".
+            Some(QbitProbe::Forbidden) => QbitDiagnosis::Forbidden { entered },
             _ => QbitDiagnosis::Down { port },
         },
         QbitProbe::Timeout => QbitDiagnosis::BindOrFirewall { entered, port },

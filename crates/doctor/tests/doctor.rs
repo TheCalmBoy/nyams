@@ -1,6 +1,7 @@
 use nyams_doctor::doctor::api::{
-    arr_outcome, http_get, http_probe, proxy_bypasses_host, proxy_env_set, qbit_diagnosis_outcome,
-    qbit_outcome, qbit_outcome_for, qbit_target, qbit_target_with_probes, HttpProbe,
+    arr_outcome, http_get, http_probe, parse_response, proxy_bypasses_host, proxy_env_set, qbit,
+    qbit_credentials, qbit_diagnosis_outcome, qbit_diagnosis_outcome_with_login, qbit_outcome,
+    qbit_outcome_for, qbit_outcome_with_login, qbit_target, qbit_target_with_probes, HttpProbe,
     HttpResponse, ARR, QBIT_WEBUI_PORT,
 };
 use nyams_doctor::doctor::config::{compose_drift, env_lint, known_keys, parse_env};
@@ -592,4 +593,386 @@ fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
         http_probe("127.0.0.1", port, "/api/v2/app/version", &[], Duration::from_secs(2)),
         HttpProbe::Refused
     ));
+}
+
+// 0.2.3: api.qbit said "not reachable on 127.0.0.1:8080" when
+// qBittorrent WAS reachable but the login failed / the IP was
+// banned, and wiring WARNed a generic 403. Ban (403 banned body),
+// auth-failed (login Fails./401), auth-ok (Ok.), down, timeout and
+// squatter are distinct; a received response is never "not
+// reachable"; exactly one login attempt, only when auth is proven
+// required and credentials are configured.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
+    use std::cell::Cell;
+    let c = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n\
+         QBITTORRENT_EXTERNAL_USERNAME=pedi\nQBITTORRENT_EXTERNAL_PASSWORD=secret-pw\n",
+        "",
+        "",
+    );
+    let target = qbit_target(&c).unwrap().expect("enabled");
+    let creds = qbit_credentials(&c, &target).expect("complete creds");
+    let creds_ref = Some((creds.0.as_str(), creds.1.as_str()));
+    let resp = |status: u16, body: &str| {
+        HttpProbe::Response(HttpResponse { status, body: body.to_string() })
+    };
+    let banned_body = "Your IP address has been banned after too many failed authentication attempts.";
+
+    // Ban proven by the version probe: FAIL ban, zero logins spent.
+    let calls = Cell::new(0);
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(403, banned_body), creds_ref,
+        &|_, _| { calls.set(calls.get() + 1); resp(200, "Ok.") },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(calls.get(), 0, "ban: login must not be retried");
+    assert!(out.detail.contains("reachable at 127.0.0.1:8080"), "{}", out.detail);
+    assert!(out.detail.contains("banned"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+    let fix = out.fix.clone().unwrap();
+    assert!(fix.contains("restart qBittorrent to clear ban, then nyams start"), "{fix}");
+
+    // Auth required (403, no ban notice) + login Fails.: FAIL auth,
+    // exactly one attempt, fix = credentials in dashboard/.env.
+    let calls = Cell::new(0);
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(403, "Forbidden"), creds_ref,
+        &|user, pass| {
+            calls.set(calls.get() + 1);
+            assert_eq!((user, pass), ("pedi", "secret-pw"));
+            resp(200, "Fails.")
+        },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(calls.get(), 1, "exactly one login attempt");
+    assert!(out.detail.contains("reachable at 127.0.0.1:8080"), "{}", out.detail);
+    assert!(out.detail.contains("login failed (Fails.)"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+    assert!(!out.detail.contains("secret-pw"), "password leaked: {}", out.detail);
+    let fix = out.fix.clone().unwrap();
+    assert!(fix.contains("fix the qBittorrent credentials in dashboard/.env"), "{fix}");
+    assert!(fix.contains("QBITTORRENT_EXTERNAL_USERNAME"), "{fix}");
+    assert!(!fix.contains("secret-pw"), "password leaked: {fix}");
+
+    // 401 version probe + 401 login: same auth-failed FAIL.
+    let calls = Cell::new(0);
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(401, "Unauthorized"), creds_ref,
+        &|_, _| { calls.set(calls.get() + 1); resp(401, "Unauthorized") },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(calls.get(), 1);
+    assert!(out.detail.contains("login failed (HTTP 401)"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+
+    // Ban only revealed by the login answer: FAIL ban, one attempt.
+    let calls = Cell::new(0);
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(403, "Forbidden"), creds_ref,
+        &|_, _| { calls.set(calls.get() + 1); resp(403, banned_body) },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(calls.get(), 1);
+    assert!(out.detail.contains("banned"), "{}", out.detail);
+    assert!(out.fix.unwrap().contains("restart qBittorrent to clear ban, then nyams start"));
+
+    // Auth required + Ok.: PASS login verified (previously a false
+    // "403 ban or auth" FAIL when bypass-auth was simply off).
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(403, "Forbidden"), creds_ref,
+        &|_, _| resp(200, "Ok."),
+    );
+    assert_eq!(out.status, Status::Pass, "{out:?}");
+    assert!(out.detail.contains("login verified"), "{}", out.detail);
+
+    // No complete credentials: WARN reachable+auth-required, the
+    // empty login is never tried.
+    let calls = Cell::new(0);
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(403, "Forbidden"), None,
+        &|_, _| { calls.set(calls.get() + 1); resp(200, "Ok.") },
+    );
+    assert_eq!(out.status, Status::Warn, "{out:?}");
+    assert_eq!(calls.get(), 0);
+    assert!(out.detail.contains("reachable"), "{}", out.detail);
+    assert!(out.detail.contains("login not attempted"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+
+    // Version answer and squatter: no login (credentials are never
+    // sent to an unproven service).
+    for (probe, status) in [(resp(200, "v5.0.0"), Status::Pass), (resp(200, "<html>hi</html>"), Status::Fail)] {
+        let calls = Cell::new(0);
+        let out = qbit_outcome_with_login(
+            &target, "127.0.0.1:8080", &probe, creds_ref,
+            &|_, _| { calls.set(calls.get() + 1); resp(200, "Ok.") },
+        );
+        assert_eq!(out.status, status, "{out:?}");
+        assert_eq!(calls.get(), 0);
+    }
+
+    // Down is the only "not reachable"; timeout/unparseable/other
+    // HTTP answers say what actually happened.
+    let down = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &HttpProbe::Refused, creds_ref, &|_, _| resp(200, "Ok."),
+    );
+    assert_eq!(down.status, Status::Fail);
+    assert!(down.detail.contains("not reachable on 127.0.0.1:8080"), "{}", down.detail);
+    assert!(down.detail.contains("connection refused"), "{}", down.detail);
+    let timeout = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &HttpProbe::Timeout, creds_ref, &|_, _| resp(200, "Ok."),
+    );
+    assert_eq!(timeout.status, Status::Fail);
+    assert!(timeout.detail.contains("times out"), "{}", timeout.detail);
+    assert!(!timeout.detail.contains("not reachable"), "{}", timeout.detail);
+    let unparseable = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &HttpProbe::Unparseable, creds_ref, &|_, _| resp(200, "Ok."),
+    );
+    assert_eq!(unparseable.status, Status::Fail);
+    assert!(unparseable.detail.contains("answered"), "{}", unparseable.detail);
+    assert!(!unparseable.detail.contains("not reachable"), "{}", unparseable.detail);
+    let other = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(500, "boom"), creds_ref, &|_, _| resp(200, "Ok."),
+    );
+    assert_eq!(other.status, Status::Warn, "{other:?}");
+    assert!(other.detail.contains("reachable"), "{}", other.detail);
+    assert!(!other.detail.contains("not reachable"), "{}", other.detail);
+
+    // Login transport failure after an answered version probe:
+    // WARN reachable-but-unverified, never "not reachable".
+    let out = qbit_outcome_with_login(
+        &target, "127.0.0.1:8080", &resp(403, "Forbidden"), creds_ref,
+        &|_, _| HttpProbe::Timeout,
+    );
+    assert_eq!(out.status, Status::Warn, "{out:?}");
+    assert!(out.detail.contains("reachable"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+
+    // Credential derivation mirrors reconcile.
+    let local = qbit_target(&ctx("QBITTORRENT_PASSWORD=pw\n", "", "")).unwrap().unwrap();
+    assert_eq!(
+        qbit_credentials(&ctx("QBITTORRENT_PASSWORD=pw\n", "", ""), &local),
+        Some(("admin".to_string(), "pw".to_string()))
+    );
+    assert_eq!(qbit_credentials(&ctx("", "", ""), &local), None);
+    let incomplete = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n\
+         QBITTORRENT_EXTERNAL_USERNAME=pedi\n",
+        "",
+        "",
+    );
+    let incomplete_target = qbit_target(&incomplete).unwrap().unwrap();
+    assert_eq!(qbit_credentials(&incomplete, &incomplete_target), None);
+
+    // ONE canonical password, both modes: external login reads
+    // QBITTORRENT_PASSWORD; the legacy alias is fallback only when
+    // canonical is empty (pre-migration .env), canonical wins when
+    // both are set and differ.
+    let ext = |env: &str| {
+        let c = ctx(
+            &format!(
+                "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n\
+                 QBITTORRENT_EXTERNAL_USERNAME=pedi\n{env}"
+            ),
+            "",
+            "",
+        );
+        let t = qbit_target(&c).unwrap().unwrap();
+        qbit_credentials(&c, &t)
+    };
+    assert_eq!(
+        ext("QBITTORRENT_PASSWORD=canonical-secret\n"),
+        Some(("pedi".to_string(), "canonical-secret".to_string()))
+    );
+    assert_eq!(
+        ext("QBITTORRENT_EXTERNAL_PASSWORD=legacy-secret\n"),
+        Some(("pedi".to_string(), "legacy-secret".to_string()))
+    );
+    assert_eq!(
+        ext("QBITTORRENT_EXTERNAL_PASSWORD=same-secret\nQBITTORRENT_PASSWORD=same-secret\n"),
+        Some(("pedi".to_string(), "same-secret".to_string()))
+    );
+    assert_eq!(
+        ext("QBITTORRENT_EXTERNAL_PASSWORD=legacy-secret\nQBITTORRENT_PASSWORD=canonical-secret\n"),
+        Some(("pedi".to_string(), "canonical-secret".to_string())),
+        "canonical wins when both differ"
+    );
+    assert_eq!(
+        ext("QBITTORRENT_PASSWORD=\nQBITTORRENT_EXTERNAL_PASSWORD=legacy-secret\n"),
+        Some(("pedi".to_string(), "legacy-secret".to_string())),
+        "empty canonical adopts the legacy alias"
+    );
+}
+
+// Private-IP diagnosis with login: NAS auth, own-LAN bind, and the
+// unproven-loopback credential guard.
+#[test]
+fn qbit_diagnosis_ban_auth_bind_with_login() {
+    use nyams_doctor::doctor::wiring::wiring_outcome_body;
+    use std::cell::Cell;
+    let c = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://192.168.100.46:8080\n",
+        "",
+        "",
+    );
+    // Entered answers at TCP level: other machine (NAS), verbatim.
+    let nas = qbit_target_with_probes(&c, &|_, _| true).unwrap().unwrap();
+    // Entered dead, loopback up: proven this-machine.
+    let own = qbit_target_with_probes(&c, &|host, _| host == "127.0.0.1").unwrap().unwrap();
+    let resp = |status: u16, body: &str| {
+        HttpProbe::Response(HttpResponse { status, body: body.to_string() })
+    };
+    let banned_body = "Your IP address has been banned after too many failed authentication attempts.";
+    let creds = Some(("pedi", "secret-pw"));
+
+    // NAS auth-required + login Ok.: PASS at the entered host, the
+    // one login went to the entered host, fragile-LAN note kept.
+    let hosts = std::cell::RefCell::new(Vec::new());
+    let out = qbit_diagnosis_outcome_with_login(
+        &nas, &HttpProbe::Refused, Some(&resp(403, "Forbidden")), false, false, true, creds,
+        &|host, _, _| { hosts.borrow_mut().push(host.to_string()); resp(200, "Ok.") },
+    );
+    assert_eq!(out.status, Status::Pass, "{out:?}");
+    assert_eq!(*hosts.borrow(), vec!["192.168.100.46".to_string()]);
+    assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
+    assert!(out.detail.contains("fragile"), "{}", out.detail);
+
+    // NAS banned: FAIL ban at entered, zero logins.
+    let calls = Cell::new(0);
+    let out = qbit_diagnosis_outcome_with_login(
+        &nas, &HttpProbe::Refused, Some(&resp(403, banned_body)), false, false, true, creds,
+        &|_, _, _| { calls.set(calls.get() + 1); resp(200, "Ok.") },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(calls.get(), 0);
+    assert!(out.detail.contains("reachable at 192.168.100.46:8080"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+    assert!(out.fix.unwrap().contains("restart qBittorrent to clear ban, then nyams start"));
+
+    // Proven this-machine, loopback auth + Fails.: FAIL auth, the
+    // one login went to loopback.
+    let hosts = std::cell::RefCell::new(Vec::new());
+    let out = qbit_diagnosis_outcome_with_login(
+        &own, &resp(403, "Forbidden"), Some(&HttpProbe::Timeout), false, false, true, creds,
+        &|host, _, _| { hosts.borrow_mut().push(host.to_string()); resp(200, "Fails.") },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(*hosts.borrow(), vec!["127.0.0.1".to_string()]);
+    assert!(out.detail.contains("login failed (Fails.)"), "{}", out.detail);
+    assert!(out.fix.unwrap().contains("dashboard/.env"));
+
+    // Own LAN spelling answers auth, loopback refused: bind FAIL,
+    // login not burned.
+    let calls = Cell::new(0);
+    let out = qbit_diagnosis_outcome_with_login(
+        &nas, &HttpProbe::Refused, Some(&resp(403, "Forbidden")), true, false, true, creds,
+        &|_, _, _| { calls.set(calls.get() + 1); resp(200, "Ok.") },
+    );
+    assert_eq!(out.status, Status::Fail, "{out:?}");
+    assert_eq!(calls.get(), 0);
+    assert!(out.detail.contains("bound to the LAN interface"), "{}", out.detail);
+    assert!(out.detail.contains("reachable at 192.168.100.46:8080"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+
+    // Unproven loopback (entered timed out at HTTP level but the
+    // gate did not prove this-machine): credentials are NOT sent
+    // to whatever answered on loopback.
+    let calls = Cell::new(0);
+    let out = qbit_diagnosis_outcome_with_login(
+        &nas, &resp(403, "Forbidden"), Some(&HttpProbe::Timeout), false, false, true, creds,
+        &|_, _, _| { calls.set(calls.get() + 1); resp(200, "Ok.") },
+    );
+    assert_eq!(out.status, Status::Warn, "{out:?}");
+    assert_eq!(calls.get(), 0);
+    assert!(out.detail.contains("login not attempted"), "{}", out.detail);
+    assert!(!out.detail.contains("not reachable"), "{}", out.detail);
+
+    // Wiring: banned body FAILs with the ban fix; plain 403/401
+    // WARN reachable+auth-required (never unreachable, never ban).
+    let banned = wiring_outcome_body("sonarr", "host.containers.internal", 8080, Some(("403", banned_body)));
+    assert_eq!(banned.status, Status::Fail, "{banned:?}");
+    assert!(banned.detail.contains("banned"), "{}", banned.detail);
+    assert!(!banned.detail.contains("cannot reach"), "{}", banned.detail);
+    assert!(banned.fix.unwrap().contains("restart qBittorrent to clear ban, then nyams start"));
+    for code in ["403", "401"] {
+        let out = wiring_outcome_body("sonarr", "host.containers.internal", 8080, Some((code, "Forbidden")));
+        assert_eq!(out.status, Status::Warn, "{out:?}");
+        assert!(out.detail.contains("auth required"), "{}", out.detail);
+        assert!(!out.detail.contains("cannot reach"), "{}", out.detail);
+        assert!(out.fix.unwrap().contains("dashboard/.env"));
+    }
+}
+
+// End to end over a mock qBittorrent: version 403 (auth required)
+// then exactly one form login POST; Fails. is an auth FAIL, and
+// the password appears in the POST body only, never the outcome.
+#[test]
+fn qbit_doctor_one_login_against_mock() {
+    fn mock_qbit(login_status: u16, login_body: &'static str) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want: usize = head.lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok()))
+                            .unwrap_or(0);
+                        if body.len() >= want { break; }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let is_login = req.starts_with("POST /api/v2/auth/login");
+                requests.push(req);
+                let (status, body) = if is_login {
+                    (login_status, login_body)
+                } else {
+                    (403, "Forbidden")
+                };
+                s.write_all(format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).unwrap();
+            }
+            requests
+        });
+        (port, server)
+    }
+
+    let (port, server) = mock_qbit(200, "Fails.");
+    let env = format!(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:{port}\n\
+         QBITTORRENT_EXTERNAL_USERNAME=pedi\nQBITTORRENT_EXTERNAL_PASSWORD=p@ss word\n"
+    );
+    let out = qbit(&ctx(&env, "", ""));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].status, Status::Fail, "{out:?}");
+    assert!(out[0].detail.contains("login failed (Fails.)"), "{}", out[0].detail);
+    assert!(!out[0].detail.contains("not reachable"), "{}", out[0].detail);
+    assert!(!out[0].detail.contains("p@ss"), "password leaked: {}", out[0].detail);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2, "version probe + exactly one login: {requests:?}");
+    assert!(requests[0].starts_with("GET /api/v2/app/version"), "{}", requests[0]);
+    assert!(requests[1].starts_with("POST /api/v2/auth/login"), "{}", requests[1]);
+    assert!(requests[1].contains("username=pedi&password=p%40ss%20word"), "{}", requests[1]);
+    assert!(requests[1].contains(&format!("Referer: http://127.0.0.1:{port}/")), "{}", requests[1]);
+
+    // Chunked / LF-only login bodies still classify as themselves.
+    let chunked = parse_response(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nFails.\r\n0\r\n\r\n",
+    ).unwrap();
+    assert_eq!(chunked.body, "Fails.");
+    let lf = parse_response("HTTP/1.1 403 Forbidden\n\nForbidden").unwrap();
+    assert_eq!((lf.status, lf.body.as_str()), (403, "Forbidden"));
 }

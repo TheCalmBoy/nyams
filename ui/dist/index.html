@@ -344,7 +344,9 @@ function Activity({ d }) {
 
 /* Settings form: reads GET /api/config, saves POST /api/config.
    Secrets are never returned by the server (only *_SET booleans);
-   the password field is blank = keep current. */
+   password fields are blank = keep current. The qBittorrent
+   password is ONE canonical field (QBITTORRENT_PASSWORD, both
+   local and external mode) — there is no external-password field. */
 function Settings({ d, act, say, reload }) {
   const [cfg, setCfg] = useState(null);
   const [cfgErr, setCfgErr] = useState("");
@@ -365,6 +367,7 @@ function Settings({ d, act, say, reload }) {
         NYAMS_DASHBOARD_PORT: c.NYAMS_DASHBOARD_PORT ?? "",
         USE_VPN: !!c.USE_VPN,
         NYAMS_ADMIN_PASSWORD: "",
+        QBITTORRENT_PASSWORD: "",
       });
     }).catch(e => setCfgErr(e.message));
   };
@@ -379,6 +382,7 @@ function Settings({ d, act, say, reload }) {
       payload[k] = n;
     }
     if (!payload.NYAMS_ADMIN_PASSWORD) delete payload.NYAMS_ADMIN_PASSWORD; // blank = keep
+    if (!payload.QBITTORRENT_PASSWORD) delete payload.QBITTORRENT_PASSWORD; // blank = keep
     setSaving(true);
     try {
       const saved = await api("/api/config", {
@@ -386,7 +390,7 @@ function Settings({ d, act, say, reload }) {
         body: JSON.stringify(payload),
       });
       setCfg(saved);
-      setForm(f => ({ ...f, NYAMS_ADMIN_PASSWORD: "" }));
+      setForm(f => ({ ...f, NYAMS_ADMIN_PASSWORD: "", QBITTORRENT_PASSWORD: "" }));
       say(saved._note || "Configuration saved.");
       reload();
       if (apply) await act("apply");
@@ -429,6 +433,8 @@ function Settings({ d, act, say, reload }) {
           <input id="cfg-port" type="number" min="1" max="65535" value=${form.NYAMS_DASHBOARD_PORT} onInput=${e => set("NYAMS_DASHBOARD_PORT", e.target.value)}/></div>
         <div class="field"><label for="cfg-password">New admin password (blank = keep current)</label>
           <input id="cfg-password" type="password" autocomplete="new-password" value=${form.NYAMS_ADMIN_PASSWORD} onInput=${e => set("NYAMS_ADMIN_PASSWORD", e.target.value)}/></div>
+        <div class="field"><label for="cfg-qbit-password">qBittorrent password (${cfg.QBITTORRENT_PASSWORD_SET ? "set; blank = keep current" : "not set"})</label>
+          <input id="cfg-qbit-password" type="password" autocomplete="new-password" value=${form.QBITTORRENT_PASSWORD} onInput=${e => set("QBITTORRENT_PASSWORD", e.target.value)}/></div>
         <label class="check"><input type="checkbox" checked=${form.USE_VPN} onChange=${e => set("USE_VPN", e.target.checked)}/> Route downloads through VPN (gluetun)</label>
       </div>
       <div class="actions" style="margin-top:14px">

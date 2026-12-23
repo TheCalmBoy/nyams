@@ -242,6 +242,14 @@ macro_rules! schema {
             /// persisted into `.env` by an unrelated save. An explicit
             /// change after load (value != env value) does persist.
             pub env_overrides: Vec<(String, Option<String>, Option<String>)>,
+            /// True when the loaded `.env` still carried the legacy
+            /// `QBITTORRENT_EXTERNAL_PASSWORD` alias (see `from_str`):
+            /// in-memory config already holds the one canonical
+            /// `QBITTORRENT_PASSWORD`, but the file still has the
+            /// duplicate until the next save. Start/save paths check
+            /// this to persist the dedupe even when nothing else
+            /// changed. Never carries a secret value.
+            pub legacy_qbittorrent_password_present: bool,
         }
 
         impl Config {
@@ -252,6 +260,7 @@ macro_rules! schema {
                     comments: Vec::new(),
                     warnings: Vec::new(),
                     env_overrides: Vec::new(),
+                    legacy_qbittorrent_password_present: false,
                 }
             }
 
@@ -322,9 +331,13 @@ schema! {
     qbittorrent_enabled, "QBITTORRENT_ENABLED", bool, |_: &DefaultsCtx| true, cast_bool, some(r_bool), false;
     qbittorrent_external_url, "QBITTORRENT_EXTERNAL_URL", String, |_: &DefaultsCtx| String::new(), cast_url, some(r_str), false;
     qbittorrent_external_username, "QBITTORRENT_EXTERNAL_USERNAME", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
-    qbittorrent_external_password, "QBITTORRENT_EXTERNAL_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     qbittorrent_external_remote_path, "QBITTORRENT_EXTERNAL_REMOTE_PATH", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
     qbittorrent_external_local_path, "QBITTORRENT_EXTERNAL_LOCAL_PATH", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), false;
+    // ONE canonical qBittorrent password, both modes: local container
+    // (user `admin`) and external (user QBITTORRENT_EXTERNAL_USERNAME)
+    // alike. `QBITTORRENT_EXTERNAL_PASSWORD` is a legacy alias only,
+    // parsed and migrated in `from_str`, never a schema field, never
+    // rendered back.
     qbittorrent_password, "QBITTORRENT_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     sabnzbd_mode, "SABNZBD_MODE", Mode, |_: &DefaultsCtx| Mode::Local, cast_mode, some(r_mode), false;
     sabnzbd_enabled, "SABNZBD_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
@@ -373,14 +386,18 @@ schema! {
 /// for compose interpolation; compose now derives it itself), and
 /// `NYAMS_DASHBOARD_AUTOSTART` is owned by the autostart module, which
 /// reads/writes it through `Config::unknown` — making it a schema field
-/// would duplicate it on save. All are known, not typos, so neither
-/// config nor doctor may warn "unknown key" for them. The two legacy
-/// keys are parsed and dropped (see `from_str`), so the next save
-/// migrates them out of `.env`; autostart rides along in `unknown`.
+/// would duplicate it on save. `QBITTORRENT_EXTERNAL_PASSWORD` is the
+/// legacy alias of the one canonical `QBITTORRENT_PASSWORD` (older
+/// installs duplicate the same password under both keys). All are
+/// known, not typos, so neither config nor doctor may warn "unknown
+/// key" for them. The legacy keys are parsed and dropped (see
+/// `from_str`), so the next save migrates them out of `.env`;
+/// autostart rides along in `unknown`.
 pub const EXTRA_KNOWN_KEYS: &[&str] = &[
     "NYAMS_ADMIN_USERNAME",
     "NYAMS_DASHBOARD_AUTOSTART",
     "QBITTORRENT_LOCAL_ENABLED",
+    "QBITTORRENT_EXTERNAL_PASSWORD",
 ];
 
 /// Is `key` a known `.env` key (schema field or extra known key)?
@@ -448,6 +465,12 @@ impl Config {
         let mut cfg = Config::defaults(ctx);
         cfg.comments = outcome.preserved;
         cfg.warnings = outcome.warnings;
+        // Legacy qBittorrent password alias, resolved after the loop
+        // (line order must not matter): (value, line), last wins like
+        // every duplicate key. The value is a secret: it is moved
+        // into the canonical field or dropped, never formatted into
+        // a warning/error.
+        let mut legacy_qbit_password: Option<(String, usize)> = None;
         for entry in outcome.entries {
             // Legacy username: parsed, ignored, noted. Password-only login.
             if entry.key == "NYAMS_ADMIN_USERNAME" {
@@ -473,10 +496,41 @@ impl Config {
                 ));
                 continue;
             }
+            if entry.key == "QBITTORRENT_EXTERNAL_PASSWORD" {
+                legacy_qbit_password = Some((entry.value, entry.line));
+                continue;
+            }
             match cfg.set(&entry.key, &entry.value) {
                 Ok(true) => {}
                 Ok(false) => cfg.unknown.push((entry.key, entry.value, entry.line)),
                 Err(msg) => errors.push(format!("{source}:{}:{}: {msg}", entry.line, entry.key)),
+            }
+        }
+        if let Some((legacy, line)) = legacy_qbit_password {
+            // Precedence, in both modes: a non-empty canonical
+            // QBITTORRENT_PASSWORD always wins; the legacy alias is
+            // adopted only when the canonical field is empty/absent.
+            // Either way the alias is dropped, so the next save
+            // leaves exactly one qBittorrent password in `.env`.
+            cfg.legacy_qbittorrent_password_present = true;
+            if cfg.qbittorrent_password.is_empty() && !legacy.is_empty() {
+                cfg.qbittorrent_password = legacy;
+                cfg.warnings.push(format!(
+                    "{source}:{line}: QBITTORRENT_EXTERNAL_PASSWORD is a legacy alias; \
+                     adopted as QBITTORRENT_PASSWORD, the one canonical qBittorrent \
+                     password, and dropped on next save"
+                ));
+            } else if !legacy.is_empty() && legacy != cfg.qbittorrent_password {
+                cfg.warnings.push(format!(
+                    "{source}:{line}: QBITTORRENT_EXTERNAL_PASSWORD differs from \
+                     QBITTORRENT_PASSWORD; QBITTORRENT_PASSWORD wins (canonical, \
+                     both modes) and the legacy alias is dropped on next save"
+                ));
+            } else {
+                cfg.warnings.push(format!(
+                    "{source}:{line}: QBITTORRENT_EXTERNAL_PASSWORD is a legacy \
+                     duplicate of QBITTORRENT_PASSWORD; dropped on next save"
+                ));
             }
         }
         if errors.is_empty() {

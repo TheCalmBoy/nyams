@@ -241,6 +241,197 @@ fn qbit_login_body_checked_and_ban_typed() {
     assert!(matches!(bad.verify_login("pedi", &Secret::new("x")).unwrap_err(), ApiError::LoginFailed));
     let banned = QbitClient::new(Arc::new(QFake(403, "Your IP address has been banned")), "http://127.0.0.1:8080");
     assert!(matches!(banned.verify_login("pedi", &Secret::new("x")).unwrap_err(), ApiError::Banned));
+    // 403 without the ban body is NOT a ban (auth required / Host
+    // header): reachable, credentials unproven.
+    let forbidden = QbitClient::new(Arc::new(QFake(403, "Forbidden")), "http://127.0.0.1:8080");
+    assert!(matches!(
+        forbidden.verify_login("pedi", &Secret::new("x")).unwrap_err(),
+        ApiError::QbitForbidden { .. }
+    ));
+}
+
+// ---- 0.2.3: qBit login classification (user: reachable at
+// host.containers.internal:8080, login failed, wiring 403 reported
+// as ban/auth, doctor said not reachable) ----
+
+/// Counting transport: proves exactly one login attempt per case.
+struct CountingQbit {
+    reply: Result<(u16, String), ()>,
+    calls: Mutex<usize>,
+}
+impl CountingQbit {
+    fn http(status: u16, body: &str) -> Arc<Self> {
+        Arc::new(CountingQbit {
+            reply: Ok((status, body.to_string())),
+            calls: Mutex::new(0),
+        })
+    }
+    fn unreachable() -> Arc<Self> {
+        Arc::new(CountingQbit { reply: Err(()), calls: Mutex::new(0) })
+    }
+}
+impl Transport for CountingQbit {
+    fn request(&self, _: &'static str, _: &str, url: &str, _: &[(&str, &str)],
+               _: Option<&[u8]>, _: Duration) -> ApiResult<Response> {
+        *self.calls.lock().unwrap() += 1;
+        match &self.reply {
+            Ok((status, body)) => Ok(Response {
+                status: *status,
+                headers: vec![("Set-Cookie".into(), "SID=abc; path=/".into())],
+                body: body.as_bytes().to_vec(),
+            }),
+            Err(()) => Err(ApiError::Unreachable {
+                service: "qBittorrent",
+                url: url.to_string(),
+                source: "Connection refused (os error 111)".into(),
+            }),
+        }
+    }
+}
+
+#[test]
+fn qbit_login_classification_distinguishes_all_cases() {
+    // Regression fixture strings: the user's qBit answers at
+    // host.containers.internal:8080; login failed there while
+    // doctor misleadingly reported it not reachable.
+    const BASE: &str = "http://host.containers.internal:8080";
+    const CANARY: &str = "canary-qbit-password-08aa";
+    let attempt = |fake: Arc<CountingQbit>| {
+        let client = QbitClient::new(fake.clone(), BASE);
+        let result = client.verify_login("pedi", &Secret::new(CANARY));
+        assert_eq!(*fake.calls.lock().unwrap(), 1, "exactly one login attempt");
+        result
+    };
+
+    // 200 Ok. = success.
+    assert_eq!(attempt(CountingQbit::http(200, "Ok.")).unwrap(), "SID=abc");
+
+    // 200 Fails. = wrong credentials, explicitly NOT a ban and NOT
+    // unreachable; fix is the credentials.
+    let err = attempt(CountingQbit::http(200, "Fails.")).unwrap_err();
+    assert!(matches!(err, ApiError::LoginFailed), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("reachable") && msg.contains("Fails."), "{msg}");
+    assert!(msg.contains("not an IP ban") && msg.contains("not unreachable"), "{msg}");
+    assert!(msg.contains("username/password"), "{msg}");
+    assert!(!msg.contains("restart qBittorrent"), "{msg}");
+
+    // 403 + ban body = ban; fix is restart qBittorrent, don't retry.
+    let err = attempt(CountingQbit::http(
+        403,
+        "Your IP address has been banned after too many failed \
+         authentication attempts.",
+    ))
+    .unwrap_err();
+    assert!(matches!(err, ApiError::Banned), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("banned this IP"), "{msg}");
+    assert!(msg.contains("restart qBittorrent"), "{msg}");
+    assert!(msg.contains("do not retry"), "{msg}");
+    assert!(!msg.contains("not reachable"), "{msg}");
+
+    // 403 other (auth required) = reachable, not a ban, credentials
+    // unproven; message names the base so "not reachable" is dead.
+    let err = attempt(CountingQbit::http(403, "Forbidden")).unwrap_err();
+    assert!(matches!(err, ApiError::QbitForbidden { .. }), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("reachable at http://host.containers.internal:8080"), "{msg}");
+    assert!(msg.contains("not a ban") && msg.contains("not unreachable"), "{msg}");
+    assert!(msg.contains("authentication is required"), "{msg}");
+    assert!(msg.contains("host.containers.internal"), "{msg}");
+
+    // 403 Host-header rejection gets the server-domains fix.
+    let err = attempt(CountingQbit::http(
+        403,
+        "Invalid Host header, access denied",
+    ))
+    .unwrap_err();
+    assert!(matches!(err, ApiError::QbitForbidden { .. }), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("Host header was rejected"), "{msg}");
+    assert!(msg.contains("server domains"), "{msg}");
+
+    // No response at all = the only unreachable case.
+    let err = attempt(CountingQbit::unreachable()).unwrap_err();
+    assert!(matches!(err, ApiError::Unreachable { .. }), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("unreachable at http://host.containers.internal:8080"), "{msg}");
+    assert!(!msg.contains("banned") && !msg.contains("Fails."), "{msg}");
+
+    // Unexpected 200 body (proxy/login page) is not wrong-creds.
+    let err = attempt(CountingQbit::http(200, "<html>login</html>")).unwrap_err();
+    assert!(matches!(err, ApiError::Malformed { .. }), "{err:?}");
+
+    // Pure classifier agrees, incl. whitespace-tolerant bodies.
+    assert_eq!(classify_qbit_login_response(200, b"Ok.\n"), QbitLoginOutcome::Ok);
+    assert_eq!(
+        classify_qbit_login_response(200, b"Fails."),
+        QbitLoginOutcome::WrongCredentials
+    );
+    assert_eq!(
+        classify_qbit_login_response(403, b"Your IP address has been banned"),
+        QbitLoginOutcome::Banned
+    );
+    assert_eq!(
+        classify_qbit_login_response(403, b"Forbidden"),
+        QbitLoginOutcome::Forbidden
+    );
+    assert_eq!(
+        classify_qbit_login_response(401, b"Unauthorized"),
+        QbitLoginOutcome::Forbidden
+    );
+    assert_eq!(
+        classify_qbit_login_response(500, b"boom"),
+        QbitLoginOutcome::Unexpected { status: 500 }
+    );
+    assert!(qbit_body_is_ban(b"Your IP address has been banned"));
+    assert!(!qbit_body_is_ban(b"Forbidden"));
+}
+
+#[test]
+fn qbit_login_errors_never_leak_password() {
+    const CANARY: &str = "canary-qbit-password-08aa";
+    // Even a body echoing the password back (bare or labelled) is
+    // scrubbed from Display and Debug.
+    for (status, body) in [
+        (403, format!("Forbidden: {CANARY}")),
+        (403, format!("password={CANARY}")),
+        (200, format!("<html>{CANARY}</html>")),
+        (500, format!("error {CANARY}")),
+    ] {
+        let fake = CountingQbit::http(status, &body);
+        let client = QbitClient::new(fake.clone(), "http://host.containers.internal:8080");
+        let err = client.verify_login("pedi", &Secret::new(CANARY)).unwrap_err();
+        assert_eq!(*fake.calls.lock().unwrap(), 1);
+        assert!(!err.to_string().contains(CANARY), "{err}");
+        assert!(!format!("{err:?}").contains(CANARY), "{err:?}");
+    }
+    // version() splits 403 the same way.
+    let banned = QbitClient::new(
+        CountingQbit::http(403, "Your IP address has been banned"),
+        "http://host.containers.internal:8080",
+    );
+    assert!(matches!(banned.version("SID=abc").unwrap_err(), ApiError::Banned));
+    let forbidden = QbitClient::new(
+        CountingQbit::http(403, "Forbidden"),
+        "http://host.containers.internal:8080",
+    );
+    let err = forbidden.version("SID=abc").unwrap_err();
+    assert!(matches!(err, ApiError::QbitForbidden { .. }), "{err:?}");
+    assert!(err.to_string().contains("reachable"), "{err}");
+}
+
+#[test]
+fn qbit_probe_from_http_splits_ban_from_forbidden() {
+    assert_eq!(qbit_probe_from_http(200, b"v5.0.3"), QbitProbe::Qbit("v5.0.3".into()));
+    assert_eq!(
+        qbit_probe_from_http(403, b"Your IP address has been banned after too many failed authentication attempts."),
+        QbitProbe::Banned
+    );
+    assert_eq!(qbit_probe_from_http(403, b"Forbidden"), QbitProbe::Forbidden);
+    assert_eq!(qbit_probe_from_http(401, b"Unauthorized"), QbitProbe::Forbidden);
+    assert!(matches!(qbit_probe_from_http(200, b"<html>login</html>"), QbitProbe::Other(_)));
+    assert!(matches!(qbit_probe_from_http(500, b"boom"), QbitProbe::Other(_)));
 }
 
 #[test]
@@ -983,10 +1174,25 @@ fn qbit_diagnosis_distinguishes_stale_proxy_down_ban_bind() {
     );
     assert!(matches!(d, QbitDiagnosis::Down { port: 8080 }), "{d:?}");
     assert!(d.message().contains("connection refused"), "{}", d.message());
-    assert!(matches!(
-        diagnose_qbit("127.0.0.1", 8080, &own_now, &QbitProbe::Forbidden, None, false, true),
-        QbitDiagnosis::Banned
-    ));
+    // 403 split by body: ban body = Banned (restart, don't retry),
+    // other 403 = Forbidden (reachable, auth/Host header) — never
+    // merged, never "not reachable".
+    let d = diagnose_qbit("127.0.0.1", 8080, &own_now, &QbitProbe::Banned, None, false, true);
+    assert!(matches!(d, QbitDiagnosis::Banned), "{d:?}");
+    assert!(d.message().contains("restart qBittorrent"), "{}", d.message());
+    assert!(d.message().contains("do not retry"), "{}", d.message());
+    let d = diagnose_qbit("127.0.0.1", 8080, &own_now, &QbitProbe::Forbidden, None, false, true);
+    assert!(matches!(d, QbitDiagnosis::Forbidden { .. }), "{d:?}");
+    assert!(d.message().contains("reachable at 127.0.0.1:8080"), "{}", d.message());
+    assert!(d.message().contains("not a ban"), "{}", d.message());
+    assert!(!d.message().contains("not reachable on"), "{}", d.message());
+    // Loopback refused but entered answers 403: reachable there.
+    let d = diagnose_qbit(
+        "192.168.100.50", 8080, &own_now, &QbitProbe::Refused,
+        Some(&QbitProbe::Forbidden), false, true,
+    );
+    assert!(matches!(d, QbitDiagnosis::Forbidden { .. }), "{d:?}");
+    assert!(d.message().contains("192.168.100.50:8080"), "{}", d.message());
     let d = diagnose_qbit(
         "192.168.100.50", 8080, &own_now, &QbitProbe::Refused,
         Some(&up), false, true,

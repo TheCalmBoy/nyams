@@ -23,6 +23,17 @@
 //! is written. The `.env` write is `Config::save` (atomic, 0600,
 //! symlink-refusing, one-time `.env.pre-rust` backup), then compose is
 //! regenerated from the *new* config via `stack::regenerate`.
+//! The qBittorrent password is ONE canonical field,
+//! `QBITTORRENT_PASSWORD`, in both modes (local user `admin`, external
+//! user `QBITTORRENT_EXTERNAL_USERNAME`): `config_json` exposes only
+//! `QBITTORRENT_PASSWORD_SET`, and the legacy
+//! `QBITTORRENT_EXTERNAL_PASSWORD` alias is never emitted. A submission
+//! still carrying the alias (old form/client) is mapped onto the
+//! canonical field — an explicit canonical replace/clear in the same
+//! submission wins, a blank canonical (keep-current) does not block
+//! the alias — and every save drops the alias from `.env` (config load
+//! already adopted it when the canonical field was empty; canonical
+//! wins when both were set and differed).
 //! Legacy Watchtower is force-migrated off on every save
 //! (`WATCHTOWER_ENABLED=false` persisted, compose without it, orphan
 //! container removed) even if the submission asks to enable it.
@@ -48,7 +59,6 @@ const SECRET_KEYS: &[&str] = &[
     "RADARR_EXTERNAL_API_KEY",
     "LIDARR_EXTERNAL_API_KEY",
     "BAZARR_EXTERNAL_API_KEY",
-    "QBITTORRENT_EXTERNAL_PASSWORD",
     "QBITTORRENT_PASSWORD",
     "SABNZBD_API_KEY",
     "RECYCLARR_API_KEY",
@@ -189,6 +199,11 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
 
     // ---- classify + convert to env strings; collect every error ----
     let mut updates: Vec<(&str, String)> = Vec::new(); // (key, env value)
+    // Legacy qBittorrent password alias submission, resolved after
+    // the loop so an explicit canonical update wins regardless of
+    // JSON member order. `Some("")` = explicit clear via the alias.
+    let mut legacy_qbit_password: Option<String> = None;
+    let mut legacy_qbit_submitted = false;
     let mut errors: Vec<String> = Vec::new();
     for (key, value) in obj {
         let key = key.as_str();
@@ -196,12 +211,32 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
             continue; // read-only output, round-tripped by the form
         }
         if let Some(base) = key.strip_suffix("_SET") {
-            if SECRET_KEYS.contains(&base) {
+            // Legacy alias status from an old form: read-only, ignored
+            // (only QBITTORRENT_PASSWORD_SET is ever emitted now).
+            if SECRET_KEYS.contains(&base) || base == "QBITTORRENT_EXTERNAL_PASSWORD" {
                 if !value.is_boolean() {
                     errors.push(format!("{key} is read-only status (true/false)"));
                 }
                 continue;
             }
+        }
+        if key == "QBITTORRENT_EXTERNAL_PASSWORD" {
+            // Legacy alias of the one canonical QBITTORRENT_PASSWORD:
+            // same secret semantics (blank = keep, null = clear,
+            // non-empty = replace), applied below only when the
+            // submission carries no explicit canonical update.
+            legacy_qbit_submitted = true;
+            match value {
+                Value::Null => legacy_qbit_password = Some(String::new()),
+                Value::String(s) if s.is_empty() => {}
+                Value::String(s) => legacy_qbit_password = Some(s.clone()),
+                _ => errors.push(
+                    "QBITTORRENT_EXTERNAL_PASSWORD must be a string or null \
+                     (legacy alias of QBITTORRENT_PASSWORD)"
+                        .into(),
+                ),
+            }
+            continue;
         }
         if key == "NYAMS_ADMIN_USERNAME" {
             errors.push(
@@ -261,6 +296,14 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
     }
     if !errors.is_empty() {
         return Err(errors.join("\n"));
+    }
+    // Canonical wins over the legacy alias in the same submission;
+    // a blank canonical was a keep-current no-op and never landed in
+    // `updates`, so it does not block an alias replace/clear.
+    if let Some(legacy) = legacy_qbit_password {
+        if !updates.iter().any(|(k, _)| *k == "QBITTORRENT_PASSWORD") {
+            updates.push(("QBITTORRENT_PASSWORD", legacy));
+        }
     }
 
     // ---- splice into the current render, re-parse through the schema ----
@@ -395,6 +438,13 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
         note.push(' ');
         note.push_str(provision_note);
     }
+    if app.cfg.legacy_qbittorrent_password_present || legacy_qbit_submitted {
+        note.push_str(
+            " qBittorrent password unified under QBITTORRENT_PASSWORD \
+             (the one canonical field, both modes); the legacy \
+             QBITTORRENT_EXTERNAL_PASSWORD duplicate was removed from .env.",
+        );
+    }
     if new_cfg.dashboard_port != app.cfg.dashboard_port
         || new_cfg.dashboard_host != app.cfg.dashboard_host
         || new_cfg.admin_password != app.cfg.admin_password
@@ -452,4 +502,121 @@ fn valid_tz(tz: &str) -> bool {
         return zoneinfo.join(tz).is_file();
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// App whose `.env` on disk carries the legacy duplicate, external
+    /// qBittorrent, everything else external/disabled so save_json's
+    /// provision+regenerate stay inside the tmp dir.
+    fn tmp_app(tag: &str, env_text: &str) -> (App, PathBuf) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nyams-configure-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = DefaultsCtx {
+            home: dir.clone(),
+            uid: 1000,
+            gid: 1000,
+            tz: "UTC".into(),
+        };
+        let mut cfg = Config::from_str(env_text, ".env", &ctx).unwrap();
+        cfg.media_directory = dir.join("media");
+        cfg.install_directory = dir.clone();
+        cfg.admin_password = "admin-password-123".into();
+        cfg.sonarr_mode = nyams_config::Mode::External;
+        cfg.radarr_mode = nyams_config::Mode::External;
+        cfg.lidarr_mode = nyams_config::Mode::External;
+        cfg.prowlarr_mode = nyams_config::Mode::External;
+        let env_path = dir.join(".env");
+        std::fs::write(&env_path, env_text).unwrap();
+        (
+            App {
+                cfg,
+                install_dir: dir.clone(),
+                env_path,
+                podman: nyams_podman::Podman::new(dir.clone())
+                    .with_binary("/nonexistent/podman-nyams-test"),
+            },
+            dir,
+        )
+    }
+
+    const DUP_ENV: &str = "QBITTORRENT_MODE=external\n\
+        QBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n\
+        QBITTORRENT_EXTERNAL_USERNAME=pedi\n\
+        QBITTORRENT_EXTERNAL_PASSWORD=same-secret-1\n\
+        QBITTORRENT_PASSWORD=same-secret-1\n";
+
+    #[test]
+    fn config_json_shows_one_qbit_password_field() {
+        let (app, dir) = tmp_app("one-field", DUP_ENV);
+        let json = config_json(&app);
+        assert!(json.contains("\"QBITTORRENT_PASSWORD_SET\":true"), "{json}");
+        assert!(
+            !json.contains("\"QBITTORRENT_EXTERNAL_PASSWORD"),
+            "legacy alias must not be a dashboard field (a migration \
+             warning naming it is fine): {json}"
+        );
+        assert!(!json.contains("same-secret-1"), "secret value leaked: {json}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_dedupes_legacy_alias_and_alias_submission_maps_to_canonical() {
+        // Plain re-save ({}): duplicate removed from .env, canonical kept.
+        let (app, dir) = tmp_app("resave", DUP_ENV);
+        let out = save_json(&app, b"{}").unwrap();
+        assert!(out.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "note: {out}");
+        assert!(!out.contains("same-secret-1"), "secret leaked: {out}");
+        let env = std::fs::read_to_string(&app.env_path).unwrap();
+        assert!(!env.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{env}");
+        assert_eq!(env.matches("QBITTORRENT_PASSWORD=").count(), 1, "{env}");
+        assert!(env.contains("same-secret-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Old client submits only the alias: it replaces canonical.
+        let (app, dir) = tmp_app("alias-only", DUP_ENV);
+        save_json(&app, br#"{"QBITTORRENT_EXTERNAL_PASSWORD":"alias-new-secret"}"#).unwrap();
+        let env = std::fs::read_to_string(&app.env_path).unwrap();
+        assert!(!env.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{env}");
+        assert!(env.contains("alias-new-secret"), "{env}");
+        assert!(!env.contains("same-secret-1"), "{env}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Both submitted, differing: canonical wins, either order.
+        for body in [
+            br#"{"QBITTORRENT_EXTERNAL_PASSWORD":"alias-secret","QBITTORRENT_PASSWORD":"canonical-secret"}"#.as_slice(),
+            br#"{"QBITTORRENT_PASSWORD":"canonical-secret","QBITTORRENT_EXTERNAL_PASSWORD":"alias-secret"}"#.as_slice(),
+        ] {
+            let (app, dir) = tmp_app("both", DUP_ENV);
+            save_json(&app, body).unwrap();
+            let env = std::fs::read_to_string(&app.env_path).unwrap();
+            assert!(env.contains("canonical-secret"), "{env}");
+            assert!(!env.contains("alias-secret"), "{env}");
+            assert!(!env.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{env}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Blank canonical (keep) does not block an alias replace;
+        // legacy *_SET round-trip is accepted and ignored.
+        let (app, dir) = tmp_app("blank-canonical", DUP_ENV);
+        save_json(
+            &app,
+            br#"{"QBITTORRENT_PASSWORD":"","QBITTORRENT_EXTERNAL_PASSWORD":"alias-new-secret","QBITTORRENT_EXTERNAL_PASSWORD_SET":true}"#,
+        )
+        .unwrap();
+        let env = std::fs::read_to_string(&app.env_path).unwrap();
+        assert!(env.contains("alias-new-secret"), "{env}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

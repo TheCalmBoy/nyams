@@ -18,7 +18,13 @@ Implemented from nyams-rust-doctor-design.md:
 - Containers: one ps snapshot parse, down=FAIL, host-net/LAN WARN.
 - APIs: Arr identity via appName (wrong app on port FAILs), 401
   fail-fast API-key mismatch, X-Api-Key header only, no redirects;
-  qBit version probe, 403 ban reported never retried; dashboard probe.
+  qBit version probe distinguishing reachable+ban (403 banned body,
+  FAIL, restart to clear), reachable+auth-failed (one login attempt
+  max, `Fails.`/401 FAIL, fix credentials in dashboard/.env),
+  reachable+auth-ok (`Ok.` PASS), down (refused), timeout/bind and
+  squatter — a received HTTP response is never "not reachable";
+  wiring 403 banned-body FAILs, plain 403/401 WARNs auth-required;
+  dashboard probe.
 - Wiring: Arr->qBit from inside container; target derived from config
   like reconcile (local container 8081, external URL as entered —
   this-machine external on 8080 resolves host=127.0.0.1 /

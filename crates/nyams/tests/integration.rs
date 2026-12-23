@@ -218,7 +218,14 @@ fn config_legacy_render_roundtrip_is_byte_stable() {
     let again = parse_cfg(&rendered);
     assert_eq!(again.admin_password, cfg.admin_password);
     assert_eq!(again.external_prowlarr_api_key, cfg.external_prowlarr_api_key);
-    assert_eq!(again.qbittorrent_external_password, cfg.qbittorrent_external_password);
+    // Legacy-only QBITTORRENT_EXTERNAL_PASSWORD adopted into the one
+    // canonical QBITTORRENT_PASSWORD; alias never re-emitted.
+    assert_eq!(again.qbittorrent_password, cfg.qbittorrent_password);
+    assert_eq!(cfg.qbittorrent_password, QBIT_SECRET);
+    assert!(cfg.legacy_qbittorrent_password_present);
+    assert!(!again.legacy_qbittorrent_password_present);
+    assert!(!rendered.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{rendered}");
+    assert_eq!(rendered.matches("QBITTORRENT_PASSWORD=").count(), 1, "{rendered}");
     assert_eq!(again.prowlarr_mode, cfg.prowlarr_mode);
     assert_eq!(again.media_directory, cfg.media_directory);
     assert_eq!(again.session_ttl_hours(), 72);

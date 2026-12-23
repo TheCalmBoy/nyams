@@ -5,6 +5,18 @@ keys (75 Python + WATCHTOWER_OPT_IN), same defaults), `src/envfile.rs` (strict .
 0600 writer), `tests/config.rs` (14 tests, all passing, clippy -D warnings
 clean, release tests pass).
 
+Also `src/qbittorrent.rs`: host-local qBittorrent detection
+(`detect_qbittorrent_local_config()` -> `Option<QbittorrentLocalConfig>`,
+candidates `$XDG_CONFIG_HOME/qBittorrent/`, `~/.config/qBittorrent/`,
+Flatpak `~/.var/app/org.qbittorrent.qBittorrent/config/qBittorrent/`).
+Extracts only `WebUI\Username` / `WebUI\LocalHostAuth` / `WebUI\Port` /
+`WebUI\Address`; password-hash keys are skipped before their value is
+touched and never returned/logged. `bypass_localhost_auth()` is true
+iff `LocalHostAuth=false` (stored inverted vs the UI checkbox);
+`effective_username()`/`effective_port()` apply qBittorrent defaults
+(admin/8080), `username_matches()`/`port_matches()` compare against
+`.env` values. Tests: `tests/qbittorrent.rs`.
+
 API: `Config::load(path)`, `Config::from_str(text, source, &DefaultsCtx)`,
 `cfg.render()`, `cfg.save(path)` (atomic, symlink-refusing, one-time
 `.env.pre-rust` backup, no-op if unchanged), `cfg.ensure_admin_password()`,

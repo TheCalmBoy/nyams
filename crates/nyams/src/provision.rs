@@ -24,6 +24,13 @@
 //!   `config/bazarr/config/config.yaml` / `config/sabnzbd/sabnzbd.ini`
 //!   only when absent (best-effort minimal config; both apps fill in
 //!   defaults for missing fields).
+//! - qBittorrent password unification (any mode, even disabled): the
+//!   legacy `QBITTORRENT_EXTERNAL_PASSWORD` alias is migrated into the
+//!   one canonical `QBITTORRENT_PASSWORD` at config load (canonical
+//!   wins when both are set and differ; alias adopted only when the
+//!   canonical field is empty). Provision persists that dedupe to
+//!   `.env` on start/save even when nothing else changed, so the
+//!   duplicate key does not linger in the file.
 //! - qBittorrent (local, enabled): `QBITTORRENT_PASSWORD` is generated
 //!   when empty — distinct from `NYAMS_ADMIN_PASSWORD`, never the
 //!   dashboard credential. When `qBittorrent.conf` is absent it is
@@ -67,6 +74,21 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
     let mut cfg = app.cfg.clone();
     let mut notes: Vec<String> = Vec::new();
     let mut changed = false;
+
+    // Legacy qBittorrent password alias still in `.env` on disk:
+    // config load already resolved it into the canonical field
+    // (canonical wins / alias adopted when canonical empty), so
+    // saving here is what actually removes the duplicate key.
+    // Unconditional — external/disabled installs carry it too.
+    if cfg.legacy_qbittorrent_password_present {
+        changed = true;
+        notes.push(
+            "Unified the qBittorrent password under QBITTORRENT_PASSWORD \
+             (the one canonical field, both modes) and removed the legacy \
+             QBITTORRENT_EXTERNAL_PASSWORD duplicate from .env."
+                .to_string(),
+        );
+    }
 
     // Servarr apps: (service, enabled, mode, key field accessor name)
     macro_rules! servarr {
@@ -131,6 +153,9 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
                 e.to_string().trim()
             )
         })?;
+        // Persisted: the file no longer carries the legacy alias,
+        // so a second provision in this run stays silent.
+        cfg.legacy_qbittorrent_password_present = false;
     }
     Ok((
         App {
@@ -863,6 +888,63 @@ mod tests {
         assert!(conf.contains("WebUI\\Password_PBKDF2=\"@ByteArray("), "{conf}");
         assert!(conf.contains("WebUI\\Port=8081"), "existing lines kept: {conf}");
         assert!(notes.iter().any(|n| n.contains("nyams restart")), "{notes:?}");
+    }
+
+    #[test]
+    fn legacy_qbit_password_alias_deduped_on_start() {
+        // Duplicate identical (real install) and differing: start
+        // (provision) persists exactly one canonical key, canonical
+        // wins, note carries no secret, second run is silent.
+        for (tag, legacy, canonical, want) in [
+            ("dup-same", "same-secret-1", "same-secret-1", "same-secret-1"),
+            ("dup-diff", "legacy-secret", "canonical-secret", "canonical-secret"),
+            ("legacy-only", "legacy-secret", "", "legacy-secret"),
+        ] {
+            let (mut app, dir) = tmp_app(tag);
+            let text = format!(
+                "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_USERNAME=pedi\n\
+                 QBITTORRENT_EXTERNAL_PASSWORD={legacy}\n\
+                 QBITTORRENT_PASSWORD={canonical}\n"
+            );
+            let ctx = nyams_config::DefaultsCtx {
+                home: dir.clone(),
+                uid: 1000,
+                gid: 1000,
+                tz: "UTC".into(),
+            };
+            let mut cfg = nyams_config::Config::from_str(&text, ".env", &ctx).unwrap();
+            cfg.media_directory = dir.join("media");
+            cfg.install_directory = dir.clone();
+            cfg.admin_password = "admin-password-123".into();
+            // Isolate: nothing else for provision to generate/seed.
+            cfg.sonarr_mode = Mode::External;
+            cfg.radarr_mode = Mode::External;
+            cfg.lidarr_mode = Mode::External;
+            cfg.prowlarr_mode = Mode::External;
+            app.cfg = cfg;
+            fs::write(&app.env_path, &text).unwrap();
+
+            let (app, notes) = provision(&app).unwrap();
+            assert_eq!(app.cfg.qbittorrent_password, want, "{tag}");
+            assert!(!app.cfg.legacy_qbittorrent_password_present, "{tag}");
+            assert!(
+                notes.iter().any(|n| n.contains("QBITTORRENT_EXTERNAL_PASSWORD")),
+                "{tag}: {notes:?}"
+            );
+            for note in &notes {
+                assert!(!note.contains(legacy), "{tag}: note leaks legacy value");
+                assert!(canonical.is_empty() || !note.contains(canonical), "{tag}");
+            }
+            let env = fs::read_to_string(&app.env_path).unwrap();
+            assert!(!env.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{tag}: {env}");
+            assert_eq!(env.matches("QBITTORRENT_PASSWORD=").count(), 1, "{tag}");
+            assert!(env.contains(&format!("QBITTORRENT_PASSWORD=\"{want}\"")), "{tag}");
+            if legacy != want {
+                assert!(!env.contains(legacy), "{tag}: legacy value must be gone");
+            }
+            let (_app2, notes2) = provision(&app).unwrap();
+            assert!(notes2.is_empty(), "{tag}: idempotent, {notes2:?}");
+        }
     }
 
     #[test]

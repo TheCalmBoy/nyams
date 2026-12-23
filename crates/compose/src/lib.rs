@@ -746,6 +746,9 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
 const CUSTOM_SECRET_KEYS: &[&str] = &[
     "NYAMS_ADMIN_PASSWORD",
     "QBITTORRENT_PASSWORD",
+    // Legacy alias of QBITTORRENT_PASSWORD: migrated out of `.env`
+    // on start/save, but scrubbed here too while a pre-migration
+    // `.env` may still carry it.
     "QBITTORRENT_EXTERNAL_PASSWORD",
     "SONARR_API_KEY",
     "RADARR_API_KEY",

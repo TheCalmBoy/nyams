@@ -558,3 +558,104 @@ fn legacy_qbittorrent_local_enabled_not_unknown() {
         assert!(cfg.unknown.is_empty(), "value {value:?}: {:?}", cfg.unknown);
     }
 }
+
+// ONE canonical qBittorrent password: QBITTORRENT_PASSWORD in both
+// modes. QBITTORRENT_EXTERNAL_PASSWORD is a legacy alias — adopted
+// only when the canonical field is empty/absent, dropped on render
+// either way, canonical wins when both are set and differ. Real
+// installs carry both keys with the identical value.
+#[test]
+fn qbittorrent_password_canonical_unifies_legacy_alias() {
+    assert!(nyams_config::is_known_key("QBITTORRENT_EXTERNAL_PASSWORD"));
+    assert!(!Config::known_keys().contains(&"QBITTORRENT_EXTERNAL_PASSWORD"));
+    assert!(Config::known_keys().contains(&"QBITTORRENT_PASSWORD"));
+
+    // Duplicate, identical (the user's .env shape, external mode):
+    // canonical kept, alias dropped on render, migration flagged so
+    // start/save persists the dedupe.
+    let cfg = parse(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_USERNAME=pedi\n\
+         QBITTORRENT_EXTERNAL_PASSWORD=same-secret-1\n\
+         QBITTORRENT_PASSWORD=same-secret-1\n",
+    );
+    assert_eq!(cfg.qbittorrent_password, "same-secret-1");
+    assert!(cfg.legacy_qbittorrent_password_present);
+    assert!(cfg.unknown.is_empty(), "unknown: {:?}", cfg.unknown);
+    let rendered = cfg.render().unwrap();
+    assert!(!rendered.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{rendered}");
+    assert_eq!(rendered.matches("QBITTORRENT_PASSWORD=").count(), 1, "{rendered}");
+    let again = parse(&rendered);
+    assert_eq!(again.qbittorrent_password, "same-secret-1");
+    assert!(!again.legacy_qbittorrent_password_present);
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("same-secret-1")),
+        "warnings must never carry the value: {:?}",
+        cfg.warnings
+    );
+
+    // Both set, differing: canonical wins in external mode too, in
+    // either line order, and the warning says so without values.
+    for text in [
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_PASSWORD=legacy-secret\nQBITTORRENT_PASSWORD=canonical-secret\n",
+        "QBITTORRENT_MODE=external\nQBITTORRENT_PASSWORD=canonical-secret\nQBITTORRENT_EXTERNAL_PASSWORD=legacy-secret\n",
+        "QBITTORRENT_MODE=local\nQBITTORRENT_EXTERNAL_PASSWORD=legacy-secret\nQBITTORRENT_PASSWORD=canonical-secret\n",
+    ] {
+        let cfg = parse(text);
+        assert_eq!(cfg.qbittorrent_password, "canonical-secret", "{text}");
+        assert!(cfg.legacy_qbittorrent_password_present);
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains("differs") && w.contains("QBITTORRENT_PASSWORD wins")),
+            "warnings: {:?}",
+            cfg.warnings
+        );
+        assert!(
+            !cfg.warnings
+                .iter()
+                .any(|w| w.contains("legacy-secret") || w.contains("canonical-secret")),
+            "warnings must never carry values: {:?}",
+            cfg.warnings
+        );
+        let rendered = cfg.render().unwrap();
+        assert!(!rendered.contains("legacy-secret"), "alias value dropped");
+        assert!(!rendered.contains("QBITTORRENT_EXTERNAL_PASSWORD"));
+    }
+
+    // Only the legacy alias: adopted as canonical (external installs
+    // from the Python era), then rendered under the canonical key.
+    let cfg = parse(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_USERNAME=pedi\n\
+         QBITTORRENT_EXTERNAL_PASSWORD=legacy-only-secret\n",
+    );
+    assert_eq!(cfg.qbittorrent_password, "legacy-only-secret");
+    assert!(cfg.legacy_qbittorrent_password_present);
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("adopted as QBITTORRENT_PASSWORD")),
+        "warnings: {:?}",
+        cfg.warnings
+    );
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("QBITTORRENT_PASSWORD=\"legacy-only-secret\""));
+    assert!(!rendered.contains("QBITTORRENT_EXTERNAL_PASSWORD"));
+
+    // Canonical present but empty + legacy set: empty is not a
+    // password, so the alias is still adopted.
+    let cfg = parse("QBITTORRENT_PASSWORD=\nQBITTORRENT_EXTERNAL_PASSWORD=legacy-only-secret\n");
+    assert_eq!(cfg.qbittorrent_password, "legacy-only-secret");
+
+    // Legacy empty, canonical set: canonical untouched, alias dropped.
+    let cfg = parse("QBITTORRENT_EXTERNAL_PASSWORD=\nQBITTORRENT_PASSWORD=canonical-secret\n");
+    assert_eq!(cfg.qbittorrent_password, "canonical-secret");
+    assert!(cfg.legacy_qbittorrent_password_present);
+    assert!(!cfg.render().unwrap().contains("QBITTORRENT_EXTERNAL_PASSWORD"));
+
+    // No legacy key: no flag, no migration warning.
+    let cfg = parse("QBITTORRENT_PASSWORD=canonical-secret\n");
+    assert!(!cfg.legacy_qbittorrent_password_present);
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("QBITTORRENT_EXTERNAL_PASSWORD")),
+        "warnings: {:?}",
+        cfg.warnings
+    );
+}

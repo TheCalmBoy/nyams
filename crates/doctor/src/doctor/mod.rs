@@ -1,5 +1,7 @@
 //! Doctor engine: registry of checks, parallel runner, shared context.
-//! Std-only. Read-only: doctor never mutates, never retry-logins.
+//! Std-only. Read-only: doctor never mutates; its single qBittorrent
+//! login attempt (api.qbit only, to tell ban from bad credentials)
+//! is never retried.
 pub mod api;
 pub mod check;
 pub mod config;

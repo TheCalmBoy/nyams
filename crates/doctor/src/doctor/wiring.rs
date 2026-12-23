@@ -1,4 +1,6 @@
-use super::api::{authority, qbit_target, QbitTarget, QBIT_WEBUI_PORT};
+use super::api::{
+    authority, is_qbit_banned_body, qbit_target, QbitTarget, QBIT_BAN_FIX, QBIT_WEBUI_PORT,
+};
 use super::host::run_timeout;
 use super::{Ctx, Outcome, Section};
 use std::time::Duration;
@@ -42,8 +44,13 @@ pub fn wiring_outcome_for(app: &str, host: &str, port: u16, http_code: Option<&s
 }
 
 /// Identity, not any HTTP answer: PASS only when the version endpoint
-/// returns a qBittorrent version string. 403 proves reachability but
-/// not identity (ban or auth), so it WARNs instead of PASSing.
+/// returns a qBittorrent version string. This probe is
+/// unauthenticated and never logs in (doctor's one login attempt
+/// belongs to api.qbit), so a plain 403/401 proves reachability +
+/// auth-required but not identity: WARN. A 403 with the banned body
+/// proves the container's source IP is banned and Arr login will
+/// fail until qBittorrent restarts: FAIL. Neither is ever reported
+/// as unreachable — an HTTP answer was received.
 pub fn wiring_outcome_body(
     app: &str,
     host: &str,
@@ -64,16 +71,31 @@ pub fn wiring_outcome_body(
             format!("{app} -> {target} answered 200 but not a qBittorrent version; another service is there"),
             "nyams start (auto-reconcile fixes the download client host); check port assignments",
         ),
-        Some(("403", _)) => Outcome::warn(
+        Some(("403", body)) if is_qbit_banned_body(body) => Outcome::fail(
             id,
             S,
-            format!("{app} reaches {target} but qBittorrent answered 403 (IP-banned or auth required); identity unproven"),
-            "restart qBittorrent to clear any ban, fix credentials in .env, then nyams start",
+            format!(
+                "{app} reaches qBittorrent at {target} but this IP is banned \
+                 (403 banned after too many failed logins); Arr login will fail"
+            ),
+            QBIT_BAN_FIX,
+        ),
+        Some((code @ ("403" | "401"), _)) => Outcome::warn(
+            id,
+            S,
+            format!(
+                "{app} reaches {target} but qBittorrent answered {code} \
+                 (auth required, no ban notice); identity unproven by this \
+                 unauthenticated probe — see api.qbit for the login verdict"
+            ),
+            "no action if Arr login works with the credentials in dashboard/.env; \
+             if login fails, fix the qBittorrent credentials in dashboard/.env, \
+             then nyams start",
         ),
         Some((code, _)) => Outcome::fail(
             id,
             S,
-            format!("{app} -> qBittorrent {target} answered HTTP {code}"),
+            format!("{app} reaches {target} but the qBittorrent version probe answered HTTP {code}"),
             "nyams start (auto-reconcile fixes the download client host for the network mode)",
         ),
         None => Outcome::fail(

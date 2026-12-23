@@ -67,6 +67,26 @@ impl QbitTarget {
         }
     }
 
+    pub fn login_path(&self) -> String {
+        if self.url_base.is_empty() {
+            "/api/v2/auth/login".to_string()
+        } else {
+            format!("/{}/api/v2/auth/login", self.url_base)
+        }
+    }
+
+    /// Referer for the one login POST to `host`: qBittorrent's
+    /// CSRF/host validation rejects logins whose Referer host does
+    /// not match the Host header, so it is built from the exact
+    /// host being posted to (never a different spelling).
+    pub fn referer_for(&self, host: &str) -> String {
+        if self.url_base.is_empty() {
+            format!("http://{}/", authority(host, self.port))
+        } else {
+            format!("http://{}/{}/", authority(host, self.port), self.url_base)
+        }
+    }
+
     /// Host an Arr container must use for this target, from its
     /// network mode — reconcile's rule: this-machine qBit is
     /// `127.0.0.1` from a host-net Arr and
@@ -376,10 +396,14 @@ pub struct HttpResponse {
 /// Diagnosed probe result: refused vs timeout vs answered is the
 /// difference between "qBit down", "stale IP / firewall / proxy
 /// hijack" and "ban", so doctor never collapses them into None.
+/// `Unparseable` means something DID answer (a response was
+/// received) but it was not parseable HTTP — reporting that as
+/// "not reachable" is exactly the misdiagnosis this type prevents.
 pub enum HttpProbe {
     Response(HttpResponse),
     Refused,
     Timeout,
+    Unparseable,
     Other(String),
 }
 
@@ -398,6 +422,67 @@ fn probe_error(e: &std::io::Error) -> HttpProbe {
 /// (API-key leak prevention). Hostnames resolve (external qBit on
 /// another machine); each resolved address gets one connect attempt.
 pub fn http_probe(host: &str, port: u16, path: &str, headers: &[(&str, &str)], timeout: Duration) -> HttpProbe {
+    http_request("GET", host, port, path, headers, None, timeout)
+}
+
+/// The single qBittorrent login POST. Form-encoded credentials in
+/// the body (never the URL), Referer matching the posted host.
+/// Callers guarantee at most one call per doctor run: failed logins
+/// count towards qBittorrent's IP ban, so there is no retry here
+/// or anywhere above it.
+pub fn http_post_form(
+    host: &str,
+    port: u16,
+    path: &str,
+    username: &str,
+    password: &str,
+    referer: &str,
+    timeout: Duration,
+) -> HttpProbe {
+    let form = format!(
+        "username={}&password={}",
+        form_encode(username),
+        form_encode(password)
+    );
+    http_request(
+        "POST",
+        host,
+        port,
+        path,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Referer", referer),
+        ],
+        Some(&form),
+        timeout,
+    )
+}
+
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout: Duration,
+) -> HttpProbe {
     let addrs: Vec<_> = match (host, port).to_socket_addrs() {
         Ok(addrs) => addrs.collect(),
         Err(e) => return HttpProbe::Other(format!("resolve {host}: {e}")),
@@ -429,13 +514,19 @@ pub fn http_probe(host: &str, port: u16, path: &str, headers: &[(&str, &str)], t
         return probe_error(&e);
     }
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         authority(host, port)
     );
     for (k, v) in headers {
         let _ = write!(req, "{k}: {v}\r\n");
     }
+    if let Some(body) = body {
+        let _ = write!(req, "Content-Length: {}\r\n", body.len());
+    }
     req.push_str("\r\n");
+    if let Some(body) = body {
+        req.push_str(body);
+    }
     if let Err(e) = stream.write_all(req.as_bytes()) {
         return probe_error(&e);
     }
@@ -443,9 +534,14 @@ pub fn http_probe(host: &str, port: u16, path: &str, headers: &[(&str, &str)], t
     if let Err(e) = stream.take(256 * 1024).read_to_string(&mut raw) {
         return probe_error(&e);
     }
+    if raw.is_empty() {
+        // Connected, then closed without a byte: no response was
+        // received, but it is not a refusal either.
+        return HttpProbe::Other("connection closed without a response".to_string());
+    }
     match parse_response(&raw) {
         Some(resp) => HttpProbe::Response(resp),
-        None => HttpProbe::Other("unparseable HTTP response".to_string()),
+        None => HttpProbe::Unparseable,
     }
 }
 
@@ -457,11 +553,41 @@ pub fn http_get(host: &str, port: u16, path: &str, headers: &[(&str, &str)], tim
 }
 
 pub fn parse_response(raw: &str) -> Option<HttpResponse> {
-    let mut parts = raw.splitn(2, "\r\n\r\n");
-    let head = parts.next()?;
-    let body = parts.next().unwrap_or("").to_string();
+    let (head, body) = match raw.split_once("\r\n\r\n") {
+        Some((head, body)) => (head, body),
+        None => match raw.split_once("\n\n") {
+            Some((head, body)) => (head, body),
+            None => (raw, ""),
+        },
+    };
     let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    // A chunked `Fails.`/`Ok.` login body must classify as itself,
+    // not as chunk framing around it.
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked {
+        dechunk(body).unwrap_or_else(|| body.to_string())
+    } else {
+        body.to_string()
+    };
     Some(HttpResponse { status, body })
+}
+
+fn dechunk(body: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let (size_line, after) = rest.split_once('\n')?;
+        let size = usize::from_str_radix(size_line.trim().split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        let chunk = after.get(..size)?;
+        out.push_str(chunk);
+        rest = after[size..].strip_prefix("\r\n").or_else(|| after[size..].strip_prefix('\n'))?;
+    }
 }
 
 /// Extract a top-level-ish string field from JSON without a JSON dep.
@@ -658,23 +784,356 @@ pub fn arr_services(ctx: &Ctx) -> Vec<Outcome> {
     })
 }
 
-/// qBit: unauthenticated version probe first. Doctor makes at most
-/// ONE login attempt ever (ban avoidance is correctness); a 403 ban
-/// is reported, never retried. Local-target wrapper kept for callers
-/// that have no config; config-aware code uses [`qbit_outcome_for`].
+/// Exact fix for a proven IP ban, shared by api.qbit and wiring.
+pub const QBIT_BAN_FIX: &str = "restart qBittorrent to clear ban, then nyams start \
+    (fix the credentials in dashboard/.env first if they are wrong; \
+    doctor does not retry logins)";
+
+/// qBittorrent's ban body: "Your IP address has been banned after
+/// too many failed authentication attempts." A bare 403 without it
+/// is auth-required (or host validation), NOT a proven ban — the
+/// two have opposite fixes, so they are never merged.
+pub fn is_qbit_banned_body(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("banned")
+}
+
+/// Credentials doctor may use for its one login attempt, derived
+/// exactly as reconcile derives them: ONE canonical password,
+/// QBITTORRENT_PASSWORD, in both modes — local qBit user is `admin`,
+/// external user is QBITTORRENT_EXTERNAL_USERNAME. Doctor reads the
+/// raw `.env`, which may predate the start/save migration, so the
+/// legacy QBITTORRENT_EXTERNAL_PASSWORD alias is honoured as a
+/// fallback only when the canonical field is empty/absent; when
+/// both are set and differ the canonical field wins (same precedence
+/// as config load). `None` when not completely configured — an
+/// empty login is never tried (it would only count towards a ban).
+pub fn qbit_credentials(ctx: &Ctx, target: &QbitTarget) -> Option<(String, String)> {
+    let pass = match ctx.get("QBITTORRENT_PASSWORD").unwrap_or("") {
+        "" => ctx.get("QBITTORRENT_EXTERNAL_PASSWORD").unwrap_or(""),
+        canonical => canonical,
+    };
+    if pass.is_empty() {
+        return None;
+    }
+    if target.external {
+        let user = ctx.get("QBITTORRENT_EXTERNAL_USERNAME").unwrap_or("").trim();
+        if user.is_empty() {
+            None
+        } else {
+            Some((user.to_string(), pass.to_string()))
+        }
+    } else {
+        Some(("admin".to_string(), pass.to_string()))
+    }
+}
+
+fn qbit_cred_env_names(target: &QbitTarget) -> &'static str {
+    if target.external {
+        "QBITTORRENT_EXTERNAL_USERNAME/QBITTORRENT_PASSWORD"
+    } else {
+        "QBITTORRENT_PASSWORD (username admin)"
+    }
+}
+
+fn qbit_auth_fix(target: &QbitTarget) -> String {
+    format!(
+        "fix the qBittorrent credentials in dashboard/.env ({}), then nyams start; \
+         doctor made one login attempt and did not retry",
+        qbit_cred_env_names(target)
+    )
+}
+
+fn qbit_banned_outcome(at: &str) -> Outcome {
+    Outcome::fail(
+        "api.qbit",
+        S,
+        format!(
+            "qBittorrent reachable at {at} but this IP is banned \
+             (403 banned after too many failed logins); login not retried"
+        ),
+        QBIT_BAN_FIX,
+    )
+}
+
+/// Whether/how doctor may spend its one login attempt.
+enum QbitCreds<'a> {
+    Configured(&'a str, &'a str),
+    /// No complete credentials configured.
+    Missing,
+    /// Credentials exist (or are unknown to this probe) but must
+    /// not be sent here; the phrase says why.
+    NotAttempted(&'a str),
+}
+
+/// Classify the single login attempt's result. Every arm says
+/// "reachable": the version probe already got an HTTP answer, so
+/// "not reachable" would be a lie in all of them.
+fn qbit_login_outcome(
+    target: &QbitTarget,
+    at: &str,
+    version_status: u16,
+    login: &HttpProbe,
+) -> Outcome {
+    match login {
+        HttpProbe::Response(r) if r.status == 403 && is_qbit_banned_body(&r.body) => {
+            qbit_banned_outcome(at)
+        }
+        HttpProbe::Response(r) if r.status == 200 && r.body.trim() == "Ok." => Outcome::pass(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent reachable at {at}; login verified \
+                 (one attempt; version probe answered {version_status}, auth required)"
+            ),
+        ),
+        HttpProbe::Response(r) if r.status == 200 && r.body.trim() == "Fails." => {
+            Outcome::fail(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent reachable at {at} but login failed (Fails.): \
+                     credentials rejected"
+                ),
+                qbit_auth_fix(target),
+            )
+        }
+        HttpProbe::Response(r) if r.status == 401 => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent reachable at {at} but login failed (HTTP 401): \
+                 credentials rejected"
+            ),
+            qbit_auth_fix(target),
+        ),
+        HttpProbe::Response(r) if r.status == 403 => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent reachable at {at} but login answered 403 without a ban \
+                 notice (host-header/CSRF validation, or an unlabelled ban)"
+            ),
+            "check qBittorrent Web UI host-header validation / allowed hosts, or \
+             restart qBittorrent to clear ban, then nyams start",
+        ),
+        HttpProbe::Response(r) if r.status == 200 => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "something reachable at {at} answered the login POST with 200 but \
+                 neither Ok. nor Fails.; not a proven qBittorrent login endpoint"
+            ),
+            "check QBITTORRENT_EXTERNAL_URL / port assignments in dashboard Configuration",
+        ),
+        HttpProbe::Response(r) => Outcome::warn(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent reachable at {at} (version probe HTTP {version_status}) \
+                 but the single login attempt answered HTTP {}; login unverified, \
+                 not retried",
+                r.status
+            ),
+            "check the qBittorrent Web UI / urlBase in dashboard Configuration, \
+             then re-run nyams doctor",
+        ),
+        HttpProbe::Refused | HttpProbe::Timeout | HttpProbe::Unparseable | HttpProbe::Other(_) => {
+            let what = match login {
+                HttpProbe::Refused => "was refused".to_string(),
+                HttpProbe::Timeout => "timed out".to_string(),
+                HttpProbe::Unparseable => "answered unparseable HTTP".to_string(),
+                HttpProbe::Other(detail) => format!("failed: {detail}"),
+                HttpProbe::Response(_) => unreachable!(),
+            };
+            Outcome::warn(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent answered the version probe (HTTP {version_status}) \
+                     at {at}, so it is reachable, but the single login probe {what}; \
+                     login unverified, not retried"
+                ),
+                "re-run nyams doctor; if it persists, check qBittorrent logs and \
+                 the Web UI bind address",
+            )
+        }
+    }
+}
+
+/// Core qBit classification from a diagnosed version probe.
+/// Reachable+ban (403 banned body), reachable+auth-failed (login
+/// `Fails.`/401), reachable+auth-ok (login `Ok.`), down (refused),
+/// timeout/bind, squatter and unparseable are distinct rows; a
+/// received HTTP response is never reported as "not reachable".
+/// The login closure is invoked AT MOST ONCE, and only when the
+/// version probe proves auth is required (401, or 403 without a
+/// ban body) and complete credentials are configured — never on a
+/// ban, a version answer, or a squatter (credentials are not sent
+/// to an unproven service).
+#[allow(clippy::too_many_lines)]
+fn qbit_outcome_inner(
+    target: &QbitTarget,
+    at: &str,
+    version: &HttpProbe,
+    creds: &QbitCreds<'_>,
+    login: &dyn Fn(&str, &str) -> HttpProbe,
+) -> Outcome {
+    match version {
+        HttpProbe::Response(r) if r.status == 403 && is_qbit_banned_body(&r.body) => {
+            qbit_banned_outcome(at)
+        }
+        // Identity, not just 200: the version endpoint answers a bare
+        // version string ("v5.0.0"); anything else is some other
+        // service squatting the port, not qBittorrent.
+        HttpProbe::Response(r) if r.status == 200 && is_qbit_version(r.body.trim()) => {
+            Outcome::pass(
+                "api.qbit",
+                S,
+                format!("qBittorrent {} at {at}", r.body.trim()),
+            )
+        }
+        HttpProbe::Response(r) if r.status == 200 => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "port {} answered 200 at {at} but not a qBittorrent version; \
+                 another service is on the qBittorrent WebUI port",
+                target.port
+            ),
+            "check port assignments in dashboard Configuration",
+        ),
+        HttpProbe::Response(r) if r.status == 401 || r.status == 403 => match creds {
+            QbitCreds::Configured(user, pass) => {
+                let login_probe = login(user, pass);
+                qbit_login_outcome(target, at, r.status, &login_probe)
+            }
+            QbitCreds::Missing => Outcome::warn(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent reachable at {at} but auth is required \
+                     (version probe HTTP {}) and no complete credentials are \
+                     configured ({}); login not attempted",
+                    r.status,
+                    qbit_cred_env_names(target)
+                ),
+                format!(
+                    "set the qBittorrent credentials in dashboard/.env ({}), then \
+                     nyams start; or enable bypass-auth for localhost/subnet in \
+                     qBittorrent Web UI settings if that is intended",
+                    qbit_cred_env_names(target)
+                ),
+            ),
+            QbitCreds::NotAttempted(why) => Outcome::warn(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent reachable at {at} but auth is required \
+                     (version probe HTTP {}); login not attempted ({why})",
+                    r.status
+                ),
+                format!(
+                    "fix the qBittorrent credentials in dashboard/.env ({}), then \
+                     nyams start",
+                    qbit_cred_env_names(target)
+                ),
+            ),
+        },
+        HttpProbe::Response(r) => Outcome::warn(
+            "api.qbit",
+            S,
+            format!(
+                "something reachable at {at} answered HTTP {} on the qBittorrent \
+                 version probe; not a proven qBittorrent API",
+                r.status
+            ),
+            "check QBITTORRENT_EXTERNAL_URL (host, port, urlBase) in dashboard \
+             Configuration, then nyams start",
+        ),
+        HttpProbe::Refused => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent not reachable on {at} (connection refused): \
+                 qBittorrent is down or its Web UI port is not {}",
+                target.port
+            ),
+            if target.external {
+                "check the external qBittorrent is running and \
+                 QBITTORRENT_EXTERNAL_URL points at its Web UI, then nyams start"
+                    .to_string()
+            } else {
+                format!("start qBittorrent, check Web UI port {}, then nyams start", target.port)
+            },
+        ),
+        HttpProbe::Timeout => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent probe times out on {at} (no response): firewall \
+                 dropping it, bound to another interface only, or down"
+            ),
+            format!(
+                "check `ss -tlnp` shows qBittorrent on *:{}, set Web UI bind to *, \
+                 check firewall, then nyams start",
+                target.port
+            ),
+        ),
+        HttpProbe::Unparseable => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "something answered on {at} but the HTTP response was unparseable; \
+                 not a proven qBittorrent Web UI"
+            ),
+            "check port assignments in dashboard Configuration (another service \
+             may be on the qBittorrent WebUI port)",
+        ),
+        HttpProbe::Other(detail) => Outcome::fail(
+            "api.qbit",
+            S,
+            format!("qBittorrent probe at {at} failed: {detail}"),
+            "nyams start; check qBittorrent is running and the Web UI port in \
+             dashboard Configuration",
+        ),
+    }
+}
+
+/// [`qbit_outcome_inner`] with credentials as an Option: `None`
+/// means not completely configured (login never attempted).
+/// `login(username, password)` performs the one POST; it is called
+/// at most once. Pure apart from that closure, so the one-attempt
+/// guarantee is a unit test with a counting closure.
+pub fn qbit_outcome_with_login(
+    target: &QbitTarget,
+    at: &str,
+    version: &HttpProbe,
+    creds: Option<(&str, &str)>,
+    login: &dyn Fn(&str, &str) -> HttpProbe,
+) -> Outcome {
+    let creds = match creds {
+        Some((user, pass)) => QbitCreds::Configured(user, pass),
+        None => QbitCreds::Missing,
+    };
+    qbit_outcome_inner(target, at, version, &creds, login)
+}
+
+/// Version-probe-only wrapper for callers with no config/credentials
+/// at hand: auth-required is reported as reachable-but-unverified,
+/// never as a ban and never as unreachable. Config-aware code uses
+/// [`qbit_outcome_with_login`] so ban vs bad credentials is proven
+/// with the one login attempt.
 pub fn qbit_outcome(resp: Option<HttpResponse>) -> Outcome {
     qbit_outcome_for(resp, &QbitTarget::local())
 }
 
 pub fn qbit_outcome_for(resp: Option<HttpResponse>, target: &QbitTarget) -> Outcome {
+    let at = target.probe_authority();
     match resp {
         None => Outcome::fail(
             "api.qbit",
             S,
-            format!(
-                "qBittorrent not reachable on {}",
-                target.probe_authority()
-            ),
+            format!("qBittorrent not reachable on {at}"),
             if target.external {
                 "check the external qBittorrent is running and \
                  QBITTORRENT_EXTERNAL_URL points at its Web UI"
@@ -683,43 +1142,12 @@ pub fn qbit_outcome_for(resp: Option<HttpResponse>, target: &QbitTarget) -> Outc
                 format!("start qBittorrent, check Web UI port {}", target.port)
             },
         ),
-        Some(r) if r.status == 403 => Outcome::fail(
-            "api.qbit",
-            S,
-            "qBittorrent answered 403 (IP-banned after failed logins, or auth required)",
-            "restart qBittorrent to clear ban, fix credentials in .env first",
-        ),
-        // Identity, not just 200: the version endpoint answers a bare
-        // version string ("v5.0.0"); anything else is some other
-        // service squatting the port, not qBittorrent.
-        Some(r) if r.status == 200 && is_qbit_version(r.body.trim()) => Outcome::pass(
-            "api.qbit",
-            S,
-            format!(
-                "qBittorrent {} at {}",
-                r.body.trim(),
-                target.probe_authority()
-            ),
-        ),
-        Some(r) if r.status == 200 => Outcome::fail(
-            "api.qbit",
-            S,
-            format!(
-                "port {} answered 200 but not a qBittorrent version; \
-                 another service is on the qBittorrent WebUI port",
-                target.port
-            ),
-            "check port assignments in dashboard Configuration",
-        ),
-        Some(r) => Outcome::warn(
-            "api.qbit",
-            S,
-            format!(
-                "qBittorrent HTTP {} on version probe at {} (auth required?)",
-                r.status,
-                target.probe_authority()
-            ),
-            "enable bypass-auth-for-localhost in qBittorrent Web UI settings",
+        Some(r) => qbit_outcome_inner(
+            target,
+            &at,
+            &HttpProbe::Response(r),
+            &QbitCreds::NotAttempted("no credentials available to this probe"),
+            &|_, _| HttpProbe::Refused,
         ),
     }
 }
@@ -731,18 +1159,10 @@ fn is_qbit_version(body: &str) -> bool {
         && matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Diagnosed qBit row from loopback + entered-host probes. Pure, so
-/// the exact user fixture is a unit test: entered 192.168.100.46:8080
-/// (stale, host now .50), loopback 200 version, entered timeout,
-/// proxy env set with no_proxy covering localhost only -> WARN
-/// stale-IP-healed, never a bare timeout FAIL. Entered also
-/// answering is PASS (healthy; a LAN IP is fragile, not stale).
-/// Down, ban (403), bind/firewall (own LAN IP answers, loopback
-/// refused; or loopback timeout) and proxy hijack (still-ours LAN
-/// IP timing out even bypassing the proxy, proxy env not bypassing
-/// it for curl) are distinct.
+/// Diagnosed qBit row from loopback + entered-host probes, without
+/// a login attempt (auth-required is reachable-but-unverified).
+/// Config-aware code uses [`qbit_diagnosis_outcome_with_login`].
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
 pub fn qbit_diagnosis_outcome(
     target: &QbitTarget,
     loopback: &HttpProbe,
@@ -751,16 +1171,89 @@ pub fn qbit_diagnosis_outcome(
     proxy_env: bool,
     no_proxy_covers_entered: bool,
 ) -> Outcome {
+    qbit_diagnosis_inner(
+        target,
+        loopback,
+        entered,
+        entered_is_own,
+        proxy_env,
+        no_proxy_covers_entered,
+        None,
+        &|_, _, _| HttpProbe::Refused,
+        false,
+    )
+}
+
+/// Diagnosed qBit row from loopback + entered-host probes. Pure
+/// apart from the login closure, so the exact user fixture is a
+/// unit test: entered 192.168.100.46:8080 (stale, host now .50),
+/// loopback 200 version, entered timeout, proxy env set with
+/// no_proxy covering localhost only -> WARN stale-IP-healed, never
+/// a bare timeout FAIL. Entered also answering is PASS (healthy; a
+/// LAN IP is fragile, not stale). Down, ban (403 banned body),
+/// auth-failed (one login, `Fails.`/401), bind/firewall (own LAN
+/// IP answers, loopback refused; or loopback timeout) and proxy
+/// hijack are distinct. `login(host, username, password)` is
+/// invoked at most once, only against the proven primary host:
+/// loopback when this-machine is proven (or the entered IP is
+/// still ours), otherwise the entered host as configured — an
+/// unproven loopback service never receives the credentials.
+#[allow(clippy::too_many_arguments)]
+pub fn qbit_diagnosis_outcome_with_login(
+    target: &QbitTarget,
+    loopback: &HttpProbe,
+    entered: Option<&HttpProbe>,
+    entered_is_own: bool,
+    proxy_env: bool,
+    no_proxy_covers_entered: bool,
+    creds: Option<(&str, &str)>,
+    login: &dyn Fn(&str, &str, &str) -> HttpProbe,
+) -> Outcome {
+    qbit_diagnosis_inner(
+        target,
+        loopback,
+        entered,
+        entered_is_own,
+        proxy_env,
+        no_proxy_covers_entered,
+        creds,
+        login,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+// Four independent evidence flags (own-IP, proxy env, no_proxy
+// coverage, creds known) forwarded by the two public wrappers;
+// bundling them into a struct would only move the lint to
+// struct_excessive_bools (cf. QbitTarget).
+#[allow(clippy::fn_params_excessive_bools)]
+#[allow(clippy::too_many_lines)]
+fn qbit_diagnosis_inner(
+    target: &QbitTarget,
+    loopback: &HttpProbe,
+    entered: Option<&HttpProbe>,
+    entered_is_own: bool,
+    proxy_env: bool,
+    no_proxy_covers_entered: bool,
+    creds: Option<(&str, &str)>,
+    login: &dyn Fn(&str, &str, &str) -> HttpProbe,
+    creds_known: bool,
+) -> Outcome {
     let entered_authority = authority(&target.entered_host, target.port);
     let loopback_authority = authority("127.0.0.1", target.port);
-    match loopback {
-        HttpProbe::Response(r) if r.status == 403 => Outcome::fail(
-            "api.qbit",
-            S,
-            "qBittorrent answered 403 on 127.0.0.1 (IP-banned after failed logins, or auth required)",
-            "restart qBittorrent to clear ban, fix credentials in .env first; logins are not retried",
-        ),
-        HttpProbe::Response(r) if r.status == 200 && is_qbit_version(r.body.trim()) => {
+    let version_ok = |probe: &HttpProbe| {
+        matches!(probe, HttpProbe::Response(r) if r.status == 200 && is_qbit_version(r.body.trim()))
+    };
+    let auth_answer = |probe: &HttpProbe| {
+        matches!(probe, HttpProbe::Response(r) if r.status == 401 || r.status == 403)
+    };
+
+    // Loopback proves qBittorrent identity outright (auth bypassed
+    // or not required from here): stale-vs-healthy entered address
+    // is the only remaining question. No login is spent.
+    if let HttpProbe::Response(r) = loopback {
+        if r.status == 200 && is_qbit_version(r.body.trim()) {
             if !target.entered_private_ip {
                 return Outcome::pass(
                     "api.qbit",
@@ -777,7 +1270,9 @@ pub fn qbit_diagnosis_outcome(
                     "api.qbit",
                     S,
                     format!(
-                        "qBittorrent {} at {entered_authority} (also up on {loopback_authority});                          entered LAN IP is fragile — DHCP can renumber it, a hostname is sturdier",
+                        "qBittorrent {} at {entered_authority} (also up on \
+                         {loopback_authority}); entered LAN IP is fragile — DHCP can \
+                         renumber it, a hostname is sturdier",
                         r.body.trim()
                     ),
                 );
@@ -785,7 +1280,10 @@ pub fn qbit_diagnosis_outcome(
             let entered_note = match entered {
                 Some(HttpProbe::Timeout) if entered_is_own && proxy_env && !no_proxy_covers_entered => {
                     format!(
-                        "{entered_authority} times out even bypassing the proxy (doctor                          probes bypass it; firewall/bind on the LAN interface), and a proxy                          environment variable is set whose no_proxy does not cover {}, so the                          proxy may also hijack curl/browser requests to it",
+                        "{entered_authority} times out even bypassing the proxy (doctor \
+                         probes bypass it; firewall/bind on the LAN interface), and a proxy \
+                         environment variable is set whose no_proxy does not cover {}, so the \
+                         proxy may also hijack curl/browser requests to it",
                         target.entered_host
                     )
                 }
@@ -797,25 +1295,148 @@ pub fn qbit_diagnosis_outcome(
                 }
                 _ => format!("stored LAN address {entered_authority} does not answer"),
             };
-            Outcome::warn(
+            return Outcome::warn(
                 "api.qbit",
                 S,
                 format!(
-                    "qBittorrent {} up on {loopback_authority}; stale LAN IP healed: {entered_note};                      Arr uses host.containers.internal:{}",
+                    "qBittorrent {} up on {loopback_authority}; stale LAN IP healed: \
+                     {entered_note}; Arr uses host.containers.internal:{}",
                     r.body.trim(),
                     target.port
                 ),
                 format!(
-                    "nyams start rewrites QBITTORRENT_EXTERNAL_URL to http://127.0.0.1:{}                      (or set it manually); never store a LAN IP for an own service",
+                    "nyams start rewrites QBITTORRENT_EXTERNAL_URL to http://127.0.0.1:{} \
+                     (or set it manually); never store a LAN IP for an own service",
                     target.port
                 ),
-            )
+            );
         }
+    }
+
+    // Entered proves identity: another machine (healthy as entered;
+    // whatever loopback did is irrelevant) or our own LAN spelling
+    // with loopback dead (bound to the LAN interface only).
+    if let Some(entered_probe @ HttpProbe::Response(r)) = entered {
+        if version_ok(entered_probe) {
+            if entered_is_own {
+                return Outcome::fail(
+                    "api.qbit",
+                    S,
+                    format!(
+                        "qBittorrent reachable at {entered_authority} but not on \
+                         {loopback_authority}: bound to the LAN interface only"
+                    ),
+                    "set the qBittorrent Web UI bind address to * (all interfaces), \
+                     then nyams start",
+                );
+            }
+            return Outcome::pass(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent {} at {entered_authority}; entered LAN IP is fragile \
+                     — DHCP can renumber it, a hostname is sturdier",
+                    r.body.trim()
+                ),
+            );
+        }
+    }
+
+    // Auth/ban answers: classify against the proven primary host,
+    // spending the one login only there.
+    let loopback_auth = auth_answer(loopback);
+    let entered_auth = entered.is_some_and(auth_answer);
+    if loopback_auth && (target.this_machine || entered_is_own || !entered_auth) {
+        // Loopback is primary. Credentials go there only when
+        // this-machine is proven or the entered IP is still ours;
+        // otherwise loopback is an unproven service and the entered
+        // address simply did not answer.
+        let sanctioned = target.this_machine || entered_is_own;
+        let creds = if !creds_known {
+            QbitCreds::NotAttempted("no credentials available to this probe")
+        } else if sanctioned {
+            match creds {
+                Some((user, pass)) => QbitCreds::Configured(user, pass),
+                None => QbitCreds::Missing,
+            }
+        } else {
+            QbitCreds::NotAttempted(
+                "the entered address did not answer and loopback is not proven to \
+                 be the configured qBittorrent, so credentials were not sent to it",
+            )
+        };
+        return qbit_outcome_inner(
+            target,
+            &loopback_authority,
+            loopback,
+            &creds,
+            &|user, pass| login("127.0.0.1", user, pass),
+        );
+    }
+    if entered_auth {
+        let entered_probe = entered.expect("entered_auth implies entered probe");
+        // Our own LAN spelling answers but loopback is dead: bind
+        // is the proven fault; do not burn the login attempt (Arr
+        // still could not reach it via loopback/gateway).
+        if entered_is_own && matches!(loopback, HttpProbe::Refused | HttpProbe::Timeout) {
+            let (status, banned) = match entered_probe {
+                HttpProbe::Response(r) => (r.status, is_qbit_banned_body(&r.body)),
+                _ => (0, false),
+            };
+            let ban_note = if banned {
+                "; this IP is also banned after too many failed logins"
+            } else {
+                ""
+            };
+            return Outcome::fail(
+                "api.qbit",
+                S,
+                format!(
+                    "qBittorrent reachable at {entered_authority} (HTTP {status}, \
+                     auth required{ban_note}) but not on {loopback_authority}: \
+                     bound to the LAN interface only; login not attempted"
+                ),
+                if banned {
+                    "set the qBittorrent Web UI bind address to * (all interfaces), \
+                     restart qBittorrent to clear ban, then nyams start"
+                } else {
+                    "set the qBittorrent Web UI bind address to * (all interfaces), \
+                     then nyams start"
+                },
+            );
+        }
+        let creds = if creds_known {
+            match creds {
+                Some((user, pass)) => QbitCreds::Configured(user, pass),
+                None => QbitCreds::Missing,
+            }
+        } else {
+            QbitCreds::NotAttempted("no credentials available to this probe")
+        };
+        let mut outcome = qbit_outcome_inner(
+            target,
+            &entered_authority,
+            entered_probe,
+            &creds,
+            &|user, pass| login(&target.entered_host, user, pass),
+        );
+        if outcome.status == super::Status::Pass {
+            outcome.detail.push_str(
+                "; entered LAN IP is fragile — DHCP can renumber it, a hostname is sturdier",
+            );
+        }
+        return outcome;
+    }
+
+    // No identity and no auth answer anywhere: down / timeout /
+    // squatter / unparseable, from the loopback evidence.
+    match loopback {
         HttpProbe::Response(r) if r.status == 200 => Outcome::fail(
             "api.qbit",
             S,
             format!(
-                "port {} answered 200 on {loopback_authority} but not a qBittorrent version;                  another service is on the qBittorrent WebUI port",
+                "port {} answered 200 on {loopback_authority} but not a qBittorrent \
+                 version; another service is on the qBittorrent WebUI port",
                 target.port
             ),
             "check port assignments in dashboard Configuration",
@@ -824,69 +1445,53 @@ pub fn qbit_diagnosis_outcome(
             "api.qbit",
             S,
             format!(
-                "qBittorrent HTTP {} on version probe at {loopback_authority} (auth required?)",
+                "something reachable at {loopback_authority} answered HTTP {} on the \
+                 qBittorrent version probe; not a proven qBittorrent API",
                 r.status
             ),
-            "enable bypass-auth-for-localhost in qBittorrent Web UI settings",
+            "check QBITTORRENT_EXTERNAL_URL (host, port, urlBase) in dashboard \
+             Configuration, then nyams start",
         ),
-        HttpProbe::Refused => match entered {
-            // Entered answers and it is not our address: another
-            // machine's qBittorrent, healthy as entered (loopback
-            // refusing is expected — nothing of ours is there).
-            Some(HttpProbe::Response(r))
-                if r.status == 200 && is_qbit_version(r.body.trim()) && !entered_is_own =>
-            {
-                Outcome::pass(
-                    "api.qbit",
-                    S,
-                    format!(
-                        "qBittorrent {} at {entered_authority}; entered LAN IP is fragile                          — DHCP can renumber it, a hostname is sturdier",
-                        r.body.trim()
-                    ),
-                )
-            }
-            Some(HttpProbe::Response(r)) if r.status == 200 && is_qbit_version(r.body.trim()) => {
-                Outcome::fail(
-                    "api.qbit",
-                    S,
-                    format!(
-                        "qBittorrent answers at {entered_authority} but connection refused on                          {loopback_authority}: bound to the LAN interface only"
-                    ),
-                    "set the qBittorrent Web UI bind address to * (all interfaces), then nyams start",
-                )
-            }
-            Some(HttpProbe::Response(r)) if r.status == 403 => Outcome::fail(
-                "api.qbit",
-                S,
-                format!("qBittorrent answered 403 at {entered_authority} (IP-banned or auth required)"),
-                "restart qBittorrent to clear ban, fix credentials in .env first",
+        HttpProbe::Refused => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "qBittorrent not reachable on {loopback_authority} (connection \
+                 refused): qBittorrent is down or its Web UI port is not {}",
+                target.port
             ),
-            _ => Outcome::fail(
-                "api.qbit",
-                S,
-                format!(
-                    "qBittorrent not reachable on {loopback_authority} (connection refused):                      qBittorrent is down or its Web UI port is not {}",
-                    target.port
-                ),
-                format!("start qBittorrent, check Web UI port {}", target.port),
-            ),
-        },
+            format!("start qBittorrent, check Web UI port {}, then nyams start", target.port),
+        ),
         HttpProbe::Timeout => Outcome::fail(
             "api.qbit",
             S,
             format!(
-                "qBittorrent probe times out even on {loopback_authority}: firewall dropping                  loopback, or qBittorrent bound to another interface only"
+                "qBittorrent probe times out even on {loopback_authority} (no \
+                 response): firewall dropping loopback, or qBittorrent bound to \
+                 another interface only"
             ),
             format!(
-                "check `ss -tlnp` shows qBittorrent on *:{}, set Web UI bind to *, check firewall",
+                "check `ss -tlnp` shows qBittorrent on *:{}, set Web UI bind to *, \
+                 check firewall, then nyams start",
                 target.port
             ),
+        ),
+        HttpProbe::Unparseable => Outcome::fail(
+            "api.qbit",
+            S,
+            format!(
+                "something answered on {loopback_authority} but the HTTP response \
+                 was unparseable; not a proven qBittorrent Web UI"
+            ),
+            "check port assignments in dashboard Configuration (another service \
+             may be on the qBittorrent WebUI port)",
         ),
         HttpProbe::Other(detail) => Outcome::fail(
             "api.qbit",
             S,
             format!("qBittorrent probe at {loopback_authority} failed: {detail}"),
-            "nyams start; check qBittorrent is running and the Web UI port in dashboard Configuration",
+            "nyams start; check qBittorrent is running and the Web UI port in \
+             dashboard Configuration",
         ),
     }
 }
@@ -923,6 +1528,15 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
             ),
         )];
     }
+    // Doctor's one login attempt for the whole run lives here (and
+    // only here: wiring probes unauthenticated, so parallel checks
+    // can never double-spend it). It fires only when the version
+    // probe proves auth is required without a ban, against the
+    // proven primary host, with completely-configured credentials.
+    let creds = qbit_credentials(ctx, &target);
+    let creds_ref = creds
+        .as_ref()
+        .map(|(user, pass)| (user.as_str(), pass.as_str()));
     if !target.entered_private_ip {
         let probe = http_probe(
             &target.probe_host,
@@ -931,16 +1545,30 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
             &[],
             ctx.probe_timeout,
         );
-        let resp = match probe {
-            HttpProbe::Response(r) => Some(r),
-            _ => None,
-        };
-        return vec![qbit_outcome_for(resp, &target)];
+        let at = target.probe_authority();
+        return vec![qbit_outcome_with_login(
+            &target,
+            &at,
+            &probe,
+            creds_ref,
+            &|user, pass| {
+                http_post_form(
+                    &target.probe_host,
+                    target.port,
+                    &target.login_path(),
+                    user,
+                    pass,
+                    &target.referer_for(&target.probe_host),
+                    ctx.probe_timeout,
+                )
+            },
+        )];
     }
     // Private-IP candidate: probe loopback and the entered address
     // separately and let the evidence classify stale vs healthy
-    // other-machine vs proxy-hijack vs bind. (probe_host already
-    // encodes the gate for wiring; diagnosis needs both answers.)
+    // other-machine vs proxy-hijack vs bind vs ban/auth. (probe_host
+    // already encodes the gate for wiring; diagnosis needs both
+    // answers, and the login goes only to the proven primary.)
     let loopback = http_probe(
         "127.0.0.1",
         target.port,
@@ -959,13 +1587,25 @@ pub fn qbit(ctx: &Ctx) -> Vec<Outcome> {
         .entered_host
         .parse::<IpAddr>()
         .is_ok_and(ip_is_own);
-    vec![qbit_diagnosis_outcome(
+    vec![qbit_diagnosis_outcome_with_login(
         &target,
         &loopback,
         Some(&entered),
         entered_is_own,
         proxy_env_present(),
         proxy_bypasses_host(&no_proxy_value(), &target.entered_host),
+        creds_ref,
+        &|host, user, pass| {
+            http_post_form(
+                host,
+                target.port,
+                &target.login_path(),
+                user,
+                pass,
+                &target.referer_for(host),
+                ctx.probe_timeout,
+            )
+        },
     )]
 }
 

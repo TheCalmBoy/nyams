@@ -21,16 +21,37 @@
 //!   MEDIA_DIRECTORY and container /data paths per endpoint.
 //! - Prowlarr application writes retry connection-refused validation
 //!   failures with backoff for up to 60s (Arr still coming up).
+//! - qBittorrent credentials are ONE canonical password,
+//!   QBITTORRENT_PASSWORD, in both modes: local user `admin`,
+//!   external user QBITTORRENT_EXTERNAL_USERNAME. The legacy
+//!   QBITTORRENT_EXTERNAL_PASSWORD alias is migrated at config load
+//!   (canonical wins when both differ; alias adopted only when
+//!   canonical is empty) and never read here.
 //! - Local qBittorrent credentials are `admin` / QBITTORRENT_PASSWORD
 //!   (generated distinct from the dashboard password and pre-seeded
 //!   into qBittorrent.conf by `crate::provision`; port 8081). The
 //!   dashboard password is never reused as a service credential, and
 //!   no default password is ever invented.
-//! - qBittorrent login is verified exactly once per `reconcile_all`,
-//!   never per app and never retried: repeated failed logins get the IP
-//!   banned. A ban / failed login is reported and blocks download-client
-//!   writes (saving a client makes Servarr test the login again), while
-//!   mappings, root folders and Prowlarr still reconcile.
+//! - qBittorrent login is verified exactly once per `reconcile_all`
+//!   with the `.env` credentials, never per app and never retried:
+//!   repeated failed logins get the IP banned. The one exception is
+//!   credential reconciliation: when that login is rejected (`Fails.`)
+//!   — not banned, not unreachable — the credentials a local-mode
+//!   Arr app (this machine) already stores for this qBittorrent
+//!   (Sonarr first, then Radarr, then Lidarr; the first usable
+//!   candidate only) get exactly one login attempt. External-mode
+//!   Arr apps are never read for adoption, even when their URL
+//!   spells this machine: which machine an external Arr runs on is
+//!   not proven by its address, and a foreign Arr's stored
+//!   credentials must never be sent to (or adopted for) this
+//!   qBittorrent. If they work they are adopted into `.env` and
+//!   reconcile proceeds; if they fail or ban, everything stops
+//!   there (no second candidate, no brute force). A ban never
+//!   triggers an
+//!   adoption attempt. A ban / failed login blocks download-client
+//!   writes (saving a client makes Servarr test the login again),
+//!   while mappings, root folders and Prowlarr still reconcile.
+//!   Passwords are never logged or shown in `Debug` output.
 //! - Every failure is reported with its real HTTP status and body via
 //!   `ApiError`'s Display; there is no generic error label.
 //! - Nothing here panics: each app runs in its own scoped thread and a
@@ -41,13 +62,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nyams_arr::{
-    build_create_application, build_create_client, healed_external_qbit_url,
+    build_create_application, build_create_client, field_value, healed_external_qbit_url,
     is_private_or_local_ip, is_this_machine, own_interface_ips, plan_application,
     plan_download_client_with_hosts, plan_host_proxy_fix,
     plan_remote_path_mapping_with_hosts, retry_connection_refused,
     translate_container_path_to_host, translate_host_path_to_container, Action, ApiError,
     ArrClient, ArrKind, DesiredApplication, DesiredClient, DesiredMapping, HostProxyPlan,
-    QbitClient, Secret, Transport, UreqTransport,
+    QbitClient, Secret, Transport, UreqTransport, MANAGED_CLIENT_NAME,
 };
 use nyams_compose::DesiredState;
 use nyams_config::Mode;
@@ -381,6 +402,25 @@ struct QbitTarget {
     local: bool,
 }
 
+/// Manual `Debug`: the password must never reach a log line, panic
+/// message or test dump. A derived impl would print it verbatim.
+impl std::fmt::Debug for QbitTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QbitTarget")
+            .field("entered_host", &self.entered_host)
+            .field("port", &self.port)
+            .field("use_ssl", &self.use_ssl)
+            .field("url_base", &self.url_base)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("this_machine", &self.this_machine)
+            .field("verify_base", &self.verify_base)
+            .field("mapping", &self.mapping)
+            .field("local", &self.local)
+            .finish()
+    }
+}
+
 /// Base URL nyams itself verifies the qBittorrent login against.
 /// Only an evidence-proven this-machine external qBit (see
 /// [`external_qbit_this_machine`]) is verified via loopback;
@@ -521,7 +561,7 @@ fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> 
                 use_ssl,
                 url_base: parsed.url_base,
                 username: c.qbittorrent_external_username.clone(),
-                password: c.qbittorrent_external_password.clone(),
+                password: c.qbittorrent_password.clone(),
                 mapping,
                 local: false,
             })
@@ -530,6 +570,7 @@ fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> 
 }
 
 /// Whether download-client writes may proceed after the login check.
+#[derive(Debug, PartialEq, Eq)]
 enum QbitGate {
     Proceed,
     /// Definitive credential problem: writing the client would make
@@ -537,34 +578,486 @@ enum QbitGate {
     BlockClientWrites(String),
 }
 
-/// Verify the qBittorrent login exactly once. Returns the report line
-/// and the gate for download-client writes. Never retries: one attempt
-/// is the whole point (failed logins ban the IP).
-fn verify_qbit_once(target: &Result<QbitTarget, String>, t: &Arc<dyn Transport>) -> (String, QbitGate) {
+/// `.env` keys holding the credentials `qbit_target` actually uses.
+/// There is no `QBITTORRENT_USERNAME` setting: the local container's
+/// WebUI user is `admin` (seeded by `crate::provision`), and an
+/// external qBittorrent's username is `QBITTORRENT_EXTERNAL_USERNAME`.
+/// The password is the one canonical `QBITTORRENT_PASSWORD` in both
+/// modes (legacy `QBITTORRENT_EXTERNAL_PASSWORD` alias migrated at
+/// config load), so adoption writes exactly that key. Writing an
+/// invented key instead would leave the next start reading the same
+/// wrong credentials and burning another failed login.
+fn qbit_env_keys(local: bool) -> &'static str {
+    if local {
+        "QBITTORRENT_PASSWORD"
+    } else {
+        "QBITTORRENT_EXTERNAL_USERNAME / QBITTORRENT_PASSWORD"
+    }
+}
+
+/// Exact ban recovery, per where qBittorrent actually runs. A ban is
+/// cleared by restarting qBittorrent; nyams can only do that for the
+/// local container.
+fn qbit_ban_restart_hint(local: bool) -> &'static str {
+    if local {
+        "restart qBittorrent to clear the ban: run `nyams restart qbittorrent`, \
+         then `nyams start`"
+    } else {
+        "restart qBittorrent on the machine it runs on to clear the ban, \
+         then run `nyams start` again"
+    }
+}
+
+/// Credentials an Arr app already stores for this qBittorrent,
+/// candidate for adoption into `.env`. The password lives in a
+/// `Secret` (redacted `Debug`, wiped on drop) and is never put in a
+/// report line.
+struct AdoptCandidate {
+    source: ArrKind,
+    username: String,
+    password: Secret,
+}
+
+impl std::fmt::Debug for AdoptCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdoptCandidate")
+            .field("source", &self.source)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// How strongly a stored download client's host/port identify it as
+/// *this* qBittorrent (lower is stronger), or `None` when it points
+/// somewhere else — adopting another instance's credentials would
+/// send them to the wrong server and burn a login towards a ban.
+/// Mirrors the planner's adoption evidence: exact entered host, then
+/// proven this-machine spellings, then a private-IP host only with a
+/// matching port (the stale-DHCP-address legacy client). The port
+/// must be present and equal the target's: a different (or missing)
+/// port is a different instance, full stop.
+fn stored_client_tier(
+    host: &str,
+    port: Option<u16>,
+    target: &QbitTarget,
+    own_hosts: &[String],
+) -> Option<u8> {
+    if port != Some(target.port) {
+        return None;
+    }
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let entered = target
+        .entered_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.eq_ignore_ascii_case(entered) {
+        return Some(0);
+    }
+    if !target.this_machine {
+        // Another machine's qBittorrent: only a client pointing at
+        // the entered host itself stores its credentials.
+        return None;
+    }
+    if is_this_machine(host)
+        || own_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+        || (target.local && host.eq_ignore_ascii_case("qbittorrent"))
+    {
+        return Some(1);
+    }
+    // Port already proven equal above: the stale-DHCP spelling.
+    if is_private_or_local_ip(host) {
+        return Some(2);
+    }
+    None
+}
+
+/// Pick the adoptable stored credentials from one local Arr app's
+/// download clients, or the reason there are none. Pure: no login is
+/// attempted here. A candidate must point at this qBittorrent (see
+/// [`stored_client_tier`]) with the same `useSsl`/`urlBase` — same
+/// host:port behind a different scheme or reverse-proxy path is a
+/// different instance — carry a non-empty username/password
+/// (a masked `********` password is not a credential), and differ
+/// from the `.env` pair — retrying the pair qBittorrent just rejected
+/// only counts towards a ban. Among candidates the strongest host
+/// evidence wins; a foreign (user-created) client beats the nyams
+/// managed one at equal evidence, because the managed client was
+/// written from `.env` and is the likelier copy of the wrong pair.
+fn stored_qbit_candidate(
+    source: ArrKind,
+    clients: &[serde_json::Map<String, serde_json::Value>],
+    target: &QbitTarget,
+    own_hosts: &[String],
+) -> Result<AdoptCandidate, &'static str> {
+    fn field_str<'a>(
+        obj: &'a serde_json::Map<String, serde_json::Value>,
+        name: &str,
+    ) -> &'a str {
+        field_value(obj, name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    }
+    let mut ranked: Vec<(u8, u8, usize, AdoptCandidate)> = Vec::new();
+    let (mut saw_qbit, mut saw_host_match, mut saw_identical, mut saw_incomplete) =
+        (false, false, false, false);
+    for (index, client) in clients.iter().enumerate() {
+        if client.get("implementation").and_then(serde_json::Value::as_str)
+            != Some("QBittorrent")
+        {
+            continue;
+        }
+        saw_qbit = true;
+        let port = match field_value(client, "port") {
+            Some(serde_json::Value::Number(n)) => {
+                n.as_u64().and_then(|p| u16::try_from(p).ok())
+            }
+            Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+            _ => None,
+        };
+        let Some(tier) = stored_client_tier(field_str(client, "host"), port, target, own_hosts)
+        else {
+            continue;
+        };
+        // Same host:port, different scheme or urlBase: a different
+        // qBittorrent (e.g. another instance behind a reverse-proxy
+        // path). Absent fields take the Servarr defaults
+        // (http, no base); a present field of the wrong type is
+        // not evidence of identity and fails closed.
+        let use_ssl = match field_value(client, "useSsl") {
+            None => Some(false),
+            Some(serde_json::Value::Bool(b)) => Some(*b),
+            Some(_) => None,
+        };
+        let url_base = match field_value(client, "urlBase") {
+            None => Some(""),
+            Some(serde_json::Value::String(s)) => Some(s.trim().trim_matches('/')),
+            Some(_) => None,
+        };
+        if use_ssl != Some(target.use_ssl)
+            || url_base != Some(target.url_base.trim().trim_matches('/'))
+        {
+            continue;
+        }
+        saw_host_match = true;
+        let username = field_str(client, "username").trim().to_string();
+        let password = field_str(client, "password");
+        if username.is_empty()
+            || password.is_empty()
+            || password.chars().all(|c| c == '*')
+        {
+            saw_incomplete = true;
+            continue;
+        }
+        if username == target.username && password == target.password {
+            saw_identical = true;
+            continue;
+        }
+        let managed = client.get("name").and_then(serde_json::Value::as_str)
+            == Some(MANAGED_CLIENT_NAME);
+        ranked.push((
+            tier,
+            u8::from(managed),
+            index,
+            AdoptCandidate {
+                source,
+                username,
+                password: Secret::new(password.to_string()),
+            },
+        ));
+    }
+    ranked.sort_by_key(|a| (a.0, a.1, a.2));
+    if let Some((_, _, _, candidate)) = ranked.into_iter().next() {
+        return Ok(candidate);
+    }
+    Err(if !saw_qbit {
+        "no qBittorrent download client stored"
+    } else if !saw_host_match {
+        "no stored qBittorrent client points at this qBittorrent (host/port/useSsl/urlBase)"
+    } else if saw_identical && !saw_incomplete {
+        "stored credentials are identical to .env, so they were not retried"
+    } else {
+        "stored qBittorrent credentials are empty or masked"
+    })
+}
+
+/// First adoptable stored credentials, Sonarr then Radarr then
+/// Lidarr (the order `arr_specs` lists them). Local-mode Arr apps
+/// only: an external-mode Arr may run on another machine (its URL
+/// spelling this machine proves nothing — it can be a forwarded or
+/// stale address), and its stored download-client credentials
+/// belong to whatever qBittorrent that machine uses. Sending them
+/// to this qBittorrent, or adopting them into `.env`, would leak a
+/// foreign credential to the wrong server and burn a login towards
+/// a ban, so external-mode apps are skipped without even being
+/// read. Read-only Arr calls; the caller makes the single
+/// qBittorrent login attempt with the returned candidate and never
+/// asks for a second one. Each app gets the normal readiness wait
+/// — on the `start` path the Arr apps may still be coming up, and
+/// declaring Sonarr "absent" because it needed three more seconds
+/// would adopt from the wrong app or not at all.
+/// Disabled/external/unconfigured/unreachable apps are noted and
+/// the next app is tried; the notes become the report when no app
+/// yields a candidate.
+fn fetch_adopt_candidate(
+    app: &App,
+    target: &QbitTarget,
+    t: &Arc<dyn Transport>,
+) -> Result<AdoptCandidate, String> {
+    let mut notes: Vec<String> = Vec::new();
+    for (kind, service, enabled, mode, external_url, external_key, local_key, lk, eu, ek) in
+        arr_specs(app)
+    {
+        if !enabled {
+            notes.push(format!("{} disabled", kind.name()));
+            continue;
+        }
+        if mode != Mode::Local {
+            // Never even read: see the doc comment. The gate is the
+            // mode, not the URL — an external Arr entered by a
+            // this-machine address is still not proven to run here.
+            notes.push(format!(
+                "{} external, not read for credential adoption \
+                 (only local Arr apps on this machine are)",
+                kind.name()
+            ));
+            continue;
+        }
+        let ep = match arr_endpoint(
+            kind, service, mode, external_url, external_key, local_key, lk, eu, ek,
+        ) {
+            Ok(ep) => ep,
+            Err(reason) => {
+                notes.push(format!("{}: {reason}", kind.name()));
+                continue;
+            }
+        };
+        let client = ep.client(t);
+        if let Err(e) = client.wait_ready(WAIT_READY) {
+            notes.push(format!("{} not ready: {e}", kind.name()));
+            continue;
+        }
+        let clients = match client.download_clients() {
+            Ok(v) => v,
+            Err(e) => {
+                notes.push(format!(
+                    "{} download clients could not be read: {e}",
+                    kind.name()
+                ));
+                continue;
+            }
+        };
+        match stored_qbit_candidate(kind, &clients, target, &own_hosts()) {
+            Ok(candidate) => return Ok(candidate),
+            Err(reason) => notes.push(format!("{}: {reason}", kind.name())),
+        }
+    }
+    Err(notes.join("; "))
+}
+
+/// Persist proven adopted credentials to `.env` through the existing
+/// `Config::save` (atomic same-dir temp + rename, 0600,
+/// symlink-refusing) and into the in-memory config, so later saves in
+/// this run (the stale-LAN-IP heal) cannot write the old pair back.
+/// The in-memory update happens even when the save fails: the
+/// credentials are proven for this run either way.
+fn persist_adopted_credentials(
+    app: &mut App,
+    local: bool,
+    candidate: &AdoptCandidate,
+) -> Result<(), String> {
+    if local {
+        // Local WebUI user is `admin`; only the canonical password
+        // has a key.
+        app.cfg.qbittorrent_password = candidate.password.expose().to_string();
+    } else {
+        app.cfg.qbittorrent_external_username = candidate.username.clone();
+        // One canonical password field, both modes: adoption writes
+        // QBITTORRENT_PASSWORD only; Config::save renders no legacy
+        // QBITTORRENT_EXTERNAL_PASSWORD duplicate.
+        app.cfg.qbittorrent_password = candidate.password.expose().to_string();
+    }
+    app.cfg
+        .save(&app.env_path)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Why adoption is being tried: the `.env` pair was rejected
+/// (`Fails.`), or `.env` holds no pair to try at all (adoption then
+/// costs the only login attempt instead of a second one).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvLogin {
+    Rejected,
+    NotSet,
+}
+
+/// Credential reconciliation after the `.env` login was rejected (or
+/// no `.env` pair exists): fetch the first stored candidate and make
+/// exactly one login attempt with it. Success adopts it into `.env`
+/// and the target and lets reconcile proceed; any failure stops —
+/// no second candidate from another app, no retry, ever (failed
+/// logins ban the IP). Download-client writes stay blocked on every
+/// failure path: the `.env` pair is known-bad or unknown, and
+/// writing it would stomp the Arr-stored pair and make Servarr
+/// re-test it.
+fn adopt_stored_credentials(
+    app: &mut App,
+    target: &mut QbitTarget,
+    t: &Arc<dyn Transport>,
+    env_login: EnvLogin,
+) -> (String, QbitGate) {
+    let env_state = match env_login {
+        EnvLogin::Rejected => ".env credentials rejected",
+        EnvLogin::NotSet => ".env credentials not set",
+    };
+    let candidate = match fetch_adopt_candidate(app, target, t) {
+        Ok(candidate) => candidate,
+        Err(notes) => {
+            // Preserve the pre-adoption verdicts when there is
+            // nothing to adopt: external auth may be bypassed
+            // (proceed unverified), a local password is never
+            // overwritten with an empty one (block).
+            return match (env_login, target.local) {
+                (EnvLogin::NotSet, false) => (
+                    format!(
+                        "qBittorrent: login not verified (external username/password \
+                         not both set); no stored credentials to adopt ({notes})"
+                    ),
+                    QbitGate::Proceed,
+                ),
+                (EnvLogin::NotSet, true) => (
+                    format!(
+                        "qBittorrent: login not verified (QBITTORRENT_PASSWORD is not \
+                         set; no default password is tried); no stored credentials \
+                         to adopt ({notes})"
+                    ),
+                    QbitGate::BlockClientWrites(
+                        "QBITTORRENT_PASSWORD is not set, so the local qBittorrent \
+                         password is unknown and will not be overwritten with an \
+                         empty one"
+                            .to_string(),
+                    ),
+                ),
+                (EnvLogin::Rejected, _) => (
+                    format!(
+                        "qBittorrent: {env_state} (Fails.); no stored credentials to \
+                         adopt ({notes}); fix {} in .env to match qBittorrent, then \
+                         run `nyams start` again (no further login attempted, to \
+                         avoid an IP ban)",
+                        qbit_env_keys(target.local)
+                    ),
+                    QbitGate::BlockClientWrites(
+                        "qBittorrent login check failed (credentials rejected); \
+                         download client left untouched so Servarr does not re-test \
+                         the same credentials"
+                            .to_string(),
+                    ),
+                ),
+            };
+        }
+    };
+
+    let source = candidate.source.name();
+    let client = QbitClient::new(t.clone(), &target.verify_base);
+    match client.verify_login(&candidate.username, &candidate.password) {
+        Ok(_cookie) => {
+            let saved = persist_adopted_credentials(app, target.local, &candidate);
+            target.username = candidate.username.clone();
+            target.password = candidate.password.expose().to_string();
+            let mut line = format!(
+                "qBittorrent: {env_state}; adopted the credentials stored in {source} \
+                 (one login attempt, verified at {})",
+                target.verify_base
+            );
+            match saved {
+                Ok(()) => line.push_str(&format!(
+                    "; updated {} in .env",
+                    qbit_env_keys(target.local)
+                )),
+                Err(e) => line.push_str(&format!(
+                    "; updating {} in .env failed: {e} (adopted credentials used \
+                     for this run only; fix .env, then run `nyams start` again)",
+                    qbit_env_keys(target.local)
+                )),
+            }
+            if target.local && candidate.username != LOCAL_QBIT_USER {
+                line.push_str(
+                    "; note: the adopted username is not `admin` and local \
+                     qBittorrent has no username setting in .env, so only the \
+                     password was saved — set the qBittorrent WebUI username \
+                     back to `admin` to stop re-adopting on every start",
+                );
+            }
+            (line, QbitGate::Proceed)
+        }
+        Err(ApiError::Banned) => (
+            format!(
+                "qBittorrent: {env_state}; the one adoption attempt with the \
+                 credentials stored in {source} hit an IP ban (HTTP 403); no \
+                 further logins attempted; {}",
+                qbit_ban_restart_hint(target.local)
+            ),
+            QbitGate::BlockClientWrites(
+                "qBittorrent has banned this IP; download client left untouched \
+                 so Servarr does not deepen the ban"
+                    .to_string(),
+            ),
+        ),
+        Err(ApiError::LoginFailed) => (
+            format!(
+                "qBittorrent: {env_state} and the credentials stored in {source} \
+                 were also rejected (one adoption attempt; no further logins \
+                 attempted, to avoid an IP ban); fix {} in .env and the {source} \
+                 download client to match qBittorrent, then run `nyams start` again",
+                qbit_env_keys(target.local)
+            ),
+            QbitGate::BlockClientWrites(
+                "qBittorrent login check failed (credentials rejected); download \
+                 client left untouched so Servarr does not re-test the same \
+                 credentials"
+                    .to_string(),
+            ),
+        ),
+        Err(e) => (
+            format!(
+                "qBittorrent: {env_state}; the one adoption attempt with the \
+                 credentials stored in {source} failed ({e}); no further logins \
+                 attempted"
+            ),
+            QbitGate::BlockClientWrites(format!(
+                "qBittorrent credentials are unproven ({e}); download client left \
+                 untouched so the stored credentials are not overwritten"
+            )),
+        ),
+    }
+}
+
+/// Verify the qBittorrent login: exactly one attempt with the `.env`
+/// credentials, plus — only when that attempt is rejected with
+/// `Fails.`, or `.env` holds no credentials to attempt — exactly one
+/// adoption attempt with Arr-stored credentials (see
+/// [`adopt_stored_credentials`]). A ban or an unreachable qBittorrent
+/// never triggers adoption: a ban must not be deepened, and
+/// unreachable proves nothing about the credentials. Returns the
+/// report line and the gate for download-client writes; on adoption
+/// success the target (and `.env`) carry the adopted pair, so the
+/// reconcile that follows writes the proven credentials.
+fn verify_qbit_with_adoption(
+    app: &mut App,
+    target: &mut Result<QbitTarget, String>,
+    t: &Arc<dyn Transport>,
+) -> (String, QbitGate) {
     let target = match target {
         Ok(target) => target,
         Err(reason) => return (format!("qBittorrent: skipped ({reason})"), QbitGate::Proceed),
     };
-    if target.local && target.password.is_empty() {
-        return (
-            "qBittorrent: login not verified (QBITTORRENT_PASSWORD is not set; \
-             no default password is tried)"
-                .to_string(),
-            QbitGate::BlockClientWrites(
-                "QBITTORRENT_PASSWORD is not set, so the local qBittorrent password \
-                 is unknown and will not be overwritten with an empty one"
-                    .to_string(),
-            ),
-        );
-    }
     if target.username.is_empty() || target.password.is_empty() {
-        // External qBit may legitimately have auth bypassed; an empty
-        // login attempt would only count towards an IP ban.
-        return (
-            "qBittorrent: login not verified (external username/password not both set)"
-                .to_string(),
-            QbitGate::Proceed,
-        );
+        // No `.env` pair to attempt (an empty login would only count
+        // towards a ban; external auth may also be bypassed). Stored
+        // Arr credentials, if any, get the single attempt instead.
+        return adopt_stored_credentials(app, target, t, EnvLogin::NotSet);
     }
     let client = QbitClient::new(t.clone(), &target.verify_base);
     match client.verify_login(&target.username, &Secret::new(target.password.clone())) {
@@ -575,15 +1068,25 @@ fn verify_qbit_once(target: &Result<QbitTarget, String>, t: &Arc<dyn Transport>)
             ),
             QbitGate::Proceed,
         ),
-        Err(e @ (ApiError::Banned | ApiError::LoginFailed)) => (
-            format!("qBittorrent: {e}"),
-            QbitGate::BlockClientWrites(format!(
-                "qBittorrent login check failed ({e}); download client left untouched \
-                 so Servarr does not re-test the same credentials"
-            )),
+        Err(ApiError::LoginFailed) => {
+            adopt_stored_credentials(app, target, t, EnvLogin::Rejected)
+        }
+        Err(ApiError::Banned) => (
+            format!(
+                "qBittorrent: IP banned after failed logins (HTTP 403) at {}; no \
+                 credential adoption attempted; {}",
+                target.verify_base,
+                qbit_ban_restart_hint(target.local)
+            ),
+            QbitGate::BlockClientWrites(
+                "qBittorrent has banned this IP; download client left untouched \
+                 so Servarr does not deepen the ban"
+                    .to_string(),
+            ),
         ),
         // Unreachable / HTTP error from here does not prove the Arr
-        // container cannot reach qBittorrent; still reconcile.
+        // container cannot reach qBittorrent, and proves nothing
+        // about the credentials; still reconcile, never adopt.
         Err(e) => (
             format!(
                 "qBittorrent: login check failed ({e}); continuing, the Arr apps may still reach it"
@@ -1295,6 +1798,13 @@ pub fn report_has_core_failure(report: &str) -> bool {
             || l.contains(" skipped:")
             || l.contains("skipped (")
             || l.contains("login not verified (qbittorrent_password")
+            // Credential-reconciliation dead ends. A successful
+            // adoption line ("adopted the credentials stored in
+            // Sonarr ... updated ... in .env") contains none of
+            // these, so a healed start still exits 0.
+            || l.contains("ip ban")
+            || l.contains("were also rejected")
+            || l.contains("no stored credentials to adopt")
     })
 }
 
@@ -1310,7 +1820,9 @@ fn clone_app(app: &App) -> App {
 }
 
 /// Reconcile everything: provision secrets, qBittorrent login check
-/// (exactly once), then Sonarr/Radarr/Lidarr/Prowlarr in parallel.
+/// (one `.env` attempt, plus at most one Arr-stored adoption attempt
+/// when that is rejected), then Sonarr/Radarr/Lidarr/Prowlarr in
+/// parallel.
 /// Returns one line per app (plus provisioning/qBittorrent lines);
 /// never panics and never fails wholesale — a dead app is its own
 /// line, the others still reconcile.
@@ -1319,17 +1831,17 @@ pub fn reconcile_all(app: &App) -> String {
     // (sync-prowlarr, dashboard actions): generate/adopt local
     // service secrets before reading any API key/password. On the
     // start path this is a no-op (already provisioned pre-up).
-    let (provisioned_app, provision_notes) = match crate::provision::provision(app) {
+    let (mut provisioned_app, provision_notes) = match crate::provision::provision(app) {
         Ok(v) => v,
         Err(e) => (clone_app(app), vec![format!("Provisioning failed: {e}")]),
     };
-    let app = &provisioned_app;
     let t = transport();
-    let (desired, desired_warning) = match catch_unwind(AssertUnwindSafe(|| desired_state(app))) {
-        Ok(v) => v,
-        Err(_) => {
+    let (desired, desired_warning) =
+        match catch_unwind(AssertUnwindSafe(|| desired_state(&provisioned_app))) {
+            Ok(v) => v,
+            Err(_) => {
             let (tv_root, movies_root, music_root, torrent_save_root) =
-                detect_layout(&app.cfg.media_directory).paths();
+                detect_layout(&provisioned_app.cfg.media_directory).paths();
             (
                 DesiredState {
                     tv_root,
@@ -1340,20 +1852,31 @@ pub fn reconcile_all(app: &App) -> String {
                     services: Vec::new(),
                     lan_exposed: Vec::new(),
                 },
-                Some("internal error deriving desired state; using detected layout paths".to_string()),
-            )
-        }
-    };
-    let qbit = qbit_target(app, &desired);
+                    Some(
+                        "internal error deriving desired state; using detected layout paths"
+                            .to_string(),
+                    ),
+                )
+            }
+        };
+    let mut qbit = qbit_target(&provisioned_app, &desired);
     // Missing layout dirs under the /data mount, before root folders
     // are validated by the Arr apps. Never moves existing media.
-    let layout_line = match catch_unwind(AssertUnwindSafe(|| ensure_layout_dirs(app, &desired))) {
+    let layout_line = match catch_unwind(AssertUnwindSafe(|| {
+        ensure_layout_dirs(&provisioned_app, &desired)
+    })) {
         Ok(line) => line,
         Err(_) => Some("Layout: internal error creating layout directories".to_string()),
     };
 
-    // Exactly one login attempt, before any download-client writes.
-    let (qbit_line, gate) = match catch_unwind(AssertUnwindSafe(|| verify_qbit_once(&qbit, &t))) {
+    // One `.env` login attempt (plus at most one Arr-stored adoption
+    // attempt when it is rejected), before any download-client
+    // writes. Mutable app/target: a proven adoption updates both, so
+    // the reconcile below and any later `.env` save in this run use
+    // the adopted pair instead of writing the rejected one back.
+    let (qbit_line, gate) = match catch_unwind(AssertUnwindSafe(|| {
+        verify_qbit_with_adoption(&mut provisioned_app, &mut qbit, &t)
+    })) {
         Ok(v) => v,
         Err(_) => (
             "qBittorrent: internal error during login check (not retried)".to_string(),
@@ -1364,14 +1887,18 @@ pub fn reconcile_all(app: &App) -> String {
         ),
     };
 
+    let app = &provisioned_app;
     // Auto-heal stale own-LAN-IP external qBit URL in .env once the
-    // evidence gate proved this machine and loopback login verified.
+    // evidence gate proved this machine and the loopback login
+    // verified (directly, or via adopted Arr-stored credentials).
     // External mode only: a dormant external URL in local mode is
     // the user's saved config, not ours to rewrite. An entered
     // address that answered (another machine) is never healed.
     let heal_env = matches!(&qbit, Ok(t) if heal_env_allowed(
         app.cfg.qbittorrent_mode, t.this_machine, t.local));
-    let qbit_line = if heal_env && qbit_line.contains("login verified") {
+    let login_proven = qbit_line.contains("login verified")
+        || qbit_line.contains("adopted the credentials stored in");
+    let qbit_line = if heal_env && login_proven {
         match healed_external_qbit_url(&app.cfg.qbittorrent_external_url, true) {
             Some(healed) => {
                 let mut cfg = app.cfg.clone();
@@ -1491,6 +2018,20 @@ mod tests {
         assert!(report_has_core_failure("Radarr: download client failed: HTTP 401"));
         assert!(report_has_core_failure(
             "qBittorrent: login not verified (QBITTORRENT_PASSWORD is not set)"
+        ));
+        // Credential reconciliation: healed adoption is success,
+        // ban / also-rejected / nothing-to-adopt are failures.
+        assert!(!report_has_core_failure(
+            "qBittorrent: .env credentials rejected; adopted the credentials stored in Sonarr (one login attempt, verified at http://127.0.0.1:8080); updated QBITTORRENT_EXTERNAL_USERNAME / QBITTORRENT_PASSWORD in .env"
+        ));
+        assert!(report_has_core_failure(
+            "qBittorrent: IP banned after failed logins (HTTP 403) at http://127.0.0.1:8080; no credential adoption attempted; restart qBittorrent on the machine it runs on to clear the ban, then run `nyams start` again"
+        ));
+        assert!(report_has_core_failure(
+            "qBittorrent: .env credentials rejected and the credentials stored in Sonarr were also rejected (one adoption attempt; no further logins attempted, to avoid an IP ban)"
+        ));
+        assert!(report_has_core_failure(
+            "qBittorrent: .env credentials rejected (Fails.); no stored credentials to adopt (Sonarr: no qBittorrent download client stored)"
         ));
     }
 
@@ -1679,4 +2220,896 @@ mod tests {
         let parsed = parse_url("http://192.168.100.46:9696").unwrap();
         assert_eq!(rewrite_url_host(&parsed, "127.0.0.1"), "http://127.0.0.1:9696");
     }
+
+    // ------------------------------------------------ credential adoption
+
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// Scripted Transport: qBittorrent login accepts exactly one
+    /// username/password pair (everything else is `Fails.`, or 403
+    /// from a chosen attempt), Arr system/status + downloadclient
+    /// answer per port substring. Every request is recorded so tests
+    /// can count login attempts — the ban-avoidance contract.
+    struct MockTransport {
+        requests: Mutex<Vec<(String, String, String)>>,
+        accept: (String, String),
+        ban_from_attempt: Option<usize>,
+        qbit_unreachable: bool,
+        /// (URL substring, downloadclient JSON body)
+        clients: Vec<(&'static str, String)>,
+        /// URL substrings whose Arr answers 401 (bad API key).
+        auth_down: Vec<&'static str>,
+    }
+
+    impl MockTransport {
+        fn new(accept_user: &str, accept_pass: &str) -> Self {
+            MockTransport {
+                requests: Mutex::new(Vec::new()),
+                accept: (accept_user.to_string(), accept_pass.to_string()),
+                ban_from_attempt: None,
+                qbit_unreachable: false,
+                clients: Vec::new(),
+                auth_down: Vec::new(),
+            }
+        }
+        fn with_clients(mut self, clients: Vec<(&'static str, String)>) -> Self {
+            self.clients = clients;
+            self
+        }
+        fn login_attempts(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, url, _)| url.contains("/api/v2/auth/login"))
+                .count()
+        }
+        fn requested(&self, needle: &str) -> bool {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, url, _)| url.contains(needle))
+        }
+    }
+
+    impl Transport for MockTransport {
+        fn request(
+            &self,
+            service: &'static str,
+            method: &str,
+            url: &str,
+            _headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _timeout: Duration,
+        ) -> Result<nyams_arr::Response, ApiError> {
+            let body = String::from_utf8_lossy(body.unwrap_or(&[])).to_string();
+            let attempt = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push((method.to_string(), url.to_string(), body.clone()));
+                requests
+                    .iter()
+                    .filter(|(_, u, _)| u.contains("/api/v2/auth/login"))
+                    .count()
+            };
+            let resp = |status: u16, text: &str| nyams_arr::Response {
+                status,
+                headers: vec![("Set-Cookie".to_string(), "SID=abc; HttpOnly".to_string())],
+                body: text.as_bytes().to_vec(),
+            };
+            if url.contains("/api/v2/auth/login") {
+                if self.qbit_unreachable {
+                    return Err(ApiError::Unreachable {
+                        service: "qBittorrent",
+                        url: url.to_string(),
+                        source: "connection refused".to_string(),
+                    });
+                }
+                if self.ban_from_attempt.is_some_and(|from| attempt >= from) {
+                    return Ok(resp(403, "Your IP address has been banned"));
+                }
+                // Test credentials are form-encode-safe by construction.
+                let want = format!("username={}&password={}", self.accept.0, self.accept.1);
+                return Ok(if body == want {
+                    resp(200, "Ok.")
+                } else {
+                    resp(200, "Fails.")
+                });
+            }
+            if self.auth_down.iter().any(|needle| url.contains(needle)) {
+                return Ok(resp(401, "{}"));
+            }
+            if url.contains("/system/status") {
+                return Ok(resp(200, "{}"));
+            }
+            if url.contains("/downloadclient") {
+                for (needle, json) in &self.clients {
+                    if url.contains(needle) {
+                        return Ok(resp(200, json));
+                    }
+                }
+                return Ok(resp(200, "[]"));
+            }
+            let _ = service;
+            Ok(resp(404, "{}"))
+        }
+    }
+
+    fn client_json(name: &str, host: &str, port: u16, user: &str, pass: &str) -> String {
+        serde_json::json!({
+            "id": 7, "name": name, "enable": true, "implementation": "QBittorrent",
+            "fields": [
+                {"name": "host", "value": host},
+                {"name": "port", "value": port},
+                {"name": "useSsl", "value": false},
+                {"name": "urlBase", "value": ""},
+                {"name": "username", "value": user},
+                {"name": "password", "value": pass},
+            ]
+        })
+        .to_string()
+    }
+
+    fn clients_json(clients: &[String]) -> String {
+        format!("[{}]", clients.join(","))
+    }
+
+    /// App in the user's shape: external qBittorrent, duplicate
+    /// identical passwords in both fields, all three Arr apps on.
+    fn adopt_app(tag: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "nyams-adopt-test-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = nyams_config::DefaultsCtx {
+            home: dir.clone(),
+            uid: 1000,
+            gid: 1000,
+            tz: "UTC".into(),
+        };
+        let mut cfg = nyams_config::Config::defaults(&ctx);
+        cfg.media_directory = dir.join("media");
+        cfg.install_directory = dir.clone();
+        cfg.sonarr_enabled = true;
+        cfg.radarr_enabled = true;
+        cfg.lidarr_enabled = true;
+        cfg.sonarr_api_key = "sonarr-key".into();
+        cfg.radarr_api_key = "radarr-key".into();
+        cfg.lidarr_api_key = "lidarr-key".into();
+        cfg.qbittorrent_mode = Mode::External;
+        cfg.qbittorrent_external_url = "http://192.168.100.46:8080".into();
+        cfg.qbittorrent_external_username = "wrong-user".into();
+        cfg.qbittorrent_password = "wrong-pass".into();
+        let app = App {
+            env_path: dir.join(".env"),
+            podman: nyams_podman::Podman::new(dir.clone())
+                .with_binary("/nonexistent/podman-nyams-test"),
+            cfg,
+            install_dir: dir.clone(),
+        };
+        (app, dir)
+    }
+
+    /// External this-machine target matching `adopt_app` (stale LAN
+    /// IP entered, verification via loopback).
+    fn external_target() -> QbitTarget {
+        QbitTarget {
+            entered_host: "192.168.100.46".into(),
+            port: 8080,
+            use_ssl: false,
+            url_base: String::new(),
+            username: "wrong-user".into(),
+            password: "wrong-pass".into(),
+            this_machine: true,
+            verify_base: "http://127.0.0.1:8080".into(),
+            mapping: Err("no mapping in test".into()),
+            local: false,
+        }
+    }
+
+    fn local_target() -> QbitTarget {
+        QbitTarget {
+            entered_host: "127.0.0.1".into(),
+            port: LOCAL_QBIT_PORT,
+            use_ssl: false,
+            url_base: String::new(),
+            username: LOCAL_QBIT_USER.into(),
+            password: "wrong-pass".into(),
+            this_machine: true,
+            verify_base: format!("http://127.0.0.1:{LOCAL_QBIT_PORT}"),
+            mapping: Ok(("/data/downloads".into(), "/data/downloads".into())),
+            local: true,
+        }
+    }
+
+    #[test]
+    fn user_scenario_adopts_sonarr_stored_credentials() {
+        // .env pair rejected; Sonarr holds a managed client with the
+        // same wrong pair (written by nyams from .env) plus the
+        // user's legacy client with the working pair. Radarr also
+        // has a candidate and must never even be read: Sonarr first,
+        // one candidate, one adoption attempt.
+        let (mut app, dir) = adopt_app("user");
+        let mock = Arc::new(
+            MockTransport::new("stored-user", "stored-pass-xyz").with_clients(vec![
+                (
+                    "127.0.0.1:8989",
+                    clients_json(&[
+                        client_json(
+                            MANAGED_CLIENT_NAME,
+                            "host.containers.internal",
+                            8080,
+                            "wrong-user",
+                            "wrong-pass",
+                        ),
+                        client_json(
+                            "My qBit",
+                            "192.168.100.46",
+                            8080,
+                            "stored-user",
+                            "stored-pass-xyz",
+                        ),
+                    ]),
+                ),
+                (
+                    "127.0.0.1:7878",
+                    clients_json(&[client_json(
+                        "Radarr qBit",
+                        "192.168.100.46",
+                        8080,
+                        "radarr-user",
+                        "radarr-pass",
+                    )]),
+                ),
+            ]),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("adopted the credentials stored in Sonarr"), "{line}");
+        assert!(!line.contains("stored-pass-xyz"), "password in report: {line}");
+        assert!(!report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 2, "one .env attempt + one adoption");
+        assert!(!mock.requested("127.0.0.1:7878"), "Radarr read after Sonarr hit");
+        let target = target.unwrap();
+        assert_eq!(target.username, "stored-user");
+        assert_eq!(target.password, "stored-pass-xyz");
+        // Canonical password + username updated; no legacy duplicate.
+        assert_eq!(app.cfg.qbittorrent_external_username, "stored-user");
+        assert_eq!(app.cfg.qbittorrent_password, "stored-pass-xyz");
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        assert!(env.contains("QBITTORRENT_EXTERNAL_USERNAME=\"stored-user\""), "{env}");
+        assert!(!env.contains("QBITTORRENT_EXTERNAL_PASSWORD"), "{env}");
+        assert!(env.contains("QBITTORRENT_PASSWORD=\"stored-pass-xyz\""), "{env}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(".env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, ".env mode {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sonarr_absent_falls_to_radarr_then_lidarr() {
+        // Sonarr disabled: Radarr is the source.
+        let (mut app, dir) = adopt_app("radarr");
+        app.cfg.sonarr_enabled = false;
+        let mock = Arc::new(MockTransport::new("stored-user", "stored-pass").with_clients(
+            vec![(
+                "127.0.0.1:7878",
+                clients_json(&[client_json(
+                    "qBit",
+                    "host.containers.internal",
+                    8080,
+                    "stored-user",
+                    "stored-pass",
+                )]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("stored in Radarr"), "{line}");
+        assert_eq!(mock.login_attempts(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Sonarr has no qBit client, Radarr's API key is rejected:
+        // Lidarr is the source. Reading further apps is free; the
+        // login attempt is still exactly one.
+        let (mut app, dir) = adopt_app("lidarr");
+        let mut mock = MockTransport::new("stored-user", "stored-pass").with_clients(vec![
+            ("127.0.0.1:8989", "[]".to_string()),
+            (
+                "127.0.0.1:8686",
+                clients_json(&[client_json(
+                    "qBit",
+                    "192.168.100.46",
+                    8080,
+                    "stored-user",
+                    "stored-pass",
+                )]),
+            ),
+        ]);
+        mock.auth_down = vec!["127.0.0.1:7878"];
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("stored in Lidarr"), "{line}");
+        assert_eq!(mock.login_attempts(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_arr_credentials_are_never_read_or_adopted() {
+        // All three Arr apps external (another machine), each
+        // storing a perfect candidate for the entered host with
+        // credentials qBittorrent would accept. None may even be
+        // read: a foreign Arr's stored pair must never be sent to
+        // or adopted for this qBittorrent.
+        let (mut app, dir) = adopt_app("external-arr");
+        app.cfg.sonarr_mode = Mode::External;
+        app.cfg.sonarr_external_url = "http://nas.local:8989".into();
+        app.cfg.sonarr_external_api_key = "nas-sonarr-key".into();
+        app.cfg.radarr_mode = Mode::External;
+        app.cfg.radarr_external_url = "http://nas.local:7878".into();
+        app.cfg.radarr_external_api_key = "nas-radarr-key".into();
+        app.cfg.lidarr_mode = Mode::External;
+        app.cfg.lidarr_external_url = "http://nas.local:8686".into();
+        app.cfg.lidarr_external_api_key = "nas-lidarr-key".into();
+        let candidate = clients_json(&[client_json(
+            "qBit",
+            "192.168.100.46",
+            8080,
+            "stored-user",
+            "stored-pass-xyz",
+        )]);
+        let mock = Arc::new(
+            MockTransport::new("stored-user", "stored-pass-xyz").with_clients(vec![
+                ("nas.local:8989", candidate.clone()),
+                ("nas.local:7878", candidate.clone()),
+                ("nas.local:8686", candidate),
+            ]),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(
+            line.contains("Sonarr external, not read for credential adoption"),
+            "{line}"
+        );
+        assert!(!line.contains("stored-pass-xyz"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 1, "only the .env attempt");
+        assert!(!mock.requested("nas.local"), "external Arr was read");
+        assert!(!mock.requested("/downloadclient"), "external Arr was read");
+        assert_eq!(app.cfg.qbittorrent_password, "wrong-pass");
+        assert!(!dir.join(".env").exists(), "foreign credentials saved");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The gate is the mode, not the URL: an external-mode Arr
+        // entered by a loopback address is still not proven to run
+        // on this machine and is not read either.
+        let (mut app, dir) = adopt_app("external-loopback-arr");
+        app.cfg.sonarr_mode = Mode::External;
+        app.cfg.sonarr_external_url = "http://127.0.0.1:8989".into();
+        app.cfg.sonarr_external_api_key = "sonarr-key".into();
+        app.cfg.radarr_enabled = false;
+        app.cfg.lidarr_enabled = false;
+        let mock = Arc::new(
+            MockTransport::new("stored-user", "stored-pass").with_clients(vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    "qBit",
+                    "192.168.100.46",
+                    8080,
+                    "stored-user",
+                    "stored-pass",
+                )]),
+            )]),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert_eq!(mock.login_attempts(), 1, "only the .env attempt");
+        assert!(
+            !mock.requested("127.0.0.1:8989"),
+            "external-mode Arr read despite loopback URL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_sonarr_skipped_local_radarr_still_adopts() {
+        // Mixed stack: Sonarr external with a candidate that would
+        // be accepted, Radarr local with the real one. Sonarr is
+        // not read; adoption falls through to the local app.
+        let (mut app, dir) = adopt_app("external-mixed");
+        app.cfg.sonarr_mode = Mode::External;
+        app.cfg.sonarr_external_url = "http://nas.local:8989".into();
+        app.cfg.sonarr_external_api_key = "nas-sonarr-key".into();
+        let mock = Arc::new(
+            MockTransport::new("stored-user", "stored-pass").with_clients(vec![
+                (
+                    "nas.local:8989",
+                    clients_json(&[client_json(
+                        "qBit",
+                        "192.168.100.46",
+                        8080,
+                        "stored-user",
+                        "stored-pass",
+                    )]),
+                ),
+                (
+                    "127.0.0.1:7878",
+                    clients_json(&[client_json(
+                        "qBit",
+                        "host.containers.internal",
+                        8080,
+                        "stored-user",
+                        "stored-pass",
+                    )]),
+                ),
+            ]),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("adopted the credentials stored in Radarr"), "{line}");
+        assert_eq!(mock.login_attempts(), 2, "one .env attempt + one adoption");
+        assert!(!mock.requested("nas.local"), "external Sonarr was read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_candidate_requires_same_port_ssl_and_url_base() {
+        // Same host, but a different scheme, a different
+        // reverse-proxy path, or no port at all: a different
+        // qBittorrent instance, whose credentials must not be
+        // tried against this one.
+        let variant = |port: Option<u16>, use_ssl: bool, url_base: &str| {
+            let clients: Vec<serde_json::Map<String, serde_json::Value>> =
+                serde_json::from_value(serde_json::json!([{
+                    "id": 7, "name": "qBit", "enable": true,
+                    "implementation": "QBittorrent",
+                    "fields": [
+                        {"name": "host", "value": "192.168.100.46"},
+                        {"name": "port", "value": port},
+                        {"name": "useSsl", "value": use_ssl},
+                        {"name": "urlBase", "value": url_base},
+                        {"name": "username", "value": "stored-user"},
+                        {"name": "password", "value": "stored-pass"},
+                    ]
+                }]))
+                .unwrap();
+            stored_qbit_candidate(ArrKind::Sonarr, &clients, &external_target(), &[])
+        };
+        for (port, use_ssl, url_base) in [
+            (Some(8080), true, ""),
+            (Some(8080), false, "/other-qbit"),
+            (None, false, ""),
+        ] {
+            let err = variant(port, use_ssl, url_base).unwrap_err();
+            assert!(
+                err.contains("points at this qBittorrent"),
+                "port={port:?} useSsl={use_ssl} urlBase={url_base:?}: {err}"
+            );
+        }
+        // Control: identical identity (a lone "/" base is no base)
+        // is still adoptable.
+        assert!(variant(Some(8080), false, "/").is_ok());
+    }
+
+    #[test]
+    fn adopted_credentials_rejected_stops_no_second_candidate() {
+        let (mut app, dir) = adopt_app("rejected");
+        let mock = Arc::new(
+            MockTransport::new("nobody", "no-pass").with_clients(vec![
+                (
+                    "127.0.0.1:8989",
+                    clients_json(&[client_json(
+                        "qBit",
+                        "192.168.100.46",
+                        8080,
+                        "stored-user",
+                        "stored-pass-xyz",
+                    )]),
+                ),
+                (
+                    "127.0.0.1:7878",
+                    clients_json(&[client_json(
+                        "qBit",
+                        "192.168.100.46",
+                        8080,
+                        "radarr-user",
+                        "radarr-pass",
+                    )]),
+                ),
+            ]),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("were also rejected"), "{line}");
+        assert!(line.contains("no further logins attempted"), "{line}");
+        assert!(!line.contains("stored-pass-xyz"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 2, "no brute force across apps");
+        assert!(!mock.requested("127.0.0.1:7878"));
+        // Nothing adopted, nothing saved.
+        assert_eq!(app.cfg.qbittorrent_password, "wrong-pass");
+        assert!(!dir.join(".env").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopted_attempt_banned_stops_with_exact_restart() {
+        let (mut app, dir) = adopt_app("adopt-ban");
+        let mut mock = MockTransport::new("stored-user", "stored-pass").with_clients(vec![(
+            "127.0.0.1:8989",
+            clients_json(&[client_json(
+                "qBit",
+                "192.168.100.46",
+                8080,
+                "stored-user",
+                "stored-pass",
+            )]),
+        )]);
+        mock.ban_from_attempt = Some(2);
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("IP ban"), "{line}");
+        assert!(
+            line.contains("restart qBittorrent on the machine it runs on"),
+            "{line}"
+        );
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_ban_never_attempts_adoption() {
+        // External: exact restart instruction for its machine, and
+        // the Arr apps are not even read for credentials.
+        let (mut app, dir) = adopt_app("ban");
+        let mut mock = MockTransport::new("stored-user", "stored-pass").with_clients(vec![(
+            "127.0.0.1:8989",
+            clients_json(&[client_json(
+                "qBit",
+                "192.168.100.46",
+                8080,
+                "stored-user",
+                "stored-pass",
+            )]),
+        )]);
+        mock.ban_from_attempt = Some(1);
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("no credential adoption attempted"), "{line}");
+        assert!(
+            line.contains("restart qBittorrent on the machine it runs on"),
+            "{line}"
+        );
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 1);
+        assert!(!mock.requested("/downloadclient"), "Arr read despite ban");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Local container: the exact nyams command.
+        let (mut app, dir) = adopt_app("ban-local");
+        app.cfg.qbittorrent_mode = Mode::Local;
+        let mut mock = MockTransport::new("admin", "stored-pass");
+        mock.ban_from_attempt = Some(1);
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(local_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("run `nyams restart qbittorrent`"), "{line}");
+        assert_eq!(mock.login_attempts(), 1);
+        assert!(!mock.requested("/downloadclient"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_unreachable_never_attempts_adoption() {
+        let (mut app, dir) = adopt_app("unreachable");
+        let mut mock = MockTransport::new("stored-user", "stored-pass");
+        mock.qbit_unreachable = true;
+        let mock = Arc::new(mock);
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        // Unreachable proves nothing about credentials: reconcile
+        // proceeds as before, no adoption, no extra login.
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert_eq!(mock.login_attempts(), 1);
+        assert!(!mock.requested("/downloadclient"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_or_foreign_stored_credentials_are_not_tried() {
+        // Stored pair identical to .env: retrying it only counts
+        // towards a ban.
+        let (mut app, dir) = adopt_app("identical");
+        let mock = Arc::new(MockTransport::new("stored-user", "stored-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    "qBit",
+                    "192.168.100.46",
+                    8080,
+                    "wrong-user",
+                    "wrong-pass",
+                )]),
+            )],
+        ));
+        // Radarr/Lidarr have nothing either.
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert!(line.contains("identical to .env"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A client for a different qBittorrent (other host, or the
+        // entered host on another port) never donates credentials.
+        let (mut app, dir) = adopt_app("foreign");
+        let mut target = external_target();
+        target.entered_host = "nas.local".into();
+        target.this_machine = false;
+        target.verify_base = "http://nas.local:8080".into();
+        let mock = Arc::new(MockTransport::new("stored-user", "stored-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[
+                    client_json("NAS qBit", "192.168.1.99", 8080, "stored-user", "stored-pass"),
+                    client_json("Other port", "nas.local", 9999, "stored-user", "stored-pass"),
+                ]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(target);
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert!(matches!(gate, QbitGate::BlockClientWrites(_)), "{line}");
+        assert_eq!(mock.login_attempts(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Masked/empty stored passwords are not credentials.
+        let clients: Vec<serde_json::Map<String, serde_json::Value>> =
+            serde_json::from_str(&clients_json(&[client_json(
+                "qBit",
+                "192.168.100.46",
+                8080,
+                "stored-user",
+                "********",
+            )]))
+            .unwrap();
+        let err = stored_qbit_candidate(
+            ArrKind::Sonarr,
+            &clients,
+            &external_target(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("empty or masked"), "{err}");
+    }
+
+    #[test]
+    fn empty_env_credentials_adopt_with_the_single_attempt() {
+        let (mut app, dir) = adopt_app("empty-env");
+        app.cfg.qbittorrent_external_username = String::new();
+        app.cfg.qbittorrent_password = String::new();
+        let mut target = external_target();
+        target.username = String::new();
+        target.password = String::new();
+        let mock = Arc::new(MockTransport::new("stored-user", "stored-pass").with_clients(
+            vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    "qBit",
+                    "192.168.100.46",
+                    8080,
+                    "stored-user",
+                    "stored-pass",
+                )]),
+            )],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(target);
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert_eq!(mock.login_attempts(), 1, "adoption is the only attempt");
+        assert_eq!(app.cfg.qbittorrent_password, "stored-pass");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No candidate + empty external pair: pre-existing verdict
+        // (auth may be bypassed) is preserved, zero logins burned.
+        let (mut app, dir) = adopt_app("empty-none");
+        let mut target = external_target();
+        target.username = String::new();
+        target.password = String::new();
+        let mock = Arc::new(MockTransport::new("stored-user", "stored-pass"));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(target);
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(
+            line.contains("login not verified (external username/password not both set)"),
+            "{line}"
+        );
+        assert!(!report_has_core_failure(&line), "{line}");
+        assert_eq!(mock.login_attempts(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_adoption_updates_canonical_password_only() {
+        let (mut app, dir) = adopt_app("local");
+        app.cfg.qbittorrent_mode = Mode::Local;
+        app.cfg.qbittorrent_password = "wrong-pass".into();
+        let mock = Arc::new(MockTransport::new("admin", "stored-pass").with_clients(vec![(
+            "127.0.0.1:8989",
+            clients_json(&[client_json(
+                "qBit",
+                "qbittorrent",
+                LOCAL_QBIT_PORT,
+                "admin",
+                "stored-pass",
+            )]),
+        )]));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(local_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("updated QBITTORRENT_PASSWORD in .env"), "{line}");
+        assert_eq!(app.cfg.qbittorrent_password, "stored-pass");
+        assert_eq!(mock.login_attempts(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Non-admin WebUI user: adopted for this run, password
+        // saved, and the report says why it will re-adopt.
+        let (mut app, dir) = adopt_app("local-user");
+        app.cfg.qbittorrent_mode = Mode::Local;
+        let mock = Arc::new(MockTransport::new("pedi", "stored-pass").with_clients(vec![(
+            "127.0.0.1:8989",
+            clients_json(&[client_json(
+                "qBit",
+                "127.0.0.1",
+                LOCAL_QBIT_PORT,
+                "pedi",
+                "stored-pass",
+            )]),
+        )]));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(local_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("adopted username is not `admin`"), "{line}");
+        assert_eq!(target.unwrap().username, "pedi");
+        assert_eq!(app.cfg.qbittorrent_password, "stored-pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoption_save_failure_proceeds_with_proven_credentials() {
+        let (mut app, dir) = adopt_app("save-fail");
+        app.env_path = dir.clone(); // a directory: save must fail
+        let mock = Arc::new(
+            MockTransport::new("stored-user", "stored-pass-xyz").with_clients(vec![(
+                "127.0.0.1:8989",
+                clients_json(&[client_json(
+                    "qBit",
+                    "192.168.100.46",
+                    8080,
+                    "stored-user",
+                    "stored-pass-xyz",
+                )]),
+            )]),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("in .env failed"), "{line}");
+        assert!(!line.contains("stored-pass-xyz"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(target.unwrap().password, "stored-pass-xyz");
+        assert_eq!(app.cfg.qbittorrent_password, "stored-pass-xyz");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_password_fields_unify_to_canonical() {
+        // Config load is the one place the legacy alias is resolved:
+        // canonical QBITTORRENT_PASSWORD wins when both are set and
+        // differ (external mode too), the alias is adopted only when
+        // canonical is empty/absent, and qbit_target then reads the
+        // canonical field alone.
+        let (mut app, dir) = adopt_app("precedence");
+        let ctx = nyams_config::DefaultsCtx {
+            home: dir.clone(),
+            uid: 1000,
+            gid: 1000,
+            tz: "UTC".into(),
+        };
+        let desired = DesiredState {
+            tv_root: "/data/Series".into(),
+            movies_root: "/data/Movies".into(),
+            music_root: "/data/Music".into(),
+            torrent_save_root: "/data/downloads".into(),
+            categories: std::collections::BTreeMap::new(),
+            services: Vec::new(),
+            lan_exposed: Vec::new(),
+        };
+        for (env, want) in [
+            (
+                "QBITTORRENT_EXTERNAL_PASSWORD=same-pass\nQBITTORRENT_PASSWORD=same-pass\n",
+                "same-pass",
+            ),
+            (
+                "QBITTORRENT_EXTERNAL_PASSWORD=external-pass\nQBITTORRENT_PASSWORD=canonical-pass\n",
+                "canonical-pass",
+            ),
+            ("QBITTORRENT_EXTERNAL_PASSWORD=external-pass\n", "external-pass"),
+            ("QBITTORRENT_PASSWORD=canonical-pass\n", "canonical-pass"),
+        ] {
+            let text = format!(
+                "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n\
+                 QBITTORRENT_EXTERNAL_USERNAME=pedi\n{env}"
+            );
+            app.cfg = nyams_config::Config::from_str(&text, ".env", &ctx).unwrap();
+            let target = qbit_target(&app, &desired).unwrap();
+            assert_eq!(target.password, want, "{env}");
+            assert_eq!(target.username, "pedi");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoption_debug_output_redacts_passwords() {
+        let target = external_target();
+        let debug = format!("{target:?}");
+        assert!(!debug.contains("wrong-pass"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let candidate = AdoptCandidate {
+            source: ArrKind::Sonarr,
+            username: "stored-user".into(),
+            password: Secret::new("stored-pass-xyz"),
+        };
+        let debug = format!("{candidate:?}");
+        assert!(!debug.contains("stored-pass-xyz"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
 }
