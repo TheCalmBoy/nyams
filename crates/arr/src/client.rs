@@ -392,6 +392,17 @@ impl ArrClient {
     }
 
 
+    pub fn media_management_config(&self) -> ApiResult<Map<String, Value>> {
+        let resp = self.call("GET", "/config/mediamanagement", None)?;
+        json_object(self.kind.name(), &resp.body, "media management config")
+    }
+
+    pub fn update_media_management_config(&self, payload: &Value) -> ApiResult<()> {
+        let id = payload.get("id").and_then(Value::as_i64).filter(|id| *id > 0).unwrap_or(1);
+        self.call("PUT", &format!("/config/mediamanagement/{id}"), Some(payload))?;
+        Ok(())
+    }
+
     pub fn applications(&self) -> ApiResult<Vec<Map<String, Value>>> {
         let resp = self.call("GET", "/applications", None)?;
         json_list(self.kind.name(), &resp.body, "applications")

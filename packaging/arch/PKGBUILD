@@ -1,6 +1,6 @@
 # Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
 pkgname=nyams
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Media stack manager with first-class Podman support (Rust, single binary)'
 arch=('x86_64')

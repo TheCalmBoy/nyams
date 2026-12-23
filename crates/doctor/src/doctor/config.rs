@@ -602,7 +602,9 @@ pub fn hardlink_paths(ctx: &Ctx) -> Vec<Outcome> {
         let b = std::fs::metadata(dl).map(|m| m.dev());
         match (a, b) {
             (Ok(x), Ok(y)) if x == y => {
-                vec![Outcome::pass("paths.hardlink", S, "downloads+media same filesystem (hardlinks ok)")]
+                let mut out = vec![Outcome::pass("paths.hardlink", S, "downloads+media same filesystem (hardlinks ok)")];
+                out.push(hardlink_sample(media, dl));
+                out
             }
             (Ok(_), Ok(_)) => vec![Outcome::warn(
                 "paths.hardlink",
@@ -687,4 +689,59 @@ pub fn arr_alternatives(ctx: &Ctx) -> Vec<Outcome> {
         out.push(Outcome::warn("scryer.smg", S, "Scryer hosted metadata not acknowledged (no own-key mode)", "acknowledge in Settings"));
     }
     out
+}
+
+/// Sample: largest video in media vs same-size file in downloads.
+/// Same inode = hardlinked; different inode / nlink 1 = copied.
+#[cfg(unix)]
+fn hardlink_sample(media: &str, dl: &str) -> Outcome {
+    use std::os::unix::fs::MetadataExt;
+    fn walk(root: &str, budget: &mut usize, out: &mut Vec<(u64, u64, u64, String)>) {
+        if *budget == 0 { return; }
+        let Ok(rd) = std::fs::read_dir(root) else { return };
+        for e in rd.flatten() {
+            if *budget == 0 { return; }
+            *budget -= 1;
+            let path = e.path();
+            if path.is_dir() {
+                walk(&path.to_string_lossy(), budget, out);
+            } else if let Ok(m) = e.metadata() {
+                let name = path.to_string_lossy().to_ascii_lowercase();
+                if [".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm"].iter().any(|x| name.ends_with(x)) {
+                    out.push((m.len(), m.ino(), m.nlink(), path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+    let mut budget = 4000usize;
+    let mut media_files = Vec::new();
+    walk(media, &mut budget, &mut media_files);
+    media_files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let Some(sample) = media_files.first() else {
+        return Outcome::skip("paths.hardlink.sample", S, "no video file in media to sample");
+    };
+    let mut budget = 4000usize;
+    let mut dl_files = Vec::new();
+    walk(dl, &mut budget, &mut dl_files);
+    if let Some(match_) = dl_files.iter().find(|f| f.0 == sample.0) {
+        if match_.1 == sample.1 {
+            return Outcome::pass("paths.hardlink.sample", S,
+                format!("sample import hardlinked (inode {}, nlink {})", sample.1, sample.2));
+        }
+        return Outcome::warn("paths.hardlink.sample", S,
+            format!("sample import is a COPY: media inode {} nlink {} vs download inode {} (same size, different inode)", sample.1, sample.2, match_.1),
+            "nyams start enables Use Hardlinks; existing copies stay copies until re-imported");
+    }
+    if sample.2 >= 2 {
+        Outcome::pass("paths.hardlink.sample", S,
+            format!("sample import nlink {} (hardlinked)", sample.2))
+    } else {
+        Outcome::warn("paths.hardlink.sample", S,
+            "sample import nlink 1 and no same-size download found: likely copied, not hardlinked".to_string(),
+            "nyams start enables Use Hardlinks; check downloads path is inside media filesystem")
+    }
+}
+#[cfg(not(unix))]
+fn hardlink_sample(_media: &str, _dl: &str) -> Outcome {
+    Outcome::skip("paths.hardlink.sample", S, "unix only")
 }

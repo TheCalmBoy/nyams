@@ -3,7 +3,7 @@ use crate::provision::secret_fingerprint;
 use nyams_arr::{
     Action, ApiError, ArrClient, ArrKind, DesiredClient, DesiredMapping, DesiredProxy,
     HostProxyPlan, MANAGED_CLIENT_NAME, Secret, Transport, build_create_client, field_value,
-    is_this_machine, own_interface_ips, plan_desired_proxy, plan_download_client_with_hosts,
+    is_this_machine, own_interface_ips, plan_desired_proxy, plan_hardlinks, plan_download_client_with_hosts,
     plan_host_proxy_fix, plan_remote_path_mapping_with_hosts, retry_connection_refused,
     translate_container_path_to_host, translate_host_path_to_container,
 };
@@ -506,6 +506,9 @@ pub(super) fn reconcile_arr(
     if let Some(part) = apply_host_proxy_fix(app, ep, &client) {
         parts.push(part);
     }
+    if let Some(part) = apply_hardlink_fix(ep, &client) {
+        parts.push(part);
+    }
 
     match qbit {
         Err(reason) => parts.push(format!("download client skipped: {reason}")),
@@ -608,4 +611,21 @@ pub(super) fn reconcile_arr(
     let root = path_for_endpoint(ep, &media, root_for(ep.kind, desired_state));
     parts.push(apply_root_folder(&client, &root));
     format!("{name}: {}", parts.join("; "))
+}
+
+/// Imports must hardlink instead of copy (double disk otherwise).
+/// Local Servarr only; external never touched.
+pub(super) fn apply_hardlink_fix(ep: &Endpoint, client: &ArrClient) -> Option<String> {
+    if !ep.local {
+        return None;
+    }
+    let actual = match client.media_management_config() {
+        Ok(v) => v,
+        Err(e) => return Some(format!("hardlink fix failed: {e}")),
+    };
+    let payload = plan_hardlinks(&actual)?;
+    match client.update_media_management_config(&payload) {
+        Ok(()) => Some("hardlinks enabled (Use Hardlinks instead of Copy)".into()),
+        Err(e) => Some(format!("hardlink fix failed: {e}")),
+    }
 }

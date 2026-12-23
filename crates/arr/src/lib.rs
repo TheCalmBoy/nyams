@@ -19,6 +19,7 @@ pub use serde_json;
 mod client;
 mod error;
 mod host;
+mod media;
 mod paths;
 mod plan;
 mod proxy;
@@ -37,6 +38,7 @@ pub use self::host::{
     is_qbit_this_machine_candidate_with_own_ips, is_this_machine, is_this_machine_alias,
     is_this_machine_with_own_ips, own_interface_ips, udp_source_ip,
 };
+pub use self::media::plan_hardlinks;
 pub use self::paths::{translate_container_path_to_host, translate_host_path_to_container};
 pub use self::plan::{
     build_create_application, build_create_client, is_masked_secret, normalize_qbit_host_field,
