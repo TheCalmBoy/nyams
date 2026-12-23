@@ -355,6 +355,51 @@ pub fn states(ctx: &Ctx) -> Vec<Outcome> {
     out
 }
 
+/// Name foreign holder of expected ports for not-running services.
+pub fn port_holders(ctx: &Ctx) -> Vec<Outcome> {
+    let rows = parse_ps(&ctx.ps_snapshot);
+    let running: std::collections::BTreeSet<String> = rows.iter().filter(|r| r.state=="running").map(|r| r.name.clone()).collect();
+    let ports: &[(&str,u16)] = &[("jellyfin",8096),("ferrofin",8096),("emby",8096),("plex",32400),("silo",8090),("sonarr",8989),("radarr",7878),("lidarr",8686),("prowlarr",9696),("bazarr",6767),("seerr",5055),("qbittorrent",8081),("sabnzbd",8080),("holyarrs",6262),("scryer",8082)];
+    let mut out=Vec::new();
+    for svc in expected_services(ctx) {
+        if running.iter().any(|n| n==&svc || n.ends_with(&format!("-{svc}"))) { continue; }
+        if let Some((_,port)) = ports.iter().find(|(n,_)| *n==svc) {
+            if let Some(holder)=holder_name(*port) {
+                out.push(Outcome::fail("ports.holder",S,format!("{svc} cannot start: host port {port} held by {holder} — not a nyams container"),"stop that process yourself or move the service port in Settings, then nyams start; nyams will not kill it"));
+            }
+        }
+    }
+    if out.is_empty(){out.push(Outcome::pass("ports.holder",S,"no foreign process holds expected service ports"));}
+    out
+}
+fn holder_name(port:u16)->Option<String>{
+    let mut inodes=std::collections::BTreeSet::new();
+    for f in ["/proc/net/tcp","/proc/net/tcp6"]{
+        if let Ok(text)=std::fs::read_to_string(f){
+            for line in text.lines().skip(1){let v:Vec<&str>=line.split_whitespace().collect();if v.len()>=10 && v[3]=="0A" && v[1].rsplit(':').next().and_then(|p|u16::from_str_radix(p,16).ok())==Some(port){inodes.insert(v[9].to_string());}}
+        }
+    }
+    if inodes.is_empty(){return None;}
+    if let Ok(rd)=std::fs::read_dir("/proc"){
+        for e in rd.flatten(){
+            let name=e.file_name().to_string_lossy().to_string();
+            if name.parse::<u32>().is_err(){continue;}
+            if let Ok(fds)=std::fs::read_dir(e.path().join("fd")){
+                for fd in fds.flatten(){
+                    if let Ok(target)=std::fs::read_link(fd.path()){
+                        let s=target.to_string_lossy();
+                        if s.strip_prefix("socket:[").and_then(|x|x.strip_suffix(']')).is_some_and(|i|inodes.contains(i)){
+                            let comm=std::fs::read_to_string(e.path().join("comm")).map_or_else(|_|"unknown".into(),|x|x.trim().to_string());
+                            return Some(format!("{comm} (pid {name})"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some("another process (owner not visible; sudo ss -tlnp to identify)".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,47 +485,3 @@ mod tests {
     }
 }
 
-/// Name foreign holder of expected ports for not-running services.
-pub fn port_holders(ctx: &Ctx) -> Vec<Outcome> {
-    let rows = parse_ps(&ctx.ps_snapshot);
-    let running: std::collections::BTreeSet<String> = rows.iter().filter(|r| r.state=="running").map(|r| r.name.clone()).collect();
-    let ports: &[(&str,u16)] = &[("jellyfin",8096),("ferrofin",8096),("emby",8096),("plex",32400),("silo",8090),("sonarr",8989),("radarr",7878),("lidarr",8686),("prowlarr",9696),("bazarr",6767),("seerr",5055),("qbittorrent",8081),("sabnzbd",8080),("holyarrs",6262),("scryer",8082)];
-    let mut out=Vec::new();
-    for svc in expected_services(ctx) {
-        if running.iter().any(|n| n==&svc || n.ends_with(&format!("-{svc}"))) { continue; }
-        if let Some((_,port)) = ports.iter().find(|(n,_)| *n==svc) {
-            if let Some(holder)=holder_name(*port) {
-                out.push(Outcome::fail("ports.holder",S,format!("{svc} cannot start: host port {port} held by {holder} — not a nyams container"),"stop that process yourself or move the service port in Settings, then nyams start; nyams will not kill it"));
-            }
-        }
-    }
-    if out.is_empty(){out.push(Outcome::pass("ports.holder",S,"no foreign process holds expected service ports"));}
-    out
-}
-fn holder_name(port:u16)->Option<String>{
-    let mut inodes=std::collections::BTreeSet::new();
-    for f in ["/proc/net/tcp","/proc/net/tcp6"]{
-        if let Ok(text)=std::fs::read_to_string(f){
-            for line in text.lines().skip(1){let v:Vec<&str>=line.split_whitespace().collect();if v.len()>=10 && v[3]=="0A" && v[1].rsplit(':').next().and_then(|p|u16::from_str_radix(p,16).ok())==Some(port){inodes.insert(v[9].to_string());}}
-        }
-    }
-    if inodes.is_empty(){return None;}
-    if let Ok(rd)=std::fs::read_dir("/proc"){
-        for e in rd.flatten(){
-            let name=e.file_name().to_string_lossy().to_string();
-            if name.parse::<u32>().is_err(){continue;}
-            if let Ok(fds)=std::fs::read_dir(e.path().join("fd")){
-                for fd in fds.flatten(){
-                    if let Ok(target)=std::fs::read_link(fd.path()){
-                        let s=target.to_string_lossy();
-                        if s.strip_prefix("socket:[").and_then(|x|x.strip_suffix(']')).is_some_and(|i|inodes.contains(i)){
-                            let comm=std::fs::read_to_string(e.path().join("comm")).map(|x|x.trim().to_string()).unwrap_or_else(|_|"unknown".into());
-                            return Some(format!("{comm} (pid {name})"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Some("another process (owner not visible; sudo ss -tlnp to identify)".into())
-}

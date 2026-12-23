@@ -14,7 +14,8 @@ impl Holder {
     pub(crate) fn describe(&self) -> String {
         let mut s = self.comm.clone();
         if let Some(pid) = self.pid { s += &format!(" (pid {pid}"); 
-            if let Some(uid)=self.uid { s+=&format!(", uid {uid}"); } if let Some(exe)=&self.exe { s+=&format!(", {exe}"); } s+=")"; }
+            if let Some(uid)=self.uid { s+=&format!(", uid {uid}"); }
+            if let Some(exe)=&self.exe { s+=&format!(", {exe}"); } s+=")"; }
         s
     }
 }
