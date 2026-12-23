@@ -479,6 +479,18 @@ pub fn summarize_error_body(body: &[u8]) -> String {
     truncate_chars(&redact_credentials(text), 512)
 }
 
+/// Errors a readiness poll may retry: not listening yet, or a
+/// gateway/app-still-booting status. Auth, redirects, other 4xx
+/// and malformed bodies are configuration/identity problems that
+/// waiting cannot fix, so they fail fast.
+fn is_transient_readiness_error(e: &ApiError) -> bool {
+    match e {
+        ApiError::Unreachable { .. } => true,
+        ApiError::Http { status, .. } => matches!(status, 429 | 502 | 503 | 504),
+        _ => false,
+    }
+}
+
 fn check_status(service: &'static str, status: u16, body: &[u8]) -> ApiResult<()> {
     match status {
         200..=299 => Ok(()),
@@ -871,14 +883,28 @@ impl ArrClient {
         json_object(self.kind.name(), &resp.body, "system status")
     }
 
-    /// Poll until ready or deadline. Auth errors abort immediately.
+    /// Poll until ready or deadline. Auth errors abort immediately
+    /// (a wrong key never heals by waiting), as do redirects and
+    /// other 4xx. Transient startup answers retry until the
+    /// deadline: unreachable (container not listening yet) and
+    /// 429/502/503/504 (Servarr/proxy up but the app still
+    /// migrating/booting — a single 503 used to declare a
+    /// just-started app "not ready" and skip its whole reconcile).
+    /// The sleep is capped at the remaining deadline so the wait
+    /// never overshoots it by a full poll interval.
     pub fn wait_ready(&self, deadline: Duration) -> ApiResult<Map<String, Value>> {
         let start = std::time::Instant::now();
         loop {
             match self.system_status() {
                 Ok(s) => return Ok(s),
-                Err(ApiError::Unreachable { .. }) if start.elapsed() < deadline => {
-                    std::thread::sleep(Duration::from_millis(500));
+                Err(e) if is_transient_readiness_error(&e) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= deadline {
+                        return Err(e);
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(500).min(deadline - elapsed),
+                    );
                 }
                 Err(e) => return Err(e),
             }
@@ -1644,21 +1670,70 @@ pub fn plan_download_client_with_hosts(
     // 2. Adoption: alias-host client, only when qBit is this machine.
     //    Keeps name/enable/category/credentials; corrects routing only.
     if desired.this_machine {
-        // Proven alias/own-IP first; a private-IP client only when
-        // its port matches the desired qBit port — a foreign NAS
-        // qBittorrent on another port is never hijacked.
         fn host_of(c: &Map<String, Value>) -> &str {
             field_value(c, "host").and_then(Value::as_str).unwrap_or("")
         }
-        let adoptable = qbit
+        // Identity evidence beyond the host spelling, strongest
+        // first: 0 = port+useSsl+urlBase all match the desired
+        // qBittorrent, 1 = port matches but scheme/urlBase differ
+        // (another instance behind a proxy path), 2 = port differs
+        // or is absent (a second qBittorrent on this machine, or a
+        // stale port from before a move). Candidates are ranked by
+        // this evidence, then proven-host before private-IP, then
+        // enabled before disabled — never by list order alone, so a
+        // foreign second instance listed first cannot be hijacked
+        // ahead of the exact-match client listed second. A
+        // private-IP client is eligible only with a matching port
+        // (stale-DHCP spelling); a foreign NAS qBittorrent on
+        // another port is never adopted.
+        let identity_rank = |c: &Map<String, Value>| -> u8 {
+            if client_port(c) != Some(desired.port) {
+                return 2;
+            }
+            let routing = vec![
+                ("useSsl".to_string(), json!(desired.use_ssl)),
+                (
+                    "urlBase".to_string(),
+                    json!(normalize_url_base(&desired.url_base)),
+                ),
+            ];
+            if fields_match(c, &routing) {
+                0
+            } else {
+                1
+            }
+        };
+        type Ranked<'a> = (u8, u8, u8, usize, &'a Map<String, Value>);
+        let mut ranked: Vec<Ranked<'_>> = qbit
             .iter()
-            .find(|c| host_is_this_machine(host_of(c), this_machine_hosts))
-            .or_else(|| {
-                qbit.iter().find(|c| {
-                    host_is_private_candidate(host_of(c), this_machine_hosts)
-                        && client_port(c) == Some(desired.port)
-                })
-            });
+            .enumerate()
+            .filter_map(|(index, c)| {
+                let host = host_of(c);
+                let host_class = if host_is_this_machine(host, this_machine_hosts) {
+                    0
+                } else if host_is_private_candidate(host, this_machine_hosts)
+                    && client_port(c) == Some(desired.port)
+                {
+                    1
+                } else {
+                    return None;
+                };
+                let disabled =
+                    u8::from(c.get("enable").and_then(Value::as_bool) != Some(true));
+                Some((identity_rank(c), host_class, disabled, index, *c))
+            })
+            .collect();
+        ranked.sort_by_key(|r| (r.0, r.1, r.2, r.3));
+        // Ambiguity guard: imperfect identity evidence (rank > 0)
+        // is adopted only when it is the *only* qBittorrent client
+        // — the legacy stale-port/scheme correction. With several
+        // clients, a wrong-port/scheme one is just as likely the
+        // user's deliberate second instance, so leave every client
+        // alone and create the managed one instead of hijacking it.
+        let adoptable = ranked
+            .first()
+            .filter(|r| (r.0 == 0 && r.1 == 0) || qbit.len() == 1)
+            .map(|r| r.4);
         if let Some(existing) = adoptable {
             let (cat_field, _) = kind.category_field();
             let mut fields = client_fields(kind, desired, false);
@@ -1746,19 +1821,49 @@ pub fn plan_remote_path_mapping_with_hosts(
     // Stale this-machine mapping (old host alias or old drive path):
     // adopt and correct it instead of piling up mappings.
     if desired.this_machine {
-        // Proven alias/own-IP first; a private-IP mapping only when
-        // its remotePath already matches the desired one — a foreign
-        // NAS mapping for a different remote tree is left alone.
-        let adoptable = actual
+        // Rank by path evidence, never list order alone: remotePath
+        // match (0) beats localPath match (1) beats neither (2),
+        // proven host before private-IP within a rank. A private-IP
+        // mapping is eligible only with a matching remotePath — a
+        // foreign NAS mapping for a different remote tree is left
+        // alone. Ambiguity guard: a mapping matching neither path
+        // is adopted only when it is the *only* mapping (the legacy
+        // stale-host-and-drive correction); with several mappings
+        // it is just as likely another download client's mapping,
+        // so create the desired one instead of hijacking it.
+        let mut ranked: Vec<(u8, u8, usize, &Map<String, Value>)> = actual
             .iter()
-            .find(|m| host_is_this_machine(&get(m, "host"), this_machine_hosts))
-            .or_else(|| {
-                actual.iter().find(|m| {
-                    host_is_private_candidate(&get(m, "host"), this_machine_hosts)
-                        && norm_path(&get(m, "remotePath"))
-                            == norm_path(&desired.remote_path)
-                })
-            });
+            .enumerate()
+            .filter_map(|(index, m)| {
+                let host = get(m, "host");
+                let remote_match =
+                    norm_path(&get(m, "remotePath")) == norm_path(&desired.remote_path);
+                let host_class = if host_is_this_machine(&host, this_machine_hosts) {
+                    0
+                } else if host_is_private_candidate(&host, this_machine_hosts)
+                    && remote_match
+                {
+                    1
+                } else {
+                    return None;
+                };
+                let rank = if remote_match {
+                    0
+                } else if norm_path(&get(m, "localPath"))
+                    == norm_path(&desired.local_path)
+                {
+                    1
+                } else {
+                    2
+                };
+                Some((rank, host_class, index, m))
+            })
+            .collect();
+        ranked.sort_by_key(|r| (r.0, r.1, r.2));
+        let adoptable = ranked
+            .first()
+            .filter(|r| (r.0 < 2 && r.1 == 0) || actual.len() == 1)
+            .map(|r| r.3);
         if let Some(m) = adoptable {
             let Some(id) = valid_id(m) else {
                 return Action::Skip { reason: "remote path mapping has no valid id".into() };
@@ -2094,6 +2199,112 @@ impl QbitClient {
         }
         check_status("qBittorrent", resp.status, &resp.body)?;
         Ok(String::from_utf8_lossy(&resp.body).trim().to_string())
+    }
+
+    /// One authenticated (session-cookie) request; never logs in
+    /// itself — callers reuse the cookie from the single
+    /// `verify_login` attempt, so category work cannot burn another
+    /// login towards a ban. Same 401/403 split as `version`.
+    fn authed(
+        &self,
+        cookie: &str,
+        method: &str,
+        path: &str,
+        form: Option<&str>,
+    ) -> ApiResult<Response> {
+        let referer = format!("{}/", self.base);
+        let mut headers: Vec<(&str, &str)> =
+            vec![("Cookie", cookie), ("Referer", &referer)];
+        if form.is_some() {
+            headers.push(("Content-Type", "application/x-www-form-urlencoded"));
+        }
+        let resp = self.transport.request(
+            "qBittorrent",
+            method,
+            &format!("{}{path}", self.base),
+            &headers,
+            form.map(str::as_bytes),
+            Duration::from_secs(10),
+        )?;
+        match resp.status {
+            403 if qbit_body_is_ban(&resp.body) => Err(ApiError::Banned),
+            401 | 403 => Err(ApiError::QbitForbidden {
+                url: redact_url_userinfo(&self.base),
+                status: resp.status,
+                body: qbit_error_excerpt(&resp.body, None),
+            }),
+            _ => {
+                check_status("qBittorrent", resp.status, &resp.body)?;
+                Ok(resp)
+            }
+        }
+    }
+
+    /// Existing categories: name -> savePath ("" when qBittorrent
+    /// stores none, i.e. the category inherits the default save
+    /// path instead of its own subdirectory).
+    pub fn categories(
+        &self,
+        cookie: &str,
+    ) -> ApiResult<std::collections::BTreeMap<String, String>> {
+        let resp = self.authed(cookie, "GET", "/api/v2/torrents/categories", None)?;
+        let parsed: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            ApiError::Malformed {
+                service: "qBittorrent",
+                what: "categories",
+                detail: e.to_string(),
+            }
+        })?;
+        let obj = parsed.as_object().ok_or_else(|| ApiError::Malformed {
+            service: "qBittorrent",
+            what: "categories",
+            detail: "expected a JSON object".into(),
+        })?;
+        Ok(obj
+            .iter()
+            .map(|(name, v)| {
+                let save = v
+                    .get("savePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (name.clone(), save)
+            })
+            .collect())
+    }
+
+    /// Create a category with its own save path.
+    pub fn create_category(
+        &self,
+        cookie: &str,
+        category: &str,
+        save_path: &str,
+    ) -> ApiResult<()> {
+        let form = format!(
+            "category={}&savePath={}",
+            form_encode(category),
+            form_encode(save_path)
+        );
+        self.authed(cookie, "POST", "/api/v2/torrents/createCategory", Some(&form))?;
+        Ok(())
+    }
+
+    /// Set an existing category's save path. Callers only use this
+    /// for a category with no save path of its own; a user's
+    /// explicit non-empty path is never overwritten by reconcile.
+    pub fn edit_category(
+        &self,
+        cookie: &str,
+        category: &str,
+        save_path: &str,
+    ) -> ApiResult<()> {
+        let form = format!(
+            "category={}&savePath={}",
+            form_encode(category),
+            form_encode(save_path)
+        );
+        self.authed(cookie, "POST", "/api/v2/torrents/editCategory", Some(&form))?;
+        Ok(())
     }
 }
 

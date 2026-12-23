@@ -28,7 +28,7 @@ fingerprint bound (rotation revokes), 24h absolute TTL, cap 64
 evict-oldest, HttpOnly SameSite=Strict. Password compare: SHA-256
 both sides + constant-time. Host allowlist + Origin check canonicalize
 127.0.0.1/localhost/[::1]. HTML errors on browser routes, JSON only
-under /api/. CSP nonce per process, nosniff/DENY/no-referrer/no-store.
+under /api/. CSP nonce per response, nosniff/DENY/Referrer-Policy: same-origin/no-store.
 
 Hand-rolled SHA-256 in src/sha256.rs (NIST-vector tested) — delete if
 the main binary takes `sha2` anyway.

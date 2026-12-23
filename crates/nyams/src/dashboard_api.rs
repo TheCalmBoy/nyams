@@ -89,32 +89,47 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
     };
     // Bind before announcing/opening a browser: busy port is a clear
     // error, never a silently randomized port — unless the busy port
-    // is our own dashboard already answering /healthz (e.g. bare
-    // `nyams` started the stack, which ensured the dashboard, then
-    // tried to serve it in the foreground). That is success: point
-    // the user at the running dashboard instead of erroring.
+    // is our own *current-version* dashboard already answering
+    // /healthz (e.g. bare `nyams` started the stack, which ensured
+    // the dashboard, then tried to serve it in the foreground).
+    // That is success: point the user at the running dashboard
+    // instead of erroring. A stale dashboard (pre-upgrade process
+    // still holding the port) is not success: say so and name the
+    // restart, which `nyams start` performs automatically.
     let listener = match std::net::TcpListener::bind(&bind) {
         Ok(listener) => listener,
-        Err(_) if crate::autostart::dashboard_answering(port) => {
-            println!(
-                "NYAMS dashboard: http://127.0.0.1:{port}/ (already running; \
-                 sign in with your admin password)"
-            );
-            if open_browser {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(format!("http://127.0.0.1:{port}/"))
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+        Err(e) => match crate::autostart::dashboard_probe_host(&host, port) {
+            crate::autostart::DashboardProbe::Current => {
+                println!(
+                    "NYAMS dashboard: http://127.0.0.1:{port}/ (already running; \
+                     sign in with your admin password)"
+                );
+                if open_browser {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(format!("http://127.0.0.1:{port}/"))
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(format!(
-                "dashboard cannot bind {bind}: {e}. Is another nyams dashboard \
-                 already running? Set NYAMS_DASHBOARD_PORT / --port to use a different port."
-            ));
-        }
+            crate::autostart::DashboardProbe::Stale { reported } => {
+                return Err(format!(
+                    "a stale nyams dashboard ({}) is already running on \
+                     {bind} and this binary is version {}; \
+                     run `nyams start` to restart it automatically \
+                     (or: systemctl --user restart nyams-dashboard.service)",
+                    crate::autostart::stale_version_label(&reported),
+                    nyams_cli::VERSION
+                ));
+            }
+            crate::autostart::DashboardProbe::NotAnswering => {
+                return Err(format!(
+                    "dashboard cannot bind {bind}: {e}. Is another nyams dashboard \
+                     already running? Set NYAMS_DASHBOARD_PORT / --port to use a different port."
+                ));
+            }
+        },
     };
 
     let ttl_hours = app.cfg.session_ttl_hours();

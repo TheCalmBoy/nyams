@@ -8,24 +8,26 @@ use std::time::Duration;
 
 const S: Section = Section::Wiring;
 
-/// qBit host an Arr must use for a this-machine qBit, derived from
-/// network mode every run. Host-net -> 127.0.0.1, bridge ->
-/// host.containers.internal. One value, no flip-flopping. For a
-/// configured target (external URL, other machine) use
-/// [`qbit_host_for_arr`], which applies this only when qBit is on
-/// this machine.
+/// qBit host an Arr must use for the *local container* qBit,
+/// derived from network mode every run. Host-net -> 127.0.0.1,
+/// bridge -> `qbittorrent` service DNS (reconcile's wiring; the
+/// loopback-published port may not answer on the gateway under
+/// rootless pasta). One value, no flip-flopping. For a configured
+/// target (external URL, other machine) use [`qbit_host_for_arr`]:
+/// an external this-machine qBit is `host.containers.internal`
+/// from bridge, not the service name.
 pub fn expected_qbit_host(network_mode: &str) -> &'static str {
     if network_mode == "host" {
         "127.0.0.1"
     } else {
-        "host.containers.internal"
+        "qbittorrent"
     }
 }
 
-/// Host an Arr container must use for `target`: this-machine qBit
-/// resolves by the Arr's network mode (external this-machine qBit on
-/// 8080 is `host.containers.internal:8080` from a bridge Arr, not the
-/// local container's 8081); another machine is used as entered.
+/// Host an Arr container must use for `target`: local container by
+/// service DNS, external this-machine qBit on 8080 is
+/// `host.containers.internal:8080` from a bridge Arr (not the local
+/// container's 8081); another machine is used as entered.
 pub fn qbit_host_for_arr(target: &QbitTarget, network_mode: &str) -> String {
     target.host_for_arr(network_mode)
 }

@@ -1752,3 +1752,166 @@ fn download_client_test_and_force_save_endpoints() {
         ]
     );
 }
+
+#[test]
+fn wait_ready_retries_transient_5xx_but_not_4xx() {
+    // Just-started Servarr/proxy answering 503/502 while booting:
+    // readiness polls through it instead of skipping the app.
+    let fake = Fake::new(vec![(503, "{}"), (502, "{}"), (200, r#"{"appName":"Sonarr"}"#)]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8989", Secret::new("k"), ArrKind::Sonarr);
+    let status = c.wait_ready(Duration::from_secs(10)).unwrap();
+    assert_eq!(status["appName"], "Sonarr");
+    assert_eq!(fake.seen.lock().unwrap().len(), 3);
+    // A non-transient 4xx fails fast, exactly one request.
+    let fake = Fake::new(vec![(400, "{}")]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8989", Secret::new("k"), ArrKind::Sonarr);
+    assert!(c.wait_ready(Duration::from_secs(10)).is_err());
+    assert_eq!(fake.seen.lock().unwrap().len(), 1, "400 must not retry-loop");
+    // Transient past the deadline: gives up with the 503, bounded.
+    let fake = Fake::new(vec![(503, "{}"), (503, "{}"), (503, "{}")]);
+    let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8989", Secret::new("k"), ArrKind::Sonarr);
+    let err = c.wait_ready(Duration::from_millis(10)).unwrap_err();
+    assert!(matches!(err, ApiError::Http { status: 503, .. }), "{err}");
+    assert!(fake.seen.lock().unwrap().len() <= 2);
+}
+
+#[test]
+fn planner_adoption_ranking_and_ambiguity_guard() {
+    let client = |id: u64, host: &str, port: u64, enable: bool| {
+        obj(json!({
+            "id": id, "name": format!("qBit {id}"), "enable": enable,
+            "implementation": "QBittorrent",
+            "fields": [
+                {"name": "host", "value": host},
+                {"name": "port", "value": port},
+                {"name": "useSsl", "value": false},
+                {"name": "urlBase", "value": ""},
+                {"name": "tvCategory", "value": "tv"},
+                {"name": "username", "value": "mine"},
+                {"name": "password", "value": "mine-pass"}
+            ]
+        }))
+    };
+    let d = desired(true); // 127.0.0.1:8080
+    // A wrong-port second instance listed FIRST must not be
+    // hijacked ahead of the exact-match client listed second.
+    match plan_download_client(
+        ArrKind::Sonarr,
+        &d,
+        &[client(1, "127.0.0.1", 9999, true), client(2, "localhost", 8080, true)],
+    ) {
+        Action::UpdateClient { id, adopted, .. } => {
+            assert_eq!(id, 2);
+            assert!(adopted);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Several clients, none an exact identity match: leave them
+    // all alone and create the managed client.
+    assert!(matches!(
+        plan_download_client(
+            ArrKind::Sonarr,
+            &d,
+            &[client(1, "127.0.0.1", 9999, true), client(2, "nas.local", 8080, true)],
+        ),
+        Action::CreateClient { .. }
+    ));
+    // The only client with a stale port is still adopted (legacy
+    // correction), and an enabled exact match beats a disabled one.
+    assert!(matches!(
+        plan_download_client(ArrKind::Sonarr, &d, &[client(1, "127.0.0.1", 9999, true)]),
+        Action::UpdateClient { id: 1, adopted: true, .. }
+    ));
+    match plan_download_client(
+        ArrKind::Sonarr,
+        &d,
+        &[client(1, "127.0.0.1", 8080, false), client(2, "localhost", 8080, true)],
+    ) {
+        Action::UpdateClient { id, .. } => assert_eq!(id, 2),
+        other => panic!("{other:?}"),
+    }
+
+    // Mappings: path evidence ranks, neither-path is guarded.
+    let mapping = DesiredMapping {
+        host: "host.containers.internal".into(),
+        remote_path: "/data/torrents".into(),
+        local_path: "/data/torrents".into(),
+        this_machine: true,
+    };
+    let map = |id: u64, host: &str, remote: &str, local: &str| {
+        obj(json!({"id": id, "host": host, "remotePath": remote, "localPath": local}))
+    };
+    // Neither-path mapping listed first, remote-match second (via
+    // the qbittorrent service-DNS host passed as a this-machine
+    // host): the remote-match wins.
+    match plan_remote_path_mapping_with_hosts(
+        &mapping,
+        &[
+            map(1, "127.0.0.1", "/other/downloads", "/other"),
+            map(2, "qbittorrent", "/data/torrents", "/old"),
+        ],
+        &["qbittorrent".to_string()],
+    ) {
+        Action::UpdateMapping { id, payload } => {
+            assert_eq!(id, 2);
+            assert_eq!(payload["localPath"], "/data/torrents");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Several mappings, none matching either path: create, never
+    // hijack another client's mapping.
+    assert!(matches!(
+        plan_remote_path_mapping(
+            &mapping,
+            &[
+                map(1, "127.0.0.1", "/other/downloads", "/other"),
+                map(2, "nas.local", "/nas/downloads", "/nas"),
+            ],
+        ),
+        Action::CreateMapping { .. }
+    ));
+    // The only mapping, stale host+paths: still adopted/corrected.
+    assert!(matches!(
+        plan_remote_path_mapping(
+            &mapping,
+            &[map(1, "127.0.0.1", "/old/downloads", "/external-downloads")],
+        ),
+        Action::UpdateMapping { id: 1, .. }
+    ));
+}
+
+#[test]
+fn qbit_categories_client_uses_session_cookie() {
+    let fake = Fake::new(vec![
+        (200, r#"{"tv":{"name":"tv","savePath":"/data/torrents/tv"},"movies":{"name":"movies","savePath":""}}"#),
+        (200, ""),
+        (200, ""),
+    ]);
+    let q = QbitClient::new(fake.clone(), "http://127.0.0.1:8081");
+    let cats = q.categories("SID=abc").unwrap();
+    assert_eq!(cats["tv"], "/data/torrents/tv");
+    assert_eq!(cats["movies"], "");
+    q.create_category("SID=abc", "music", "/data/torrents/music").unwrap();
+    q.edit_category("SID=abc", "movies", "/data/torrents/movies").unwrap();
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("GET".into(), "http://127.0.0.1:8081/api/v2/torrents/categories".into()),
+            ("POST".into(), "http://127.0.0.1:8081/api/v2/torrents/createCategory".into()),
+            ("POST".into(), "http://127.0.0.1:8081/api/v2/torrents/editCategory".into()),
+        ]
+    );
+    let bodies = fake.bodies.lock().unwrap().clone();
+    assert_eq!(
+        String::from_utf8_lossy(bodies[1].as_deref().unwrap()),
+        "category=music&savePath=%2Fdata%2Ftorrents%2Fmusic"
+    );
+    // 403 without a ban body is QbitForbidden, never a login retry.
+    let fake = Fake::new(vec![(403, "Forbidden")]);
+    let q = QbitClient::new(fake, "http://127.0.0.1:8081");
+    assert!(matches!(
+        q.categories("SID=stale").unwrap_err(),
+        ApiError::QbitForbidden { status: 403, .. }
+    ));
+}

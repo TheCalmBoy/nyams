@@ -40,9 +40,19 @@
 //!   absolute TTL (default 24h, no sliding), cap 64, evict oldest.
 //!   Cookie: HttpOnly, SameSite=Strict, Path=/.
 //! - Host allowlist (loopback spellings interchangeable) and Origin
-//!   check that canonicalizes 127.0.0.1/localhost/[::1] — fixes the
-//!   Python "sign-in request was rejected" dead-end. Sec-Fetch-Site
-//!   absent = allow (old browsers), present non-same-origin = reject.
+//!   check that canonicalizes 127.0.0.1/localhost/[::1] — including
+//!   case and a trailing dot — but only at the *same* effective port
+//!   as the Host, so another local service on a different port cannot
+//!   POST here. A valid Origin is decisive: Sec-Fetch-Site (which
+//!   browsers compute from the un-canonicalized spelling, so
+//!   localhost-vs-127.0.0.1 reads as same/cross-site) must not veto
+//!   it; Sec-Fetch-Site is only consulted when Origin is absent.
+//!   `Origin: null` / absent Origin (Firefox opaque/privacy cases)
+//!   fall back to Sec-Fetch-Site: same-origin or a same-site
+//!   Referer. Rejections name the exact dashboard URL to open
+//!   instead and log one throttled diagnostic line (reason, Host,
+//!   Origin, Sec-Fetch-Site, Referer origin, UA — never body,
+//!   password, cookie, or CSRF) to stderr for doctor/journal.
 //! - Browser-route errors are HTML pages, never raw JSON; JSON errors
 //!   only under /api/. Parse errors are HTML too.
 //! - CSP script nonce is generated fresh for every response and the
@@ -64,6 +74,12 @@ use std::time::{Duration, Instant, };
 
 pub const DEFAULT_PORT: u16 = 8765;
 pub const SESSION_COOKIE: &str = "nyams_session";
+/// Version handshake header on `GET /healthz`: lets a newer `nyams`
+/// binary tell a still-running pre-upgrade dashboard (old version, or
+/// no header at all from a pre-handshake build) from a current one,
+/// so `nyams start` can restart the stale service instead of
+/// reporting "already running" forever after a package upgrade.
+pub const VERSION_HEADER: &str = "X-Nyams-Version";
 
 const MAX_REQUEST_LINE: usize = 2048;
 const MAX_HEADERS: usize = 64;
@@ -127,8 +143,37 @@ struct Inner {
     session_seq: Mutex<u64>,
     /// ip -> timestamps of failed/reserved login attempts in window.
     failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    /// Throttle for host/origin rejection diagnostics (stderr /
+    /// service journal): a LAN peer must not be able to flood the
+    /// journal by POSTing with a bad Origin in a loop.
+    reject_log: Mutex<RejectLog>,
     cfg: Config,
     active: AtomicUsize,
+}
+
+#[derive(Default)]
+struct RejectLog {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RejectLog {
+    /// `Some(suppressed_since_last)` when a line may be logged now
+    /// (at most one per 5s), else count and stay quiet.
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        match self.last {
+            Some(t) if now.duration_since(t) < Duration::from_secs(5) => {
+                self.suppressed += 1;
+                None
+            }
+            _ => {
+                let suppressed = self.suppressed;
+                self.suppressed = 0;
+                self.last = Some(now);
+                Some(suppressed)
+            }
+        }
+    }
 }
 
 pub struct Dashboard {
@@ -168,6 +213,7 @@ impl Dashboard {
                 sessions: Mutex::new(HashMap::new()),
                 session_seq: Mutex::new(0),
                 failures: Mutex::new(HashMap::new()),
+                reject_log: Mutex::new(RejectLog::default()),
                 cfg,
                 active: AtomicUsize::new(0),
             }),
@@ -679,50 +725,448 @@ fn url_decode(s: &str) -> String {
 
 // ---------- host / origin ----------
 
-/// Canonical loopback check: 127.0.0.1, localhost, [::1] (any port, or
-/// no port) are interchangeable. This is the fix for the Python bug
-/// where browsing via localhost but Origin saying 127.0.0.1 (or vice
-/// versa) got sign-in rejected with a raw JSON dead-end.
-fn is_loopback_authority(authority: &str) -> bool {
-    let a = authority.trim().to_ascii_lowercase();
-    let host = if let Some(rest) = a.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((h, tail)) if tail.is_empty() || tail.starts_with(':') => h.to_string(),
-            _ => return false,
+/// A parsed `host[:port]` authority, canonicalized for comparison:
+/// host lowercased, one trailing (root) dot stripped, IP literals in
+/// canonical form, and every loopback spelling — `localhost`,
+/// `127.0.0.0/8`, `[::1]` (incl. v4-mapped) — collapsed to
+/// `Loopback`. This is the fix for the sign-in dead-end where
+/// browsing via one spelling but the browser reporting another
+/// (`LOCALHOST.`, `[::1]`, ...) got the POST rejected.
+///
+/// Canonicalization is spelling-only: the port is kept and compared
+/// (see `origin_check`), because a page served by some *other*
+/// local service on a different port is not this dashboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuthorityKind {
+    Loopback,
+    /// Canonical non-loopback host (lowercased name or IP literal).
+    Named(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Authority {
+    kind: AuthorityKind,
+    /// Explicit port; `None` means the scheme default applies.
+    port: Option<u16>,
+}
+
+impl Authority {
+    fn effective_port(&self, scheme_default: u16) -> u16 {
+        self.port.unwrap_or(scheme_default)
+    }
+}
+
+fn parse_port(s: &str) -> Option<u16> {
+    // Digits only, 1..=65535. Leading zeros are the same port
+    // (`:08765` == `:8765`); `0`, signs, spaces, overflow reject.
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match s.parse::<u32>() {
+        Ok(p) if (1..=65535).contains(&p) => Some(p as u16),
+        _ => None,
+    }
+}
+
+fn ip_authority_kind(ip: IpAddr) -> AuthorityKind {
+    // [::ffff:127.0.0.1] is a loopback spelling too, but
+    // Ipv6Addr::is_loopback only knows ::1.
+    let mapped_loopback = match ip {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[..5] == [0; 5] && s[5] == 0xffff && (s[6] >> 8) == 127
         }
-    } else {
-        a.split(':').next().unwrap_or("").to_string()
+        IpAddr::V4(_) => false,
     };
-    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
-        || host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    if ip.is_loopback() || mapped_loopback {
+        AuthorityKind::Loopback
+    } else {
+        AuthorityKind::Named(ip.to_string())
+    }
 }
 
-fn host_allowed(inner: &Inner, req: &Request) -> bool {
-    match req.header("host") {
+/// Strict authority parse: anything a browser would never put in a
+/// Host/Origin header (userinfo `@`, path/query/fragment, bare IPv6,
+/// empty labels, `localhost..`, non-numeric port) is `None`, i.e.
+/// rejected, never partially matched. The old check split on the
+/// first `:` and ignored the rest, so `127.0.0.1:8765@evil.example`
+/// read as loopback and any port at all was accepted.
+fn parse_authority(raw: &str) -> Option<Authority> {
+    let a = raw.trim();
+    if a.is_empty()
+        || a.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || a.contains(['@', '/', '?', '#', '\\'])
+    {
+        return None;
+    }
+    if let Some(rest) = a.strip_prefix('[') {
+        // Bracketed IP literal (the only legal IPv6 form here).
+        let (host, tail) = rest.split_once(']')?;
+        let ip: IpAddr = host.to_ascii_lowercase().parse().ok()?;
+        let port = match tail {
+            "" => None,
+            _ => Some(parse_port(tail.strip_prefix(':')?)?),
+        };
+        return Some(Authority { kind: ip_authority_kind(ip), port });
+    }
+    let (host, port) = match a.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return None; // bare IPv6 / extra colon: not an authority
+            }
+            (h, Some(parse_port(p)?))
+        }
+        None => (a, None),
+    };
+    // Case-insensitive, and one trailing root dot is the same host
+    // (`localhost.` == `localhost`, `127.0.0.1.` == `127.0.0.1`).
+    // A second dot (empty label) is not.
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return None;
+    }
+    let kind = if host == "localhost" {
+        AuthorityKind::Loopback
+    } else if let Ok(ip) = host.parse::<IpAddr>() {
+        ip_authority_kind(ip)
+    } else {
+        AuthorityKind::Named(host.to_string())
+    };
+    Some(Authority { kind, port })
+}
+
+/// Extra (LAN opt-in) host match, canonicalized the same way as the
+/// request authority, so `NAS.local.` in either place still matches.
+/// An entry without a port means the scheme default only — it is
+/// not a wildcard for every port on that host.
+fn extra_host_matches(inner: &Inner, auth: &Authority, scheme_default: u16) -> bool {
+    inner.cfg.extra_hosts.iter()
+        .filter_map(|e| parse_authority(e))
+        .any(|e| e.kind == auth.kind
+            && e.effective_port(scheme_default) == auth.effective_port(scheme_default))
+}
+
+/// All values of a header. Host/Origin/Sec-Fetch-Site duplicated is
+/// a smuggling shape browsers never produce; callers reject it
+/// instead of silently trusting the first copy.
+fn header_values<'a>(req: &'a Request, name: &str) -> Vec<&'a str> {
+    req.headers.iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// Host check with a diagnostic reason code (logged on rejection;
+/// never contains request data). `Ok` = allowed.
+fn host_check(inner: &Inner, req: &Request) -> Result<(), &'static str> {
+    match header_values(req, "host").as_slice() {
         // HTTP/1.0 without Host: only acceptable from loopback peer.
-        None => req.peer.ip().is_loopback(),
-        Some(h) => {
-            is_loopback_authority(h)
-                || inner.cfg.extra_hosts.iter().any(|e| e.eq_ignore_ascii_case(h.trim()))
+        [] => {
+            if req.peer.ip().is_loopback() { Ok(()) } else { Err("host-absent-non-loopback-peer") }
         }
+        [h] => match parse_authority(h) {
+            // Any port: Host names the site, and the Origin check
+            // below is what binds a POST to this port. (A proxy may
+            // also forward a Host whose port is its own.)
+            Some(auth) if auth.kind == AuthorityKind::Loopback
+                || extra_host_matches(inner, &auth, 80) => Ok(()),
+            Some(_) => Err("host-not-allowed"),
+            None => Err("host-malformed"),
+        },
+        _ => Err("duplicate-host"),
     }
 }
 
-fn origin_allowed(inner: &Inner, req: &Request) -> bool {
-    if let Some(site) = req.header("sec-fetch-site") {
-        if !matches!(site, "same-origin" | "none") {
-            return false;
+/// Does a parsed Origin/Referer authority name the same site as the
+/// Host, up to loopback spelling? Both must canonicalize to
+/// loopback (or to the same extra-host name) *and* agree on the
+/// effective port: explicit port, else the scheme's default —
+/// applied to a portless Host too, so `https://localhost` +
+/// `Host: localhost` (TLS proxy) and `http://localhost` +
+/// `Host: localhost:80` both agree, while `http://localhost:9999` +
+/// `Host: 127.0.0.1:8765` (another local service) does not. The
+/// comparison is against the Host the browser used, never against
+/// a server-constructed expected origin (localhost/https/portless
+/// guesses are how exact-127.0.0.1 sign-in got rejected).
+fn authority_matches_host(
+    inner: &Inner,
+    req: &Request,
+    auth: &Authority,
+    scheme_default: u16,
+) -> Result<(), &'static str> {
+    let host_auth = match header_values(req, "host").as_slice() {
+        // No Host (HTTP/1.0): host_check already required a
+        // loopback peer, and a browser always sends Host, so a
+        // loopback authority is enough here.
+        [] => {
+            return if auth.kind == AuthorityKind::Loopback {
+                Ok(())
+            } else {
+                Err("origin-host-mismatch")
+            };
+        }
+        [h] => parse_authority(h).ok_or("host-malformed")?,
+        _ => return Err("duplicate-host"),
+    };
+    if auth.effective_port(scheme_default) != host_auth.effective_port(scheme_default) {
+        return Err("origin-port-mismatch");
+    }
+    match (&auth.kind, &host_auth.kind) {
+        (AuthorityKind::Loopback, AuthorityKind::Loopback) => Ok(()),
+        (AuthorityKind::Named(o), AuthorityKind::Named(h)) => {
+            if o == h
+                && (extra_host_matches(inner, &host_auth, scheme_default)
+                    || extra_host_matches(inner, auth, scheme_default))
+            {
+                Ok(())
+            } else {
+                Err("origin-host-mismatch")
+            }
+        }
+        _ => Err("origin-host-mismatch"),
+    }
+}
+
+/// Parse an `http(s)://authority` prefix (Origin, or the head of a
+/// Referer URL). Scheme is case-insensitive; anything else rejects.
+fn parse_scheme_authority(value: &str) -> Result<(Authority, u16, &str), &'static str> {
+    let (scheme, rest) = value.trim().split_once("://").ok_or("origin-malformed")?;
+    let scheme_default = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return Err("origin-scheme-not-http"),
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let auth = parse_authority(authority).ok_or("origin-malformed")?;
+    Ok((auth, scheme_default, &rest[authority.len()..]))
+}
+
+fn sec_fetch_site(req: &Request) -> Result<Option<String>, &'static str> {
+    match header_values(req, "sec-fetch-site").as_slice() {
+        [] => Ok(None),
+        [site] => Ok(Some(site.trim().to_ascii_lowercase())),
+        _ => Err("duplicate-sec-fetch-site"),
+    }
+}
+
+/// Referer fallback evidence: a single Referer whose scheme +
+/// authority canonicalize to the Host site at the same port. A
+/// browser cannot forge another site's Referer (policy can only
+/// suppress/truncate it), so this is positive same-site evidence
+/// when Origin is missing or opaque. Our own pages send
+/// `Referrer-Policy: same-origin` precisely so this header exists
+/// on the login POST (the old `no-referrer` suppressed it).
+fn referer_matches_host(inner: &Inner, req: &Request) -> bool {
+    match header_values(req, "referer").as_slice() {
+        [referer] => match parse_scheme_authority(referer) {
+            Ok((auth, scheme_default, _path)) => {
+                authority_matches_host(inner, req, &auth, scheme_default).is_ok()
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// Origin check with a diagnostic reason code. `Ok` = allowed.
+fn origin_check(inner: &Inner, req: &Request) -> Result<(), &'static str> {
+    match header_values(req, "origin").as_slice() {
+        [origin] if origin.trim().eq_ignore_ascii_case("null") => {
+            // Opaque origin (`Origin: null`): Firefox and friends
+            // send this for sandboxed/opaque documents and some
+            // privacy configurations, including on loopback. It
+            // proves nothing by itself, so require positive
+            // browser-generated same-site evidence: Fetch Metadata
+            // saying same-origin, or a Referer on this site. A
+            // cross-site sandboxed form has neither (its
+            // Sec-Fetch-Site is cross-site and its Referer is the
+            // embedding site or suppressed).
+            if sec_fetch_site(req)?.as_deref() == Some("same-origin")
+                || referer_matches_host(inner, req)
+            {
+                Ok(())
+            } else {
+                Err("origin-null-without-same-origin-evidence")
+            }
+        }
+        [origin] => {
+            // A present, non-null Origin is decisive, in both
+            // directions. In particular Sec-Fetch-Site must not
+            // veto a valid one: the browser computes it from the
+            // literal spelling, so a page on `localhost` posting to
+            // `127.0.0.1` (or `localhost.`, `[::1]`) is same-site /
+            // cross-site to it even though canonicalized Origin and
+            // Host are the same loopback site at the same port.
+            // That veto was a login dead-end. Conversely a bad
+            // Origin is not rescued by Sec-Fetch-Site/Referer.
+            let (auth, scheme_default, tail) = parse_scheme_authority(origin)?;
+            // Serialized Origin has no path; tolerate one trailing
+            // slash from non-browser clients, nothing more.
+            if !matches!(tail, "" | "/") {
+                return Err("origin-malformed");
+            }
+            authority_matches_host(inner, req, &auth, scheme_default)
+        }
+        [] => {
+            // No Origin: some browsers/configurations omit it even
+            // on a same-origin POST. Fall back to the other
+            // browser-generated signals, in strength order:
+            // Sec-Fetch-Site same-origin/none, then a Referer on
+            // this site (which also overrides a same/cross-site
+            // Sec-Fetch-Site caused by loopback spelling). Only a
+            // request with *no* signal at all (non-browser client,
+            // old browser; SameSite=Strict + CSRF tokens still
+            // guard) is allowed through.
+            match sec_fetch_site(req)?.as_deref() {
+                Some("same-origin") | Some("none") => Ok(()),
+                site => {
+                    if referer_matches_host(inner, req) {
+                        Ok(())
+                    } else if site.is_some() {
+                        Err("sec-fetch-site-not-same-origin-without-origin")
+                    } else if header_values(req, "referer").is_empty() {
+                        Ok(())
+                    } else {
+                        Err("referer-mismatch-without-origin")
+                    }
+                }
+            }
+        }
+        _ => Err("duplicate-origin"),
+    }
+}
+
+/// The exact URL to send the user to when their address is rejected:
+/// built from the socket this request actually arrived on, so the
+/// port is right even for a custom `--port`, never a guessed 8765.
+/// An unspecified/loopback bind is spelled `127.0.0.1`; a specific
+/// LAN bind keeps its own address (127.0.0.1 would not answer).
+fn dashboard_url(local: Option<SocketAddr>) -> String {
+    match local {
+        Some(addr) => {
+            let ip = addr.ip();
+            if ip.is_unspecified() || ip.is_loopback() {
+                format!("http://127.0.0.1:{}/", addr.port())
+            } else if ip.is_ipv6() {
+                format!("http://[{ip}]:{}/", addr.port())
+            } else {
+                format!("http://{ip}:{}/", addr.port())
+            }
+        }
+        None => format!("http://127.0.0.1:{DEFAULT_PORT}/"),
+    }
+}
+
+/// Exact URL for an *origin* rejection, where the Host already
+/// passed the allowlist: prefer the user-facing authority the
+/// browser actually used (its port survives port-forwarding/proxy
+/// setups where the bound port differs), canonicalized to
+/// 127.0.0.1 for loopback spellings and kept as-is for an extra
+/// LAN host (127.0.0.1 would be the wrong machine for a LAN user).
+fn dashboard_url_for_request(inner: &Inner, req: &Request, local: Option<SocketAddr>) -> String {
+    if let [h] = header_values(req, "host").as_slice() {
+        if let Some(auth) = parse_authority(h) {
+            if let Some(port) = auth.port {
+                match &auth.kind {
+                    AuthorityKind::Loopback => {
+                        return format!("http://127.0.0.1:{port}/");
+                    }
+                    AuthorityKind::Named(name) if extra_host_matches(inner, &auth, 80) => {
+                        return if name.contains(':') {
+                            format!("http://[{name}]:{port}/")
+                        } else {
+                            format!("http://{name}:{port}/")
+                        };
+                    }
+                    AuthorityKind::Named(_) => {}
+                }
+            }
         }
     }
-    match req.header("origin") {
-        None => true, // non-browser client; SameSite=Strict still guards CSRF
-        Some(o) => {
-            let Some(authority) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://"))
-            else { return false };
-            let authority = authority.split('/').next().unwrap_or("");
-            is_loopback_authority(authority)
-                || inner.cfg.extra_hosts.iter().any(|e| e.eq_ignore_ascii_case(authority))
-        }
+    dashboard_url(local)
+}
+
+/// One header's values for a diagnostic log line: duplicates joined,
+/// truncated, `{:?}`-escaped so a hostile value cannot inject log
+/// lines. `<absent>` distinguishes missing from empty — the exact
+/// distinction that matters for Firefox Origin behaviour.
+fn header_diag(req: &Request, name: &str) -> String {
+    let values = header_values(req, name);
+    if values.is_empty() {
+        return "<absent>".to_string();
+    }
+    values.iter()
+        .map(|v| {
+            // Never log userinfo from a crafted Origin/Host value.
+            let v = match v.split_once("://") {
+                Some((scheme, rest)) if rest.contains('@') => {
+                    format!("{scheme}://{}", rest.rsplit('@').next().unwrap_or(rest))
+                }
+                _ => v.to_string(),
+            };
+            let truncated: String = v.chars().take(200).collect();
+            format!("{truncated:?}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Referer for diagnostics: scheme + authority only. The path/query
+/// can carry `next=` targets and the like; they are never logged.
+fn referer_diag(req: &Request) -> String {
+    match header_values(req, "referer").as_slice() {
+        [] => "<absent>".to_string(),
+        [referer] => match referer.trim().split_once("://") {
+            Some((scheme, rest)) => {
+                let authority = rest.split('/').next().unwrap_or("");
+                // Strip any userinfo: authority-only is not safe
+                // while it can carry user:pass@.
+                let authority = authority.rsplit('@').next().unwrap_or(authority);
+                let shown: String = format!("{scheme}://{authority}").chars().take(200).collect();
+                format!("{shown:?}")
+            }
+            None => "<non-url>".to_string(),
+        },
+        _ => "<duplicate>".to_string(),
+    }
+}
+
+/// Diagnostic line for a host/origin rejection, for stderr / the
+/// service journal (what `nyams doctor` / a debug paste should
+/// surface). Header values only: never the body, password, cookie,
+/// or CSRF token. This is what tells the next "origin mismatch at
+/// exactly 127.0.0.1:8765" apart from a spelling issue — the
+/// actual Host/Origin/Sec-Fetch-Site/Referer the browser sent,
+/// the reason code, and the URL the user was sent to.
+fn rejection_log_line(req: &Request, reason: &str, url: &str, suppressed: u64) -> String {
+    let path: String = req.path.chars().take(200).collect();
+    format!(
+        "nyams dashboard: rejected {:?} {path:?} reason={reason} peer={} \
+         host={} origin={} sec-fetch-site={} referer-origin={} user-agent={} \
+         expected-url={url} suppressed={suppressed}",
+        req.method,
+        req.peer.ip(),
+        header_diag(req, "host"),
+        header_diag(req, "origin"),
+        header_diag(req, "sec-fetch-site"),
+        referer_diag(req),
+        header_diag(req, "user-agent"),
+    )
+}
+
+fn log_rejection(inner: &Inner, req: &Request, reason: &str, url: &str) {
+    let suppressed = {
+        let mut state = inner.reject_log.lock().unwrap();
+        state.due(Instant::now())
+    };
+    if let Some(suppressed) = suppressed {
+        eprintln!("{}", rejection_log_line(req, reason, url, suppressed));
     }
 }
 
@@ -760,6 +1204,10 @@ fn error_page(status: u16) -> String {
 fn respond(stream: &mut TcpStream, nonce: &str, status: u16, ctype: &str,
            body: &[u8], extra: &[(&str, String)], head_only: bool)
 {
+    // Referrer-Policy: same-origin (not no-referrer): the login
+    // POST then carries a Referer on this site, which is the
+    // fallback evidence when a browser sends Origin: null / no
+    // Origin. Cross-origin requests still get no Referer.
     let reason = reason(status);
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
@@ -769,7 +1217,7 @@ fn respond(stream: &mut TcpStream, nonce: &str, status: u16, ctype: &str,
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
-         Referrer-Policy: no-referrer\r\n\
+         Referrer-Policy: same-origin\r\n\
          Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; \
          script-src 'nonce-{}'; connect-src 'self'; form-action 'self'; \
          frame-ancestors 'none'; base-uri 'none'\r\n",
@@ -832,6 +1280,23 @@ fn render(tpl: &str, vars: &[(&str, String)]) -> String {
 fn login_page(inner: &Inner, nonce: &str, error: Option<&str>, next: &str) -> String {
     let err = error.map(|e| format!("<p class=\"error\" role=\"alert\">{}</p>", esc(e)))
         .unwrap_or_default();
+    render_login(inner, nonce, err, next)
+}
+
+/// Login page whose error is pre-built HTML (a clickable exact URL
+/// for host/origin rejections). Callers must only interpolate
+/// server-constructed values — `dashboard_url` output is an IP
+/// literal and port, never request data.
+fn login_page_html_error(inner: &Inner, nonce: &str, error_html: &str, next: &str) -> String {
+    render_login(
+        inner,
+        nonce,
+        format!("<p class=\"error\" role=\"alert\">{error_html}</p>"),
+        next,
+    )
+}
+
+fn render_login(inner: &Inner, nonce: &str, err: String, next: &str) -> String {
     render(LOGIN_HTML, &[
         ("NONCE", nonce.to_string()),
         ("CSRF", login_csrf(inner)),
@@ -864,27 +1329,43 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
     let head_only = req.method == "HEAD";
     let api = req.path.starts_with("/api/");
 
-    if !host_allowed(inner, &req) {
+    if let Err(reason) = host_check(inner, &req) {
+        // Friendly dead-end fix: name (and link) the exact URL that
+        // works, port included, instead of "via 127.0.0.1 or
+        // localhost" with no port to guess at.
+        let url = dashboard_url(stream.local_addr().ok());
+        log_rejection(inner, &req, reason, &url);
         if api {
             respond(&mut stream, &nonce, 403, "application/json",
-                    br#"{"error":"host not allowed"}"#, &[], head_only);
+                    format!("{{\"error\":\"host not allowed\",\"dashboard_url\":\"{url}\"}}").as_bytes(),
+                    &[], head_only);
         } else {
             respond(&mut stream, &nonce, 403, "text/html; charset=utf-8",
-                    login_page(inner, &nonce, Some("This address is not allowed. Open the dashboard via 127.0.0.1 or localhost."), "/").as_bytes(),
+                    login_page_html_error(inner, &nonce,
+                        &format!("This address is not allowed. Open the dashboard at \
+                                  <a href=\"{url}\">{url}</a> instead."), "/").as_bytes(),
                     &[], head_only);
         }
         return;
     }
-    if req.method == "POST" && !origin_allowed(inner, &req) {
-        if api {
-            respond(&mut stream, &nonce, 403, "application/json",
-                    br#"{"error":"origin not allowed"}"#, &[], head_only);
-        } else {
-            respond(&mut stream, &nonce, 403, "text/html; charset=utf-8",
-                    login_page(inner, &nonce, Some("Sign-in request was rejected (origin mismatch). Reload the page and try again."), "/").as_bytes(),
-                    &[], head_only);
+    if req.method == "POST" {
+        if let Err(reason) = origin_check(inner, &req) {
+            let url = dashboard_url_for_request(inner, &req, stream.local_addr().ok());
+            log_rejection(inner, &req, reason, &url);
+            if api {
+                respond(&mut stream, &nonce, 403, "application/json",
+                        format!("{{\"error\":\"origin not allowed\",\"dashboard_url\":\"{url}\"}}").as_bytes(),
+                        &[], head_only);
+            } else {
+                respond(&mut stream, &nonce, 403, "text/html; charset=utf-8",
+                        login_page_html_error(inner, &nonce,
+                            &format!("That request came from a different address, so it was \
+                                      rejected. Open <a href=\"{url}\">{url}</a> and sign in \
+                                      there."), "/").as_bytes(),
+                        &[], head_only);
+            }
+            return;
         }
-        return;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -967,7 +1448,8 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
             }
         }
         ("GET" | "HEAD", "/healthz") => {
-            respond(&mut stream, &nonce, 200, "text/plain", b"ok\n", &[], head_only);
+            respond(&mut stream, &nonce, 200, "text/plain", b"ok\n",
+                    &[(VERSION_HEADER, env!("CARGO_PKG_VERSION").to_string())], head_only);
         }
         _ if api || req.path == "/configure" => {
             let Some(sid) = session_sid(inner, &req) else {
@@ -1070,5 +1552,66 @@ mod tests {
         let page = error_page(413);
         assert!(page.starts_with("<!doctype html>"), "{page}");
         assert!(page.contains("413 Payload Too Large"), "{page}");
+    }
+
+    #[test]
+    fn rejection_log_line_is_diagnostic_and_redacted() {
+        // Exact-127.0.0.1 Firefox shape: the line must show what
+        // the browser actually sent and why it was rejected, while
+        // the Referer path/query and the request body (password,
+        // CSRF) never appear.
+        let req = Request {
+            method: "POST".into(),
+            path: "/login".into(),
+            query: String::new(),
+            headers: vec![
+                ("host".into(), "127.0.0.1:8765".into()),
+                ("origin".into(), "null".into()),
+                ("sec-fetch-site".into(), "cross-site".into()),
+                ("referer".into(),
+                 "http://127.0.0.1:8765/login?next=/configure&token=sekrit".into()),
+                ("user-agent".into(), "Mozilla/5.0 Firefox/128.0".into()),
+                ("cookie".into(), "nyams_session=sekrit".into()),
+            ],
+            body: b"csrf=sekrit&password=sekrit".to_vec(),
+            peer: "127.0.0.1:54321".parse().unwrap(),
+        };
+        let line = rejection_log_line(
+            &req,
+            "origin-null-without-same-origin-evidence",
+            "http://127.0.0.1:8765/",
+            3,
+        );
+        for want in [
+            "reason=origin-null-without-same-origin-evidence",
+            "host=\"127.0.0.1:8765\"",
+            "origin=\"null\"",
+            "sec-fetch-site=\"cross-site\"",
+            "referer-origin=\"http://127.0.0.1:8765\"",
+            "Firefox/128.0",
+            "expected-url=http://127.0.0.1:8765/",
+            "suppressed=3",
+        ] {
+            assert!(line.contains(want), "missing {want} in {line}");
+        }
+        assert!(!line.contains("sekrit"), "secret leaked into log: {line}");
+        assert!(!line.contains("next="), "referer query logged: {line}");
+        assert!(!line.contains('\n'), "log line injection: {line}");
+        // Absent vs empty is the Firefox distinction that matters.
+        let bare = Request { headers: Vec::new(), ..req };
+        let line = rejection_log_line(&bare, "duplicate-origin", "http://127.0.0.1:8765/", 0);
+        assert!(line.contains("origin=<absent>"), "{line}");
+        assert!(line.contains("referer-origin=<absent>"), "{line}");
+    }
+
+    #[test]
+    fn reject_log_throttles_and_counts_suppressed() {
+        let start = Instant::now();
+        let mut log = RejectLog::default();
+        assert_eq!(log.due(start), Some(0));
+        assert_eq!(log.due(start + Duration::from_secs(1)), None);
+        assert_eq!(log.due(start + Duration::from_secs(4)), None);
+        assert_eq!(log.due(start + Duration::from_secs(5)), Some(2));
+        assert_eq!(log.due(start + Duration::from_secs(11)), Some(0));
     }
 }

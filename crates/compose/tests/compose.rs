@@ -23,6 +23,9 @@ fn minimal_invariants() {
     assert!(y.ends_with('\n') && !y.contains('\t'));
     assert_eq!(r.desired.tv_root, "/data/media/tv");
     assert_eq!(r.desired.categories["tv"], "/data/torrents/tv");
+    // No API key is injected into any container's environment —
+    // provisioning seeds config files, reconcile wires over the API.
+    assert!(!y.contains("API_KEY"), "API key env leaked into compose:\n{y}");
 }
 
 #[test]

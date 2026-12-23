@@ -131,11 +131,12 @@ fn env_lint_catches_user_case() {
     assert!(has(&out, "env.password", Status::Fail));
 }
 
-// Wiring host derivation: one value per mode.
+// Wiring host derivation: one value per mode. Local container qBit
+// is service DNS from bridge (reconcile's wiring), loopback host-net.
 #[test]
 fn wiring_host_by_mode() {
     assert_eq!(expected_qbit_host("host"), "127.0.0.1");
-    assert_eq!(expected_qbit_host("nyams"), "host.containers.internal");
+    assert_eq!(expected_qbit_host("nyams"), "qbittorrent");
     assert_eq!(wiring_outcome("sonarr", "127.0.0.1", Some("200")).status, Status::Pass);
     assert_eq!(wiring_outcome("sonarr", "127.0.0.1", None).status, Status::Fail);
 }
@@ -270,11 +271,15 @@ fn qbit_target_external_local_and_other_machine() {
     assert!(down.detail.contains("127.0.0.1:8080"), "{}", down.detail);
     assert!(!down.detail.contains("8081"), "{}", down.detail);
 
-    // Local container default.
+    // Local container default: doctor probes from the host via
+    // loopback, but an Arr on the bridge reaches it by service DNS
+    // (exactly how reconcile wires the download client) — probing
+    // host.containers.internal:8081 would FAIL a healthy stack
+    // under rootless pasta. Host-net Arr: loopback.
     let target = qbit_target(&ctx("", "", "")).unwrap().expect("enabled");
     assert_eq!(target.port, QBIT_WEBUI_PORT);
     assert_eq!(target.probe_authority(), "127.0.0.1:8081");
-    assert_eq!(qbit_host_for_arr(&target, "nyams"), "host.containers.internal");
+    assert_eq!(qbit_host_for_arr(&target, "nyams"), "qbittorrent");
     assert_eq!(qbit_host_for_arr(&target, "host"), "127.0.0.1");
 
     // External other machine, https + urlBase: as entered either way.

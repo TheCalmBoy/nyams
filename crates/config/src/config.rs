@@ -189,9 +189,27 @@ fn cast_url(v: &str) -> Result<String, String> {
         .or_else(|| v.strip_prefix("https://"))
         .ok_or_else(|| format!("expected an http:// or https:// URL, got {v:?}"))?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() {
-        return Err(format!("URL has no host: {v:?}"));
+    // Userinfo check before any error that echoes the URL: an
+    // empty-host URL can still carry a password
+    // (`http://admin:pass@/path`).
+    if host.contains('@') {
+        return Err(
+            "URL must not contain userinfo (user:password@host); \
+             put credentials in the dedicated username/password/API-key fields instead"
+                .to_string(),
+        );
     }
+    if host.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    // Userinfo (`http://user:pass@host`) is rejected, never silently
+    // stripped or forwarded: downstream parsers drop it (so the
+    // credential the user thinks is being used is not), while other
+    // paths would carry it into request URLs, logs and error
+    // excerpts. Credentials belong in the dedicated username /
+    // password / API-key fields. The error must not echo the URL —
+    // it contains the very secret being rejected. An `@` in the
+    // path/query is not userinfo and stays legal.
     Ok(v.to_string())
 }
 

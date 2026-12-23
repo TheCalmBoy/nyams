@@ -40,6 +40,15 @@ fn login(port: u16, password: &str, extra_headers: &str) -> String {
          Content-Length: {}\r\n\r\n{body}", body.len()))
 }
 
+/// Login POST with a caller-chosen Host header (origin matrix).
+fn login_with(port: u16, host: &str, extra_headers: &str) -> String {
+    let body = format!("csrf={}&password=hunter2", login_csrf(port));
+    raw(port, &format!(
+        "POST /login HTTP/1.1\r\nHost: {host}\r\n{extra_headers}\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\n\r\n{body}", body.len()))
+}
+
 fn session_cookie(resp: &str) -> String {
     resp.lines()
         .find(|l| l.to_ascii_lowercase().starts_with("set-cookie: nyams_session="))
@@ -397,5 +406,321 @@ fn parse_errors_are_html_not_plain_text() {
         assert!(r.contains("Content-Type: text/html"), "parse error not HTML: {r:.200}");
         assert!(r.contains("<!doctype html>"), "parse error body not HTML: {r:.200}");
         assert!(!r.ends_with(&format!("\r\n\r\n{want}\n")), "bare status text body: {r:.200}");
+    }
+}
+
+// ---------- origin / host canonicalization matrix ----------
+
+#[test]
+fn origin_matrix_loopback_spellings_same_port() {
+    let port = start("hunter2", 32);
+    // Every canonical loopback spelling, as Host and as Origin, in
+    // every combination at the same port: all the same site. Case
+    // and a trailing root dot are spelling, not a different site.
+    let hosts = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+        format!("LOCALHOST:{port}"),
+        format!("LoCaLhOsT.:{port}"),
+        format!("localhost.:{port}"),
+        format!("127.0.0.1.:{port}"),
+        format!("127.0.0.2:{port}"),
+    ];
+    let origins = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+        format!("http://LOCALHOST:{port}"),
+        format!("http://LoCaLhOsT.:{port}"),
+        format!("http://localhost.:{port}"),
+        format!("http://127.0.0.1.:{port}"),
+        format!("HTTP://LocalHost:{port}"),
+    ];
+    for host in &hosts {
+        // The login page itself must load under every spelling.
+        let r = raw(port, &format!("GET /login HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 200"), "Host {host}: {r:.160}");
+        for origin in &origins {
+            let r = login_with(port, host, &format!("Origin: {origin}\r\n"));
+            assert!(r.starts_with("HTTP/1.1 303"),
+                "Host {host} Origin {origin} must sign in: {r:.200}");
+            assert!(r.contains("Set-Cookie: nyams_session="), "Host {host} Origin {origin}");
+        }
+    }
+    // Same-port variants that are still the same site: https scheme,
+    // one trailing slash, leading-zero port, default-port spellings
+    // agreeing with each other.
+    for (host, origin) in [
+        (format!("127.0.0.1:{port}"), format!("https://localhost:{port}")),
+        (format!("localhost:{port}"), format!("http://127.0.0.1:{port}/")),
+        (format!("localhost:0{port}"), format!("http://127.0.0.1:{port}")),
+        ("localhost".to_string(), "http://127.0.0.1".to_string()),
+        ("localhost:80".to_string(), "http://[::1]".to_string()),
+        ("localhost".to_string(), "https://127.0.0.1".to_string()),
+        ("[::1]:443".to_string(), "https://localhost".to_string()),
+    ] {
+        let r = login_with(port, &host, &format!("Origin: {origin}\r\n"));
+        assert!(r.starts_with("HTTP/1.1 303"), "Host {host} Origin {origin}: {r:.200}");
+    }
+}
+
+#[test]
+fn sec_fetch_site_does_not_veto_valid_origin() {
+    let port = start("hunter2", 32);
+    // The bug: the browser computes Sec-Fetch-Site from the literal
+    // spelling, so localhost -> 127.0.0.1 (etc.) reads same-site /
+    // cross-site. A canonicalized-valid Origin at the same port is
+    // decisive and must not be vetoed by it.
+    for site in ["cross-site", "same-site", "same-origin", "none", "Cross-Site"] {
+        for (host, origin) in [
+            (format!("127.0.0.1:{port}"), format!("http://localhost:{port}")),
+            (format!("localhost:{port}"), format!("http://127.0.0.1:{port}")),
+            (format!("[::1]:{port}"), format!("http://LOCALHOST.:{port}")),
+        ] {
+            let extra = format!("Origin: {origin}\r\nSec-Fetch-Site: {site}\r\n");
+            let r = login_with(port, &host, &extra);
+            assert!(r.starts_with("HTTP/1.1 303"),
+                "Sec-Fetch-Site {site} vetoed valid Origin {origin} (Host {host}): {r:.200}");
+        }
+    }
+    // Without an Origin, Sec-Fetch-Site is the fallback signal:
+    // same-origin/none/absent allow, same-site/cross-site reject.
+    for (site, want) in [
+        (Some("same-origin"), "303"),
+        (Some("none"), "303"),
+        (None, "303"),
+        (Some("same-site"), "403"),
+        (Some("cross-site"), "403"),
+    ] {
+        let extra = site.map(|s| format!("Sec-Fetch-Site: {s}\r\n")).unwrap_or_default();
+        let r = login_with(port, &format!("127.0.0.1:{port}"), &extra);
+        assert!(r.starts_with(&format!("HTTP/1.1 {want}")),
+            "no Origin, Sec-Fetch-Site {site:?}: {r:.200}");
+    }
+    // And a bad Origin is not rescued by Sec-Fetch-Site: same-origin.
+    let extra = format!(
+        "Origin: http://evil.example:{port}\r\nSec-Fetch-Site: same-origin\r\n");
+    let r = login_with(port, &format!("127.0.0.1:{port}"), &extra);
+    assert!(r.starts_with("HTTP/1.1 403"), "{r:.200}");
+}
+
+#[test]
+fn origin_matrix_rejections_name_exact_url() {
+    let port = start("hunter2", 32);
+    let other = if port == 65535 { port - 1 } else { port + 1 };
+    let url = format!("http://127.0.0.1:{port}/");
+    let host = format!("127.0.0.1:{port}");
+    // Different site in every costume — above all a loopback page on
+    // a *different port* (another local service), which the old
+    // port-blind check waved through.
+    let origins = [
+        format!("http://localhost:{other}"),
+        format!("http://127.0.0.1:{other}"),
+        format!("http://[::1]:{other}"),
+        "http://localhost".to_string(),        // default 80 != Host port
+        "https://localhost".to_string(),          // default 443 != Host port
+        format!("http://evil.example:{port}"),
+        format!("http://localhost.evil.example:{port}"),
+        format!("http://sub.localhost:{port}"),
+        format!("http://127.0.0.1.evil.example:{port}"),
+        format!("http://192.168.1.5:{port}"),
+        format!("http://[::2]:{port}"),
+        format!("http://evil@127.0.0.1:{port}"),
+        format!("http://127.0.0.1:{port}@evil.example"),
+        format!("http://localhost..:{port}"),
+        "http://localhost:0".to_string(),
+        "http://localhost:99999".to_string(),
+        "http://localhost:abc".to_string(),
+        format!("http://localhost:{port}/path"),
+        format!("http://localhost:{port}?x=1"),
+        format!("ftp://localhost:{port}"),
+        format!("//localhost:{port}"),
+        "null".to_string(),
+        "file://".to_string(),
+    ];
+    for origin in &origins {
+        let r = login_with(port, &host, &format!("Origin: {origin}\r\n"));
+        assert!(r.starts_with("HTTP/1.1 403"), "Origin {origin} must reject: {r:.200}");
+        assert!(!r.contains("Set-Cookie: nyams_session="), "Origin {origin} set a cookie");
+        // Friendly dead-end: the exact URL (real port) as a link.
+        assert!(r.contains(&format!("<a href=\"{url}\">{url}</a>")),
+            "Origin {origin} rejection lacks exact URL {url}: {r:.300}");
+    }
+    // Portless Host vs explicit-port Origin disagree the other way.
+    let r = login_with(port, "localhost", &format!("Origin: http://localhost:{port}\r\n"));
+    assert!(r.starts_with("HTTP/1.1 403"), "{r:.200}");
+    // Duplicate Origin (either order) is rejected, never first-wins.
+    for extra in [
+        format!("Origin: http://localhost:{port}\r\nOrigin: http://evil.example\r\n"),
+        format!("Origin: http://evil.example\r\nOrigin: http://localhost:{port}\r\n"),
+    ] {
+        let r = login_with(port, &host, &extra);
+        assert!(r.starts_with("HTTP/1.1 403"), "duplicate Origin: {r:.200}");
+    }
+    // API rejections stay JSON and carry the same exact URL.
+    let r = raw(port, &format!(
+        "POST /api/state HTTP/1.1\r\nHost: {host}\r\nOrigin: http://evil.example\r\n\
+         Content-Length: 2\r\n\r\n{{}}"));
+    assert!(r.starts_with("HTTP/1.1 403") && r.contains("application/json"), "{r:.200}");
+    assert!(r.contains(&format!("\"dashboard_url\":\"{url}\"")), "{r:.300}");
+}
+
+#[test]
+fn host_matrix_rejections_name_exact_url() {
+    let port = start("hunter2", 32);
+    let url = format!("http://127.0.0.1:{port}/");
+    for host in [
+        "evil.example".to_string(),
+        format!("localhost.evil.example:{port}"),
+        format!("sub.localhost:{port}"),
+        format!("127.0.0.1.evil.example:{port}"),
+        format!("192.168.1.5:{port}"),
+        format!("evil@127.0.0.1:{port}"),
+        format!("localhost..:{port}"),
+        "localhost:abc".to_string(),
+        "localhost:0".to_string(),
+        "localhost:99999".to_string(),
+        format!("::1:{port}"),   // bare IPv6 is not a legal Host
+        format!("[::1:{port}"),  // unclosed bracket
+        format!("[::2]:{port}"),
+    ] {
+        let r = raw(port, &format!("GET /login HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 403"), "Host {host} must reject: {r:.160}");
+        assert!(r.contains(&format!("<a href=\"{url}\">{url}</a>")),
+            "Host {host} rejection lacks exact URL {url}: {r:.300}");
+        // Same rejection under /api/ is JSON with the URL.
+        let r = raw(port, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 403") && r.contains("application/json"), "Host {host}: {r:.160}");
+        assert!(r.contains(&format!("\"dashboard_url\":\"{url}\"")), "Host {host}: {r:.300}");
+    }
+    // Duplicate Host is rejected even if both copies are loopback.
+    let r = raw(port, &format!(
+        "GET /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: localhost:{port}\r\n\r\n"));
+    assert!(r.starts_with("HTTP/1.1 403"), "duplicate Host: {r:.160}");
+}
+
+#[test]
+fn extra_hosts_canonicalize_but_stay_exact() {
+    // LAN opt-in names get the same case/trailing-dot
+    // canonicalization, but stay exact: same name, same port, and
+    // Sec-Fetch-Site cannot veto a valid extra-host Origin either.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let other = if port == 65535 { port - 1 } else { port + 1 };
+    let mut cfg = Config::new("hunter2");
+    cfg.extra_hosts = vec![format!("nas.local:{port}"), "plain.local".to_string()];
+    let dash = Dashboard::new(cfg);
+    std::thread::spawn(move || { let _ = dash.serve_listener(listener); });
+
+    let extra = format!(
+        "Origin: http://NAS.LOCAL.:{port}\r\nSec-Fetch-Site: cross-site\r\n");
+    let r = login_with(port, &format!("nas.local:{port}"), &extra);
+    assert!(r.starts_with("HTTP/1.1 303"), "extra host canonical: {r:.200}");
+    // Bare extra entry = default port only, spelled either way.
+    let r = login_with(port, "plain.local", "Origin: http://PLAIN.local.\r\n");
+    assert!(r.starts_with("HTTP/1.1 303"), "bare extra host: {r:.200}");
+    let r = login_with(port, "plain.local:80", "Origin: http://plain.local\r\n");
+    assert!(r.starts_with("HTTP/1.1 303"), "bare extra host :80: {r:.200}");
+
+    for (host, origin) in [
+        (format!("nas.local:{port}"), format!("http://other.local:{port}")),
+        (format!("nas.local:{port}"), format!("http://nas.local:{other}")),
+        (format!("nas.local:{port}"), format!("http://localhost:{port}")),
+        (format!("other.local:{port}"), format!("http://other.local:{port}")),
+        (format!("plain.local:{port}"), format!("http://plain.local:{port}")),
+    ] {
+        let r = login_with(port, &host, &format!("Origin: {origin}\r\n"));
+        assert!(r.starts_with("HTTP/1.1 403"),
+            "Host {host} Origin {origin} must reject: {r:.200}");
+        assert!(!r.contains("Set-Cookie: nyams_session="), "Host {host} Origin {origin}");
+    }
+}
+
+#[test]
+fn firefox_exact_127_login_post() {
+    // Regression: address bar exactly http://127.0.0.1:8765/login in
+    // Firefox (ephemeral port here, same shape) must sign in with
+    // the full browser-like header set Firefox sends on a
+    // same-origin form POST. No spelling canonicalization involved.
+    let port = start("hunter2", 32);
+    let page = raw(port, &format!(
+        "GET /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0\r\n\
+         Accept: text/html,application/xhtml+xml\r\n\
+         Accept-Language: en-US,en;q=0.5\r\n\
+         Connection: keep-alive\r\n\
+         Upgrade-Insecure-Requests: 1\r\n\
+         Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n\
+         Sec-Fetch-Site: none\r\nSec-Fetch-User: ?1\r\n\r\n"));
+    assert!(page.starts_with("HTTP/1.1 200"), "{page:.200}");
+    // same-origin (not no-referrer) so the POST below carries a
+    // Referer the origin check can use as fallback evidence.
+    assert!(page.contains("Referrer-Policy: same-origin"), "{page:.400}");
+    let body = format!("csrf={}&password=hunter2", csrf_from(&page));
+    let r = raw(port, &format!(
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0\r\n\
+         Accept: text/html,application/xhtml+xml\r\n\
+         Accept-Language: en-US,en;q=0.5\r\n\
+         Accept-Encoding: gzip, deflate, br, zstd\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\n\
+         Origin: http://127.0.0.1:{port}\r\n\
+         Connection: keep-alive\r\n\
+         Referer: http://127.0.0.1:{port}/login\r\n\
+         Upgrade-Insecure-Requests: 1\r\n\
+         Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n\
+         Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n\
+         Priority: u=0, i\r\n\r\n{body}", body.len()));
+    assert!(r.starts_with("HTTP/1.1 303"), "Firefox exact-127 login: {r:.300}");
+    assert!(r.contains("Set-Cookie: nyams_session="), "{r:.300}");
+}
+
+#[test]
+fn origin_null_or_absent_falls_back_to_sec_fetch_and_referer() {
+    let port = start("hunter2", 32);
+    let other = if port == 65535 { port - 1 } else { port + 1 };
+    let host = format!("127.0.0.1:{port}");
+    let referer = format!("Referer: http://127.0.0.1:{port}/login\r\n");
+    // Firefox opaque/privacy shapes at exactly 127.0.0.1:<port>:
+    // Origin: null or no Origin, with browser-generated same-site
+    // evidence (Sec-Fetch-Site and/or Referer) -> sign in.
+    for extra in [
+        format!("Origin: null\r\nSec-Fetch-Site: same-origin\r\n{referer}"),
+        "Origin: null\r\nSec-Fetch-Site: same-origin\r\n".to_string(),
+        format!("Origin: null\r\n{referer}"),
+        format!("Origin: null\r\nReferer: http://localhost:{port}/login\r\n"),
+        format!("Sec-Fetch-Site: same-origin\r\n{referer}"),
+        referer.clone(),
+        // Referer evidence overrides a spelling-driven cross-site.
+        format!("Sec-Fetch-Site: cross-site\r\n{referer}"),
+        format!("Origin: null\r\nSec-Fetch-Site: cross-site\r\n{referer}"),
+    ] {
+        let r = login_with(port, &host, &extra);
+        assert!(r.starts_with("HTTP/1.1 303"),
+            "fallback headers {extra:?} must sign in: {r:.200}");
+    }
+    // No positive evidence, or evidence pointing elsewhere: reject,
+    // with the exact URL. A cross-site sandboxed form (Origin:
+    // null, Sec-Fetch-Site: cross-site, foreign/suppressed
+    // Referer) is exactly the first rows.
+    for extra in [
+        "Origin: null\r\n".to_string(),
+        "Origin: null\r\nSec-Fetch-Site: cross-site\r\n".to_string(),
+        "Origin: null\r\nSec-Fetch-Site: cross-site\r\n\
+                 Referer: http://evil.example/login\r\n".to_string(),
+        format!("Origin: null\r\nReferer: http://127.0.0.1:{other}/login\r\n"),
+        "Sec-Fetch-Site: cross-site\r\nReferer: http://evil.example/\r\n".to_string(),
+        "Referer: http://evil.example/\r\n".to_string(),
+        // An explicit bad Origin is decisive: Referer cannot rescue it.
+        format!("Origin: http://evil.example:{port}\r\n{referer}"),
+    ] {
+        let r = login_with(port, &host, &extra);
+        assert!(r.starts_with("HTTP/1.1 403"),
+            "headers {extra:?} must reject: {r:.200}");
+        assert!(!r.contains("Set-Cookie: nyams_session="), "{extra:?}");
+        assert!(r.contains(&format!("<a href=\"http://127.0.0.1:{port}/\">")),
+            "headers {extra:?} rejection lacks exact URL: {r:.300}");
     }
 }

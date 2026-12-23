@@ -493,8 +493,17 @@ fn ids(cfg: &Config) -> (String, String) {
 // service's own config file (Servarr config.xml ApiKey, qBittorrent.conf
 // PBKDF2 hash of the distinct QBITTORRENT_PASSWORD) before first start,
 // so no init scripts are mounted and no service needs the dashboard
-// password. The API_KEY env references below remain for the legacy
-// init-script contract / operator visibility; config.xml is authoritative.
+// password. API keys are likewise never injected into any
+// container's environment — not even a service's own, and never
+// another service's (Prowlarr/Bazarr used to receive the Arr keys):
+// provisioning seeds each key into that service's own config file
+// (Servarr config.xml, Bazarr config.yaml incl. its Sonarr/Radarr
+// wiring) and reconcile registers Prowlarr applications over the
+// API, so no container reads a key from its environment. An env
+// copy would only widen exposure (`podman inspect`, a compromised
+// container, child-process env) for zero function. Secrets that
+// stay in env are the ones the image itself consumes (Silo
+// SECRET_KEY, gluetun VPN credentials).
 
 fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, Service> {
     let mut s: BTreeMap<String, Service> = BTreeMap::new();
@@ -578,20 +587,17 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
     }
 
     let qbit_local = cfg.qbittorrent == Mode::Local;
-    for (name, mode, image, port, key) in [
-        ("sonarr", cfg.sonarr, "lscr.io/linuxserver/sonarr:latest", 8989, "SONARR_API_KEY"),
-        ("radarr", cfg.radarr, "lscr.io/linuxserver/radarr:latest", 7878, "RADARR_API_KEY"),
-        ("lidarr", cfg.lidarr, "lscr.io/linuxserver/lidarr:latest", 8686, "LIDARR_API_KEY"),
+    for (name, mode, image, port) in [
+        ("sonarr", cfg.sonarr, "lscr.io/linuxserver/sonarr:latest", 8989),
+        ("radarr", cfg.radarr, "lscr.io/linuxserver/radarr:latest", 7878),
+        ("lidarr", cfg.lidarr, "lscr.io/linuxserver/lidarr:latest", 8686),
     ] {
         if mode == Mode::Local {
             let svc = Service::new(image)
-                .env(&[
-                    ("API_KEY", &format!("${{{key}}}")),
-                    (
-                        "QBITTORRENT_LOCAL_ENABLED",
-                        if qbit_local { "true" } else { "false" },
-                    ),
-                ])
+                .env(&[(
+                    "QBITTORRENT_LOCAL_ENABLED",
+                    if qbit_local { "true" } else { "false" },
+                )])
                 .linuxserver(cfg, name, port, "/ping");
             s.insert(name.into(), svc);
         }
@@ -601,12 +607,6 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         // Bridge network + service DNS. Python's pasta:--map-host-loopback
         // hack and stale extra_hosts are deleted.
         let mut svc = Service::new("lscr.io/linuxserver/prowlarr:latest")
-            .env(&[
-                ("API_KEY", "${PROWLARR_API_KEY}"),
-                ("SONARR_API_KEY", "${SONARR_API_KEY}"),
-                ("RADARR_API_KEY", "${RADARR_API_KEY}"),
-                ("LIDARR_API_KEY", "${LIDARR_API_KEY}"),
-            ])
             .linuxserver(cfg, "prowlarr", 9696, "/ping");
         svc.volumes.retain(|v| !v.ends_with(":/data"));
         svc.media_mount = false;
@@ -614,11 +614,6 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
     }
     if cfg.bazarr == Mode::Local {
         let svc = Service::new("lscr.io/linuxserver/bazarr:latest")
-            .env(&[
-                ("BAZARR_API_KEY", "${BAZARR_API_KEY}"),
-                ("SONARR_API_KEY", "${SONARR_API_KEY}"),
-                ("RADARR_API_KEY", "${RADARR_API_KEY}"),
-            ])
             .linuxserver(cfg, "bazarr", 6767, "/");
         s.insert("bazarr".into(), svc);
     }

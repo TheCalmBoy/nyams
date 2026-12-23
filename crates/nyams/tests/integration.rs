@@ -566,8 +566,10 @@ fn compose_golden_invariants_loopback_only_no_host_net() {
     }
     assert!(r.desired.lan_exposed.is_empty());
     assert_no_secrets(y, "compose yaml");
-    // Secrets only as ${...} references for compose to interpolate.
-    assert!(y.contains("${SONARR_API_KEY}"));
+    // API keys are never injected into a container environment
+    // (own or another service's): provisioning seeds each service's
+    // config file and reconcile wires over the API instead.
+    assert!(!y.contains("API_KEY"), "API key env in compose:\n{y}");
 }
 
 #[test]
@@ -929,15 +931,14 @@ fn dashboard_host_matrix_loopback_spellings_only() {
 fn dashboard_origin_matrix_canonicalizes_loopback() {
     let port = start_dashboard(nyams_dashboard::Config::new(ADMIN_SECRET));
     let host = format!("127.0.0.1:{port}");
-    // Allowed: absent (non-browser), every loopback spelling, cross-port
-    // loopback, https loopback. This is the Python "sign-in request was
+    // Allowed: absent (non-browser), every loopback spelling at the
+    // same port, https loopback. This is the Python "sign-in request was
     // rejected" dead-end, pinned dead.
     for origin in [
         None,
         Some(format!("http://127.0.0.1:{port}")),
         Some(format!("http://localhost:{port}")),
         Some(format!("http://[::1]:{port}")),
-        Some("http://localhost:9999".to_string()),
         Some(format!("https://localhost:{port}")),
     ] {
         let extra = origin.as_ref().map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
@@ -955,14 +956,16 @@ fn dashboard_origin_matrix_canonicalizes_loopback() {
         "//evil.example".to_string(),
         format!("http://evil@127.0.0.1:{port}"),
         format!("http://192.168.1.5:{port}"),
+        "http://localhost:9999".to_string(),
     ] {
         let r = do_login(port, &host, &format!("Origin: {origin}\r\n"), ADMIN_SECRET);
         assert_eq!(status(&r), 403, "origin {origin} must be rejected: {r:.200}");
         assert!(!r.to_ascii_lowercase().contains("set-cookie: nyams_session="), "{origin}");
     }
-    // Sec-Fetch-Site: present non-same-origin rejects even with loopback
-    // Origin; same-origin/none/absent allow.
-    for (site, want) in [("cross-site", 403), ("same-site", 403), ("same-origin", 303), ("none", 303)] {
+    // Sec-Fetch-Site must not veto a valid Origin (browsers compute
+    // it from the literal spelling: localhost vs 127.0.0.1 is
+    // same-site, not same-origin). Valid Origin is decisive.
+    for (site, want) in [("cross-site", 303), ("same-site", 303), ("same-origin", 303), ("none", 303)] {
         let extra = format!("Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: {site}\r\n");
         let r = do_login(port, &host, &extra, ADMIN_SECRET);
         assert_eq!(status(&r), want, "Sec-Fetch-Site {site}");
@@ -1639,9 +1642,10 @@ fn doctor_env_lint_catches_user_case_without_leaking_secrets() {
 fn doctor_wiring_and_api_identity_outcomes() {
     use nyams_doctor::doctor::{api, wiring, Status};
     // One host value per network mode, derived every run, no flip-flop.
+    // Local container qBit: service DNS from bridge, loopback host-net.
     assert_eq!(wiring::expected_qbit_host("host"), "127.0.0.1");
-    assert_eq!(wiring::expected_qbit_host("nyams"), "host.containers.internal");
-    assert_eq!(wiring::expected_qbit_host(""), "host.containers.internal");
+    assert_eq!(wiring::expected_qbit_host("nyams"), "qbittorrent");
+    assert_eq!(wiring::expected_qbit_host(""), "qbittorrent");
     assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("200")).status, Status::Pass);
     assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("403")).status, Status::Warn, "403 proves reachability, not qBit identity");
     assert_eq!(wiring::wiring_outcome("sonarr", "127.0.0.1", Some("500")).status, Status::Fail);

@@ -7,7 +7,9 @@
 //!   "configure manually" anymore.
 //! - qBittorrent host is resolved from the Arr container's network mode
 //!   (`podman.is_host_network`): host-net -> 127.0.0.1, bridge ->
-//!   host.containers.internal, other machine -> as entered. "This
+//!   `qbittorrent` service DNS for the local container /
+//!   host.containers.internal for an external this-machine qBit,
+//!   other machine -> as entered. "This
 //!   machine" includes the host's own LAN IP, and login verification
 //!   for such an external qBit goes via 127.0.0.1.
 //! - A persisted Servarr proxy that is dead in a local container
@@ -38,8 +40,9 @@
 //!   credential reconciliation: when that login is rejected (`Fails.`)
 //!   — not banned, not unreachable — the credentials a local-mode
 //!   Arr app (this machine) already stores for this qBittorrent
-//!   (Sonarr first, then Radarr, then Lidarr; the first usable
-//!   candidate only) get exactly one login attempt. External-mode
+//!   (strongest evidence across Sonarr/Radarr/Lidarr, that order
+//!   breaking ties; one candidate only) get exactly one login
+//!   attempt. External-mode
 //!   Arr apps are never read for adoption, even when their URL
 //!   spells this machine: which machine an external Arr runs on is
 //!   not proven by its address, and a foreign Arr's stored
@@ -246,12 +249,16 @@ fn ensure_layout_dirs(app: &App, desired: &DesiredState) -> Option<String> {
     }
     let mut created: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    let roots = [
+    // Roots plus every category save path: a category pointing at
+    // a not-yet-existing /data/torrents/<cat> fails qBittorrent's
+    // save (or lands in the default path) on a fresh install.
+    let mut roots = vec![
         &desired.tv_root,
         &desired.movies_root,
         &desired.music_root,
         &desired.torrent_save_root,
     ];
+    roots.extend(desired.categories.values());
     for root in roots {
         let Some(rel) = root.strip_prefix("/data/") else {
             continue;
@@ -431,6 +438,11 @@ struct QbitTarget {
     /// Remote/local path mapping paths; None = skip mapping with reason.
     mapping: Result<(String, String), String>,
     local: bool,
+    /// Session cookie from the single proven login (empty string
+    /// when auth is bypassed and none was issued); `None` until a
+    /// login is proven. Lets local-category reconcile reuse that
+    /// login instead of spending a second attempt. Never logged.
+    session_cookie: Option<String>,
 }
 
 /// Manual `Debug`: the password must never reach a log line, panic
@@ -448,6 +460,10 @@ impl std::fmt::Debug for QbitTarget {
             .field("verify_base", &self.verify_base)
             .field("mapping", &self.mapping)
             .field("local", &self.local)
+            .field(
+                "session_cookie",
+                &self.session_cookie.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -549,6 +565,7 @@ fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> 
                 desired.torrent_save_root.clone(),
             )),
             local: true,
+            session_cookie: None,
         }),
         Mode::External => {
             if c.qbittorrent_external_url.trim().is_empty() {
@@ -595,6 +612,7 @@ fn qbit_target(app: &App, desired: &DesiredState) -> Result<QbitTarget, String> 
                 password: c.qbittorrent_password.clone(),
                 mapping,
                 local: false,
+                session_cookie: None,
             })
         }
     }
@@ -761,6 +779,11 @@ fn qbit_ban_restart_hint(local: bool) -> &'static str {
 /// report line.
 struct AdoptCandidate {
     source: ArrKind,
+    /// Evidence rank, lower is stronger: (host tier, managed,
+    /// disabled). Compared across apps too — the single adoption
+    /// login goes to the strongest candidate anywhere, not merely
+    /// the first app that has one.
+    rank: (u8, u8, u8),
     username: String,
     password: Secret,
 }
@@ -831,7 +854,9 @@ fn stored_client_tier(
 /// only counts towards a ban. Among candidates the strongest host
 /// evidence wins; a foreign (user-created) client beats the nyams
 /// managed one at equal evidence, because the managed client was
-/// written from `.env` and is the likelier copy of the wrong pair.
+/// written from `.env` and is the likelier copy of the wrong pair,
+/// and an enabled client beats a disabled one (a disabled client's
+/// stored pair is the likelier stale copy).
 fn stored_qbit_candidate(
     source: ArrKind,
     clients: &[serde_json::Map<String, serde_json::Value>],
@@ -846,7 +871,7 @@ fn stored_qbit_candidate(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
     }
-    let mut ranked: Vec<(u8, u8, usize, AdoptCandidate)> = Vec::new();
+    let mut ranked: Vec<((u8, u8, u8), usize, AdoptCandidate)> = Vec::new();
     let (mut saw_qbit, mut saw_host_match, mut saw_identical, mut saw_incomplete) =
         (false, false, false, false);
     for (index, client) in clients.iter().enumerate() {
@@ -903,19 +928,22 @@ fn stored_qbit_candidate(
         }
         let managed = client.get("name").and_then(serde_json::Value::as_str)
             == Some(MANAGED_CLIENT_NAME);
+        let disabled =
+            client.get("enable").and_then(serde_json::Value::as_bool) != Some(true);
+        let rank = (tier, u8::from(managed), u8::from(disabled));
         ranked.push((
-            tier,
-            u8::from(managed),
+            rank,
             index,
             AdoptCandidate {
                 source,
+                rank,
                 username,
                 password: Secret::new(password.to_string()),
             },
         ));
     }
-    ranked.sort_by_key(|a| (a.0, a.1, a.2));
-    if let Some((_, _, _, candidate)) = ranked.into_iter().next() {
+    ranked.sort_by_key(|a| (a.0, a.1));
+    if let Some((_, _, candidate)) = ranked.into_iter().next() {
         return Ok(candidate);
     }
     Err(if !saw_qbit {
@@ -929,9 +957,14 @@ fn stored_qbit_candidate(
     })
 }
 
-/// First adoptable stored credentials, Sonarr then Radarr then
-/// Lidarr (the order `arr_specs` lists them). Local-mode Arr apps
-/// only: an external-mode Arr may run on another machine (its URL
+/// Strongest adoptable stored credentials across Sonarr, Radarr
+/// and Lidarr (that order breaks ties). The one adoption login is
+/// spent on the best evidence anywhere: a stale-private-IP
+/// candidate in Sonarr must not burn it when Radarr holds an
+/// exact-host foreign enabled client. An optimal candidate
+/// (exact host, foreign, enabled) returns immediately without
+/// reading later apps; anything weaker keeps looking.
+/// Local-mode Arr apps only: an external-mode Arr may run on another machine (its URL
 /// spelling this machine proves nothing — it can be a forwarded or
 /// stale address), and its stored download-client credentials
 /// belong to whatever qBittorrent that machine uses. Sending them
@@ -953,6 +986,7 @@ fn fetch_adopt_candidate(
     t: &Arc<dyn Transport>,
 ) -> Result<AdoptCandidate, String> {
     let mut notes: Vec<String> = Vec::new();
+    let mut best: Option<AdoptCandidate> = None;
     for (kind, service, enabled, mode, external_url, external_key, local_key, lk, eu, ek) in
         arr_specs(app)
     {
@@ -996,11 +1030,23 @@ fn fetch_adopt_candidate(
             }
         };
         match stored_qbit_candidate(kind, &clients, target, &own_hosts()) {
-            Ok(candidate) => return Ok(candidate),
+            Ok(candidate) => {
+                // Nothing can beat exact-host + foreign + enabled:
+                // stop here, later apps are not even read.
+                if candidate.rank == (0, 0, 0) {
+                    return Ok(candidate);
+                }
+                if best.as_ref().is_none_or(|b| candidate.rank < b.rank) {
+                    best = Some(candidate);
+                }
+            }
             Err(reason) => notes.push(format!("{}: {reason}", kind.name())),
         }
     }
-    Err(notes.join("; "))
+    match best {
+        Some(candidate) => Ok(candidate),
+        None => Err(notes.join("; ")),
+    }
 }
 
 /// Persist proven adopted credentials to `.env` through the existing
@@ -1159,7 +1205,8 @@ fn adopt_stored_credentials(
     }
     let client = QbitClient::new(t.clone(), &target.verify_base);
     match client.verify_login(&candidate.username, &candidate.password) {
-        Ok(_cookie) => {
+        Ok(cookie) => {
+            target.session_cookie = Some(cookie);
             // Proven: clear every failure record for this
             // qBittorrent (env pair + candidate alike).
             state.clear_logins_for(&target.verify_base);
@@ -1349,7 +1396,8 @@ fn verify_qbit_inner(
     }
     let client = QbitClient::new(t.clone(), &target.verify_base);
     match client.verify_login(&target.username, &Secret::new(target.password.clone())) {
-        Ok(_cookie) => {
+        Ok(cookie) => {
+            target.session_cookie = Some(cookie);
             state.clear_logins_for(&target.verify_base);
             (
                 format!(
@@ -1407,6 +1455,83 @@ fn verify_qbit_inner(
     }
 }
 
+/// Local qBittorrent categories for the enabled Arr apps
+/// (tv/movies/music -> their DesiredState save paths), created
+/// with the session cookie from the single proven login — never a
+/// second login attempt, and never for an external qBittorrent
+/// (its categories/paths are that machine's business). A missing
+/// category is created with its save path; a category with no
+/// save path of its own (inherits the default, so downloads land
+/// in the torrent root instead of the category subdir) is pointed
+/// at the desired path; a user's explicit non-empty save path is
+/// kept and noted, never overwritten. Without this the desired
+/// categories were dead state: Servarr set the category on add
+/// and qBittorrent saved wherever its default pointed.
+fn ensure_qbit_categories(
+    app: &App,
+    target: &QbitTarget,
+    desired: &DesiredState,
+    t: &Arc<dyn Transport>,
+) -> Option<String> {
+    if !target.local {
+        return None;
+    }
+    let cookie = target.session_cookie.as_deref()?;
+    let wanted: Vec<(&str, &String)> = [
+        ("tv", app.cfg.sonarr_enabled),
+        ("movies", app.cfg.radarr_enabled),
+        ("music", app.cfg.lidarr_enabled),
+    ]
+    .iter()
+    .filter(|(_, enabled)| *enabled)
+    .filter_map(|(cat, _)| desired.categories.get(*cat).map(|path| (*cat, path)))
+    .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let client = QbitClient::new(t.clone(), &target.verify_base);
+    let existing = match client.categories(cookie) {
+        Ok(v) => v,
+        Err(e) => return Some(format!("qBittorrent categories failed: {e}")),
+    };
+    let (mut done, mut kept, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for (cat, path) in wanted {
+        let result = match existing.get(cat) {
+            None => client
+                .create_category(cookie, cat, path)
+                .map(|_| format!("created {cat} -> {path}")),
+            Some(save) if save.trim().is_empty() => client
+                .edit_category(cookie, cat, path)
+                .map(|_| format!("set {cat} save path -> {path}")),
+            Some(save) if save.trim().trim_end_matches('/') == path.trim_end_matches('/') => {
+                continue;
+            }
+            Some(save) => {
+                kept.push(format!("kept existing save path for {cat} ({save})"));
+                continue;
+            }
+        };
+        match result {
+            Ok(note) => done.push(note),
+            Err(e) => failed.push(format!("{cat}: {e}")),
+        }
+    }
+    if done.is_empty() && kept.is_empty() && failed.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !done.is_empty() {
+        parts.push(done.join(", "));
+    }
+    parts.extend(kept);
+    if failed.is_empty() {
+        Some(format!("qBittorrent categories: {}", parts.join("; ")))
+    } else {
+        parts.push(format!("failed for {}", failed.join(", ")));
+        Some(format!("qBittorrent categories: {}", parts.join("; ")))
+    }
+}
+
 // ---------------------------------------------------------------- Arr reconcile
 
 fn norm_path(p: &str) -> &str {
@@ -1421,6 +1546,24 @@ fn norm_path(p: &str) -> &str {
 /// Own interface IPs as strings, for this-machine adoption checks.
 fn own_hosts() -> Vec<String> {
     own_interface_ips().iter().map(|ip| ip.to_string()).collect()
+}
+
+/// This-machine hosts for planner adoption of a client/mapping
+/// whose desired host is `desired_host`: own interface IPs, plus
+/// the `qbittorrent` service-DNS name when that is the desired
+/// host. Reconcile only derives that host for a local Arr talking
+/// to the local qBittorrent container on the bridge (gluetun alias
+/// under VPN), so an existing client/mapping already pointing at
+/// `qbittorrent` is this stack's own and must be adopted/corrected
+/// — not duplicated with a managed client. An external Arr never
+/// gets this spelling as desired host with `this_machine` set, so
+/// a foreign stack's `qbittorrent` service is never adopted.
+fn adoption_hosts(desired_host: &str) -> Vec<String> {
+    let mut hosts = own_hosts();
+    if desired_host.eq_ignore_ascii_case("qbittorrent") {
+        hosts.push("qbittorrent".to_string());
+    }
+    hosts
 }
 
 /// Is this endpoint on this machine? Local containers always are; an
@@ -1625,7 +1768,7 @@ where
         QbitGate::Proceed => None,
         QbitGate::BlockClientWrites(reason) => Some(reason.as_str()),
     };
-    match plan_download_client_with_hosts(kind, desired, &actual, &own_hosts()) {
+    match plan_download_client_with_hosts(kind, desired, &actual, &adoption_hosts(&desired.host)) {
         Action::Noop { .. } => {
             // Masked-password rotation: planner no-ops because
             // Servarr masks the stored password, but the recorded
@@ -1777,7 +1920,7 @@ fn apply_mapping(client: &ArrClient, desired: &DesiredMapping) -> String {
         Ok(v) => v,
         Err(e) => return format!("remote path mapping failed: {e}"),
     };
-    match plan_remote_path_mapping_with_hosts(desired, &actual, &own_hosts()) {
+    match plan_remote_path_mapping_with_hosts(desired, &actual, &adoption_hosts(&desired.host)) {
         Action::Noop { .. } => format!(
             "remote path mapping already correct ({} -> {})",
             desired.remote_path, desired.local_path
@@ -2573,6 +2716,21 @@ pub fn reconcile_all(app: &App) -> String {
         qbit_line
     };
 
+    // Local qBit categories (tv/movies/music save paths) with the
+    // proven login's session cookie, before the Arr apps add
+    // anything. No cookie (login unproven) or external qBit: skip.
+    let category_line = match &qbit {
+        Ok(target) => match catch_unwind(AssertUnwindSafe(|| {
+            ensure_qbit_categories(app, target, &desired, &t)
+        })) {
+            Ok(line) => line,
+            Err(_) => Some(
+                "qBittorrent categories: internal error (not retried)".to_string(),
+            ),
+        },
+        Err(_) => None,
+    };
+
     // Shared applied-fingerprint state for the parallel threads,
     // loaded after the verify phase persisted any login records.
     let state = shared_qbit_state(app);
@@ -2641,6 +2799,9 @@ pub fn reconcile_all(app: &App) -> String {
 
     let mut lines: Vec<String> = provision_notes;
     lines.push(qbit_line);
+    if let Some(line) = category_line {
+        lines.push(line);
+    }
     if let Some(warning) = desired_warning {
         lines.push(format!("Desired state: {warning}"));
     }
@@ -2912,6 +3073,8 @@ mod tests {
         /// Remaining download-client writes that fail validation
         /// with Servarr's "Unable to connect to qBittorrent".
         client_write_failures: Mutex<usize>,
+        /// qBittorrent categories JSON body.
+        categories_json: String,
     }
 
     impl MockTransport {
@@ -2924,10 +3087,15 @@ mod tests {
                 clients: Vec::new(),
                 auth_down: Vec::new(),
                 client_write_failures: Mutex::new(0),
+                categories_json: "{}".to_string(),
             }
         }
         fn with_clients(mut self, clients: Vec<(&'static str, String)>) -> Self {
             self.clients = clients;
+            self
+        }
+        fn with_categories(mut self, json: &str) -> Self {
+            self.categories_json = json.to_string();
             self
         }
         fn login_attempts(&self) -> usize {
@@ -3002,6 +3170,14 @@ mod tests {
             }
             if self.auth_down.iter().any(|needle| url.contains(needle)) {
                 return Ok(resp(401, "{}"));
+            }
+            if url.contains("/api/v2/torrents/categories") {
+                return Ok(resp(200, &self.categories_json.clone()));
+            }
+            if url.contains("/api/v2/torrents/createCategory")
+                || url.contains("/api/v2/torrents/editCategory")
+            {
+                return Ok(resp(200, ""));
             }
             if url.contains("/system/status") {
                 return Ok(resp(200, "{}"));
@@ -3108,6 +3284,7 @@ mod tests {
             verify_base: "http://127.0.0.1:8080".into(),
             mapping: Err("no mapping in test".into()),
             local: false,
+            session_cookie: None,
         }
     }
 
@@ -3123,6 +3300,7 @@ mod tests {
             verify_base: format!("http://127.0.0.1:{LOCAL_QBIT_PORT}"),
             mapping: Ok(("/data/downloads".into(), "/data/downloads".into())),
             local: true,
+            session_cookie: None,
         }
     }
 
@@ -3250,6 +3428,93 @@ mod tests {
         assert_eq!(gate, QbitGate::Proceed, "{line}");
         assert!(line.contains("stored in Lidarr"), "{line}");
         assert_eq!(mock.login_attempts(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoption_login_goes_to_strongest_candidate_across_apps() {
+        // Sonarr holds only a stale-private-IP candidate (tier 2,
+        // wrong pair); Radarr holds the exact-entered-host foreign
+        // enabled client (tier 0, working pair). The single
+        // adoption login must go to Radarr's candidate, not burn
+        // itself on Sonarr's weaker one just for being first.
+        let (mut app, dir) = adopt_app("ranking");
+        let mock = Arc::new(MockTransport::new("stored-user", "stored-pass").with_clients(
+            vec![
+                (
+                    "127.0.0.1:8989",
+                    clients_json(&[client_json(
+                        "qBit",
+                        "192.168.100.99",
+                        8080,
+                        "stale-user",
+                        "stale-pass",
+                    )]),
+                ),
+                (
+                    "127.0.0.1:7878",
+                    clients_json(&[client_json(
+                        "qBit",
+                        "192.168.100.46",
+                        8080,
+                        "stored-user",
+                        "stored-pass",
+                    )]),
+                ),
+            ],
+        ));
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = Ok(external_target());
+        let (line, gate) = verify_qbit_with_adoption(&mut app, &mut target, &t);
+        assert_eq!(gate, QbitGate::Proceed, "{line}");
+        assert!(line.contains("stored in Radarr"), "{line}");
+        assert_eq!(mock.login_attempts(), 2, "one .env attempt + one adoption");
+        assert_eq!(app.cfg.qbittorrent_password, "stored-pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_qbit_categories_created_edited_and_custom_kept() {
+        // tv missing -> created with save path; movies present
+        // with no save path -> edited; music has a user's explicit
+        // path -> kept, never overwritten. No login is spent: the
+        // proven session cookie is reused.
+        let (app, dir) = adopt_app("categories");
+        let mock = Arc::new(
+            MockTransport::new("admin", "stored-pass").with_categories(
+                r#"{"movies":{"name":"movies","savePath":""},"music":{"name":"music","savePath":"/custom/music"}}"#,
+            ),
+        );
+        let t: Arc<dyn Transport> = mock.clone();
+        let mut target = local_target();
+        target.session_cookie = Some("SID=abc".to_string());
+        let mut categories = std::collections::BTreeMap::new();
+        for cat in ["tv", "movies", "music"] {
+            categories.insert(cat.to_string(), format!("/data/torrents/{cat}"));
+        }
+        let desired = DesiredState {
+            tv_root: "/data/media/tv".into(),
+            movies_root: "/data/media/movies".into(),
+            music_root: "/data/media/music".into(),
+            torrent_save_root: "/data/torrents".into(),
+            categories,
+            services: Vec::new(),
+            lan_exposed: Vec::new(),
+        };
+        let line = ensure_qbit_categories(&app, &target, &desired, &t)
+            .expect("category line");
+        assert!(line.contains("created tv -> /data/torrents/tv"), "{line}");
+        assert!(line.contains("set movies save path"), "{line}");
+        assert!(line.contains("kept existing save path for music (/custom/music)"), "{line}");
+        assert_eq!(mock.login_attempts(), 0, "cookie reused, no second login");
+        assert!(mock.requested("/api/v2/torrents/createCategory"));
+        assert!(mock.requested("/api/v2/torrents/editCategory"));
+        // External qBit / unproven login: categories untouched.
+        let mut external = external_target();
+        external.session_cookie = Some("SID=abc".to_string());
+        assert!(ensure_qbit_categories(&app, &external, &desired, &t).is_none());
+        target.session_cookie = None;
+        assert!(ensure_qbit_categories(&app, &target, &desired, &t).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3811,6 +4076,7 @@ mod tests {
         assert!(debug.contains("<redacted>"), "{debug}");
         let candidate = AdoptCandidate {
             source: ArrKind::Sonarr,
+            rank: (0, 0, 0),
             username: "stored-user".into(),
             password: Secret::new("stored-pass-xyz"),
         };

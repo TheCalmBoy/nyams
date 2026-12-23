@@ -99,17 +99,24 @@ impl QbitTarget {
     }
 
     /// Host an Arr container must use for this target, from its
-    /// network mode — reconcile's rule: this-machine qBit is
-    /// `127.0.0.1` from a host-net Arr and
-    /// `host.containers.internal` from a bridge Arr; another
-    /// machine is used as entered either way.
+    /// network mode — reconcile's rule: the *local container* qBit
+    /// is `qbittorrent` service DNS from a bridge Arr (gluetun
+    /// carries the alias under VPN; the loopback-published port may
+    /// not answer on the gateway under rootless pasta, so probing
+    /// `host.containers.internal` here would FAIL a healthy stack
+    /// reconcile wired by DNS), an external this-machine qBit is
+    /// `host.containers.internal` from bridge, both are `127.0.0.1`
+    /// from a host-net Arr, and another machine is used as entered
+    /// either way.
     pub fn host_for_arr(&self, network_mode: &str) -> String {
         if !self.this_machine {
             self.entered_host.clone()
         } else if network_mode == "host" {
             "127.0.0.1".to_string()
-        } else {
+        } else if self.external {
             "host.containers.internal".to_string()
+        } else {
+            "qbittorrent".to_string()
         }
     }
 }

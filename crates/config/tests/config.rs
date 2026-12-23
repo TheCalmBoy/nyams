@@ -71,6 +71,32 @@ fn legacy_user_shape_loads() {
 }
 
 #[test]
+fn url_userinfo_rejected_without_echoing_secret() {
+    // Every cast_url field: userinfo is rejected at load, and the
+    // error never echoes the credential it rejected.
+    for key in [
+        "QBITTORRENT_EXTERNAL_URL",
+        "SONARR_EXTERNAL_URL",
+        "EXTERNAL_PROWLARR_URL",
+        "MEDIA_SERVER_EXTERNAL_URL",
+    ] {
+        let err = parse_err(&format!(
+            "{key}=http://admin:canary-userinfo-pass@127.0.0.1:8080/qbit\n"
+        ));
+        assert!(err.contains("userinfo"), "{key}: {err}");
+        assert!(
+            !err.contains("canary-userinfo-pass"),
+            "{key} error echoed the secret: {err}"
+        );
+    }
+    // User-only userinfo is still userinfo.
+    assert!(parse_err("SONARR_EXTERNAL_URL=http://admin@127.0.0.1:8989\n").contains("userinfo"));
+    // `@` in the path is not userinfo; plain URLs still load.
+    let cfg = parse("SONARR_EXTERNAL_URL=http://127.0.0.1:8989/@sonarr\n");
+    assert_eq!(cfg.sonarr_external_url, "http://127.0.0.1:8989/@sonarr");
+}
+
+#[test]
 fn bool_matrix() {
     for (raw, want) in [
         ("true", true), ("TRUE", true), ("on", true), ("yes", true), ("1", true),
