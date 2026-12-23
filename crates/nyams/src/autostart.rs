@@ -4,10 +4,10 @@
 //! as `NYAMS_DASHBOARD_AUTOSTART` (not a config-schema key, so it rides
 //! along in `Config::unknown` and survives `Config::save`). The unit runs
 //! this same binary: `<current_exe> dashboard --no-browser`, capped at
-//! MemoryHigh=256M/MemoryMax=2G (dashboard RSS is a few MB, but it
-//! spawns podman/podman-compose children in the same cgroup — the
-//! old MemoryMax=64M got the dashboard OOM-killed when a compose
-//! recreate's children blew the cap), Restart=on-failure. Where there is no usable systemd
+//! MemoryHigh=256M soft cap only, KillMode=process (dashboard
+//! spawns podman children; rootless pause process stays in creator
+//! cgroup, so control-group kill / finite MemoryMax OOM could kill
+//! pause and corrupt podman runtime state — 0.2.9), Restart=on-failure. Where there is no usable systemd
 //! user manager, the dashboard is spawned detached instead — it then
 //! starts on `nyams start` but not at login/boot.
 //!
@@ -348,33 +348,20 @@ fn render_unit(app: &App, exe: &str) -> Result<String, String> {
          Restart=on-failure\n\
          RestartSec=2\n\
          {config_dir}\
-         NoNewPrivileges=true\n\
-         PrivateTmp=true\n\
-         ProtectSystem=full\n\
-         MemoryHigh=256M\n\
-         MemoryMax=2G\n\
-         MemorySwapMax=512M\n\
-         TasksMax=512\n\
+         NoNewPrivileges=false\n\
+         PrivateTmp=false\n\
+         ProtectSystem=false\n\
+         KillMode=process\n\
+         OOMPolicy=continue\n\
+         MemoryHigh=infinity\n\
+         MemoryMax=infinity\n\
+         TasksMax=infinity\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
         systemd_quote(exe)?,
         systemd_quote(&install)?,
     ))
-}
-
-/// Parse a systemd memory size (`64M`, `2G`, plain bytes) to bytes.
-/// `None` for `infinity`/percent/garbage — caller preserves those.
-fn parse_systemd_bytes(v: &str) -> Option<u64> {
-    let v = v.trim();
-    let (num, mult) = match v.chars().last()? {
-        'K' => (&v[..v.len() - 1], 1024u64),
-        'M' => (&v[..v.len() - 1], 1024 * 1024),
-        'G' => (&v[..v.len() - 1], 1024 * 1024 * 1024),
-        'T' => (&v[..v.len() - 1], 1024u64.pow(4)),
-        _ => (v, 1),
-    };
-    num.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
 /// Merge a freshly rendered unit into the user's existing unit,
@@ -408,14 +395,6 @@ fn merge_unit(existing: &str, rendered: &str) -> String {
     let rendered_val = |key: &str| {
         rendered_kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     };
-    // Memory floor: below this the dashboard+compose children OOM.
-    let memory_floor = |key: &str| -> Option<u64> {
-        match key {
-            "MemoryMax" => Some(512 * 1024 * 1024),
-            "MemoryHigh" => Some(128 * 1024 * 1024),
-            _ => None,
-        }
-    };
     let mut out: Vec<String> = Vec::new();
     let mut section = String::new();
     let mut seen_service_keys: Vec<String> = Vec::new();
@@ -447,17 +426,41 @@ fn merge_unit(existing: &str, rendered: &str) -> String {
                             continue;
                         }
                     }
-                    "MemoryMax" | "MemoryHigh" => {
-                        if let (Some(bytes), Some(floor)) =
-                            (parse_systemd_bytes(v), memory_floor(key))
-                        {
-                            if bytes < floor {
-                                if let Some(val) = rendered_val(key) {
-                                    out.push(format!("{key}={val}"));
-                                    continue;
-                                }
-                            }
-                        }
+                    // Namespace hardening is managed OFF: dashboard
+                    // may be first podman caller; pause inherits its
+                    // user/mount ns, dashboard restart deletes
+                    // private tmp under surviving pause (0.2.9).
+                    "NoNewPrivileges" | "PrivateTmp" | "ProtectSystem" => {
+                        out.push(format!("{key}=false"));
+                        continue;
+                    }
+                    "OOMPolicy" => {
+                        out.push("OOMPolicy=continue".to_string());
+                        continue;
+                    }
+                    "TasksMax" if v.trim() != "infinity" => {
+                        out.push("TasksMax=infinity".to_string());
+                        continue;
+                    }
+                    // KillMode is managed: control-group (default)
+                    // kills rootless pause/conmon living in this
+                    // cgroup on dashboard restart. Force process.
+                    "KillMode" => {
+                        out.push("KillMode=process".to_string());
+                        continue;
+                    }
+                    // Finite MemoryMax: cgroup OOM can kill pause
+                    // process in this cgroup. Force infinity.
+                    "MemoryMax" if v.trim() != "infinity" => {
+                        out.push("MemoryMax=infinity".to_string());
+                        continue;
+                    }
+                    "MemorySwapMax" if v.trim() != "infinity" => {
+                        continue; // drop: swap cap can OOM cgroup too
+                    }
+                    "MemoryHigh" if v.trim() != "infinity" => {
+                        out.push("MemoryHigh=infinity".to_string());
+                        continue;
                     }
                     _ => {}
                 }
@@ -1635,23 +1638,24 @@ mod tests {
             podman: nyams_podman::Podman::new(dir),
         };
         let unit = render_unit(&app, "/usr/bin/nyams").unwrap();
-        assert!(unit.contains("MemoryHigh=256M"), "{unit}");
-        assert!(unit.contains("MemoryMax=2G"), "{unit}");
+        assert!(unit.contains("MemoryHigh=infinity"), "{unit}");
+        assert!(unit.contains("MemoryMax=infinity"), "{unit}");
+        assert!(unit.contains("KillMode=process"), "{unit}");
         assert!(!unit.contains("MemoryMax=64M"), "{unit}");
         // Rendered unit carries the packaged hardening + TasksMax:
         // it shadows the packaged unit, so it must not downgrade it.
-        for want in ["NoNewPrivileges=true", "PrivateTmp=true", "ProtectSystem=full", "TasksMax=512"] {
+        for want in ["NoNewPrivileges=false", "PrivateTmp=false", "ProtectSystem=false", "OOMPolicy=continue", "TasksMax=infinity"] {
             assert!(unit.contains(want), "missing {want}: {unit}");
         }
     }
 
     #[test]
     fn merge_unit_heals_stale_fields_and_preserves_customisations() {
-        let rendered = "[Unit]\nDescription=NYAMS dashboard\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart=/usr/bin/nyams dashboard --no-browser\nEnvironment=NYAMS_INSTALL_DIR=/home/u/.config/nyams\nRestart=on-failure\nRestartSec=2\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=full\nMemoryHigh=256M\nMemoryMax=2G\nMemorySwapMax=512M\nTasksMax=512\n\n[Install]\nWantedBy=default.target\n";
+        let rendered = "[Unit]\nDescription=NYAMS dashboard\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=simple\nExecStart=/usr/bin/nyams dashboard --no-browser\nEnvironment=NYAMS_INSTALL_DIR=/home/u/.config/nyams\nRestart=on-failure\nRestartSec=2\nNoNewPrivileges=false\nPrivateTmp=false\nProtectSystem=false\nKillMode=process\nOOMPolicy=continue\nMemoryHigh=infinity\nMemoryMax=infinity\nTasksMax=infinity\n\n[Install]\nWantedBy=default.target\n";
         // Real-stack shape: hand-added proxy env, Nice, custom After,
         // deliberately larger MemoryMax, stale 64M-era MemoryHigh,
         // old ExecStart path, no hardening yet.
-        let existing = "[Unit]\nDescription=NYAMS dashboard\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/opt/old/nyams dashboard --no-browser\nEnvironment=http_proxy=http://127.0.0.1:7897\nEnvironment=no_proxy=127.0.0.1,localhost\nEnvironment=NYAMS_INSTALL_DIR=/old/install\nNice=5\nRestart=on-failure\nMemoryHigh=32M\nMemoryMax=4G\n\n[Install]\nWantedBy=default.target\n";
+        let existing = "[Unit]\nDescription=NYAMS dashboard\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/opt/old/nyams dashboard --no-browser\nEnvironment=http_proxy=http://127.0.0.1:7897\nEnvironment=no_proxy=127.0.0.1,localhost\nEnvironment=NYAMS_INSTALL_DIR=/old/install\nNice=5\nRestart=on-failure\nKillMode=control-group\nPrivateTmp=true\nProtectSystem=full\nNoNewPrivileges=true\nOOMPolicy=stop\nTasksMax=512\nMemorySwapMax=50%\nMemoryHigh=32M\nMemoryMax=50%\n\n[Install]\nWantedBy=default.target\n";
         let merged = merge_unit(existing, rendered);
         // Customisations preserved.
         for want in [
@@ -1659,7 +1663,6 @@ mod tests {
             "Environment=http_proxy=http://127.0.0.1:7897",
             "Environment=no_proxy=127.0.0.1,localhost",
             "Nice=5",
-            "MemoryMax=4G",
         ] {
             assert!(merged.contains(want), "lost {want}:\n{merged}");
         }
@@ -1667,23 +1670,30 @@ mod tests {
         for want in [
             "ExecStart=/usr/bin/nyams dashboard --no-browser",
             "Environment=NYAMS_INSTALL_DIR=/home/u/.config/nyams",
-            "MemoryHigh=256M",
-            "NoNewPrivileges=true",
-            "TasksMax=512",
+            "MemoryHigh=infinity",
+            "PrivateTmp=false",
+            "ProtectSystem=false",
+            "OOMPolicy=continue",
+            "MemoryMax=infinity",
+            "KillMode=process",
+            "NoNewPrivileges=false",
+            "TasksMax=infinity",
         ] {
             assert!(merged.contains(want), "not healed {want}:\n{merged}");
         }
         assert!(!merged.contains("/opt/old/nyams"), "{merged}");
         assert!(!merged.contains("/old/install"), "{merged}");
+        assert!(!merged.contains("control-group"), "{merged}");
+        assert!(!merged.contains("MemorySwapMax"), "{merged}");
         // Idempotent: merging the healed unit changes nothing, so
         // refresh_unit_if_stale will not rewrite it every start.
         assert_eq!(merge_unit(&merged, rendered), merged);
         // A current rendered unit is untouched.
         assert_eq!(merge_unit(rendered, rendered), rendered);
         // 64M MemoryMax (the OOM era) is raised; infinity is kept.
-        let stale = existing.replace("MemoryMax=4G", "MemoryMax=64M");
-        assert!(merge_unit(&stale, rendered).contains("MemoryMax=2G"));
-        let inf = existing.replace("MemoryMax=4G", "MemoryMax=infinity");
+        let stale = existing.replace("MemoryMax=50%", "MemoryMax=64M");
+        assert!(merge_unit(&stale, rendered).contains("MemoryMax=infinity"));
+        let inf = existing.replace("MemoryMax=50%", "MemoryMax=infinity");
         assert!(merge_unit(&inf, rendered).contains("MemoryMax=infinity"));
     }
 

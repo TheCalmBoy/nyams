@@ -106,7 +106,7 @@ pub fn podman_pause(ctx: &Ctx) -> Vec<Outcome> {
             "podman pause process / runtime state is corrupt; podman cannot list or start any container: {}",
             ctx.podman_pause_error.trim()
         ),
-        "podman system migrate (stops ALL your rootless containers, not just nyams, and restarts none; deletes nothing), then nyams start; or use the dashboard Repair Podman button. If migrate fails the same way, reboot yourself, then nyams start",
+        "podman system migrate (stops ALL your rootless containers, not just nyams, and restarts none; deletes nothing), then nyams start; or use the dashboard Repair Podman button. If migrate fails the same way, reboot yourself, then nyams start. Diagnose recurrence: journalctl --user -u nyams-dashboard.service --since -2h (restart/OOM kills pause if it lived in dashboard cgroup; fixed 0.2.9 KillMode=process), journalctl --user -b -p warning | grep -i oom",
     )]
 }
 

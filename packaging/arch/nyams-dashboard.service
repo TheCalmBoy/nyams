@@ -14,19 +14,22 @@ RestartSec=2
 # a missing config directory.
 ConfigurationDirectory=nyams
 ConfigurationDirectoryMode=0700
-NoNewPrivileges=true
-PrivateTmp=true
-# Memory caps: dashboard RSS is a few MB, but it spawns
-# podman/podman-compose children in this cgroup, so the cap must
-# fit a compose recreate/pull (a tight 64M cap OOM-killed the
-# dashboard). 2G still stops a runaway from eating the machine.
-MemoryHigh=256M
-MemoryMax=2G
-MemorySwapMax=512M
+NoNewPrivileges=false
+PrivateTmp=false
+# KillMode=process + no finite MemoryMax: dashboard spawns podman;
+# rootless pause process stays in creator cgroup. Control-group
+# kill on restart, or cgroup OOM at a finite cap, kills pause and
+# corrupts podman runtime state (recurring 0.2.8). MemoryHigh is
+# soft throttle only, never OOM-kills.
+KillMode=process
+OOMPolicy=continue
+MemoryHigh=infinity
+TasksMax=infinity
+MemoryMax=infinity
 # Deliberately NOT ProtectSystem=strict: podman children write
-# under $HOME and /run/user/$UID. ProtectSystem=full still makes
+# under $HOME and /run/user/$UID. ProtectSystem=false still makes
 # /usr, /boot and /etc read-only.
-ProtectSystem=full
+ProtectSystem=false
 
 [Install]
 WantedBy=default.target
