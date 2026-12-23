@@ -11,8 +11,12 @@
 //! - compose is always `podman compose --project-name nyams
 //!   --file podman-compose.yml …` run with cwd = install dir;
 //! - finite timeouts everywhere (ps 30s, stop/down 300s, up/pull 900s)
-//!   so a hung podman cannot hang the CLI/dashboard forever; the child
-//!   is killed on expiry and partial output is returned in the error;
+//!   so a hung podman cannot hang the CLI/dashboard forever; on expiry
+//!   the child's whole process group is killed (captured/streaming
+//!   children run in their own group — see [`own_process_group`]) so a
+//!   timed-out `podman compose up/pull` cannot leave the podman-compose
+//!   grandchild running and mutating after nyams reports failure and
+//!   releases the mutator lock, and partial output is returned;
 //! - service/container names are validated before spawning, so a name
 //!   like `--all` can never be read as a flag by podman;
 //! - `ps` is filtered to this install's compose project and the
@@ -140,6 +144,56 @@ impl Error {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Error::NotFound { .. })
     }
+    /// Rootless pause-process / corrupt-runtime-state failure class
+    /// (see [`is_pause_process_failure`]).
+    pub fn is_pause_process_failure(&self) -> bool {
+        is_pause_process_failure(self.detail())
+    }
+}
+
+/// The exact rootless failure the user hit (2026-12-23, `podman ps`
+/// exit 125): the pause process that holds the rootless user
+/// namespace is gone/corrupt, so *every* podman command fails before
+/// it can even list containers. Cumulative fixture — keep verbatim.
+pub const PAUSE_PROCESS_FIXTURE: &str = "fatal error; invalid internal status, unable to create a new pause process: open /run/user/1000/containers/overlay-containers/<id>/userdata/conmon.pid: no such file";
+
+/// Typed confirmation the dashboard requires before it will run
+/// `podman system migrate` (see [`PAUSE_PROCESS_RECOVERY`]).
+pub const PAUSE_PROCESS_CONFIRM: &str = "migrate";
+
+/// Accurate consequences of the recovery, shared by dashboard,
+/// doctor and start so no surface invents its own version.
+/// `podman system migrate` (podman-system-migrate(1)) stops ALL of
+/// the user's running rootless containers — not just nyams — and
+/// the pause process; it does not restart anything and does not
+/// delete containers, images, volumes or media. A fresh pause
+/// process is created by the next podman command, after which
+/// `nyams start` brings the nyams stack back (other containers stay
+/// stopped until their owner starts them). If migrate itself fails
+/// with the same error, podman's own advice is a reboot — manual,
+/// never automatic.
+pub const PAUSE_PROCESS_RECOVERY: &str = "Podman's rootless pause process / runtime state is corrupt, so podman cannot list or start any container. \
+Recovery is `podman system migrate`: it stops ALL of your rootless containers (not just nyams) and the pause process, \
+and does not restart them; it does not delete containers, images, volumes or media. \
+After it succeeds, run `nyams start` to bring the nyams stack back (any other containers stay stopped until you start them). \
+Nyams never runs migrate or reboots on its own. If migrate itself fails with the same error, reboot the machine yourself, then run `nyams start`.";
+
+/// Is this podman stderr the pause-process/corrupt-state class?
+/// Podman's phrasings across versions: "fatal error, invalid
+/// internal status, unable to create a new pause process: … Try
+/// running \"podman system migrate\" and if that doesn't work reboot
+/// to recover", the older "invalid internal status, try resetting
+/// the pause process with …", and the user's conmon.pid variant
+/// ([`PAUSE_PROCESS_FIXTURE`]). Deliberately narrow: a generic
+/// "no such container", a paused container, or a permission error
+/// is NOT this class and must never trigger a migrate offer.
+pub fn is_pause_process_failure(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("unable to create a new pause process")
+        || t.contains("invalid internal status")
+        || t.contains("resetting the pause process")
+        || (t.contains("pause process")
+            && (t.contains("conmon.pid") || t.contains("overlay-containers")))
 }
 
 impl fmt::Display for Error {
@@ -313,6 +367,12 @@ impl Podman {
     pub fn project_name(&self) -> &str {
         &self.project
     }
+    /// The podman binary this client runs (argv[0] for callers
+    /// building their own argv, e.g. doctor's ps snapshot — they
+    /// must not hardcode "podman" and silently bypass injection).
+    pub fn binary(&self) -> &std::ffi::OsStr {
+        &self.binary
+    }
     pub fn expected_install_id(&self) -> Option<&str> {
         self.install_id.as_deref()
     }
@@ -398,6 +458,7 @@ impl Podman {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        own_process_group(&mut cmd);
         let mut child = spawn(&mut cmd, argv)?;
         // Readers tail-cap into shared buffers as bytes arrive; there
         // is no queue for output to pile up in while we wait.
@@ -452,6 +513,7 @@ impl Podman {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        own_process_group(&mut cmd);
         let mut child = spawn(&mut cmd, argv)?;
         let (tx, rx) = mpsc::sync_channel::<String>(STREAM_QUEUE_CHUNKS);
         for pipe in [child.stdout.take().map(Pipe::Out), child.stderr.take().map(Pipe::Err)]
@@ -546,7 +608,7 @@ impl Podman {
                     }
                     Ok(None) => {
                         if deadline.is_some_and(|d| Instant::now() >= d) {
-                            let _ = child.kill();
+                            kill_process_group(&mut child);
                             let _ = child.wait();
                             // Drain whatever is already queued (at most
                             // STREAM_QUEUE_CHUNKS pieces), briefly.
@@ -586,7 +648,8 @@ impl Podman {
     }
 
     /// Run argv inheriting this process's stdio (interactive `logs -f`).
-    /// No timeout; Ctrl-C reaches the child through the terminal.
+    /// No timeout and deliberately NO own process group: Ctrl-C must
+    /// reach the child through the terminal's foreground group.
     pub fn run_inherit(&self, argv: &[String], cwd: Option<&Path>) -> Result<Output> {
         let mut cmd = self.command(argv, cwd);
         let mut child = spawn(&mut cmd, argv)?;
@@ -659,6 +722,22 @@ impl Podman {
         ];
         let out = self.run(&argv, None, TIMEOUT_PS)?;
         Ok(out.stdout.lines().next().unwrap_or("").trim().to_owned())
+    }
+
+    /// `podman system migrate` — pause-process recovery ONLY.
+    /// Stops ALL of the user's rootless containers and the pause
+    /// process and restarts nothing (see [`PAUSE_PROCESS_RECOVERY`]).
+    /// Callers must have explicit user confirmation and must have
+    /// re-probed that podman is actually in the pause-process
+    /// failure class; never call this automatically, on a timer, or
+    /// as a generic "podman is broken" hammer.
+    pub fn system_migrate(&self) -> Result<Output> {
+        let argv = vec![
+            self.binary.to_string_lossy().into_owned(),
+            "system".into(),
+            "migrate".into(),
+        ];
+        self.run(&argv, None, TIMEOUT_STOP)
     }
 
     /// True only for containers carrying this project's compose
@@ -1028,13 +1107,67 @@ enum WaitOutcome {
     Io(std::io::Error),
 }
 
+/// Put a captured/streaming child in its own process group
+/// (pgid == child pid), so a timeout can kill the whole tree —
+/// `podman` → `podman-compose` → its `podman` subprocesses — with
+/// one `killpg`, instead of orphaning grandchildren that keep
+/// mutating after nyams reports failure. Same session/terminal as
+/// the parent (unlike `setsid`); the trade-off is that terminal
+/// Ctrl-C no longer reaches these children directly, only nyams —
+/// acceptable for captured runs (stdin is null, output is piped),
+/// and `run_inherit` keeps the foreground group for interactive use.
+/// Containers themselves are not in this group (conmon detaches),
+/// so killing the group kills clients, never running containers.
+pub fn own_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// SIGKILL the child's whole process group, falling back to
+/// `child.kill()` if the group signal fails (already gone, or a
+/// child that was not spawned via [`own_process_group`]). Call
+/// BEFORE `child.wait()`: while the child is unreaped its pid
+/// cannot be recycled, so `-pid` still names its group and cannot
+/// have been reused by an unrelated group. No SIGTERM grace: the
+/// timeout already expired, and a compose tree that ignores TERM
+/// would keep mutating past the reported failure — the previous
+/// behaviour was SIGKILL of the direct child, this only widens it
+/// to the tree that child spawned.
+pub fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pid = child.id();
+        if pid > 1 {
+            if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill(2) with a negative pid signals the
+            // process group; both arguments are plain ints and the
+            // call has no memory effects. ESRCH (group already
+            // empty) is expected and ignored via the fallback.
+            if unsafe { kill(-pid, SIGKILL) } == 0 {
+                return;
+            }
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 fn wait_with_timeout(child: &mut Child, deadline: Instant) -> WaitOutcome {
     loop {
         match child.try_wait() {
             Ok(Some(s)) => return WaitOutcome::Exited(s),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_process_group(child);
                     let _ = child.wait();
                     return WaitOutcome::TimedOut;
                 }
@@ -1964,6 +2097,8 @@ case "$1" in
   compose)
     case "$*" in
       *failme*) echo "boom on stderr" >&2; exit 3;;
+      *orphanrun*) (sleep 1; echo orphan > "DIRPATH/orphan-run.txt") & echo started; sleep 30;;
+      *orphanstream*) (sleep 1; echo orphan > "DIRPATH/orphan-stream.txt") & echo started; sleep 30;;
       *sleepme*) echo started; sleep 30;;
       *floodme*) head -c 3000000 /dev/zero | tr '\000' 'x'; echo; echo flood-done >&2;;
       *"ps --quiet"*) echo abc123;;
@@ -1973,7 +2108,7 @@ case "$1" in
   *) echo "direct ok: $*";;
 esac
 "#;
-        std::fs::write(&script, script_body.replace("LOGPATH", &dir.join("argv.log").to_string_lossy()).replace("PSPATH", &dir.join("ps.json").to_string_lossy())).unwrap();
+        std::fs::write(&script, script_body.replace("DIRPATH", &dir.to_string_lossy()).replace("LOGPATH", &dir.join("argv.log").to_string_lossy()).replace("PSPATH", &dir.join("ps.json").to_string_lossy())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("ps.json"), PS_JSON).unwrap();
         script
@@ -2143,6 +2278,44 @@ esac
     }
 
 
+    // S1-4: a timeout must kill the whole compose tree, not just
+    // the direct child. The fake spawns a grandchild that writes a
+    // marker 1s later (i.e. after the 300ms timeout fires); if only
+    // the child were killed, the orphan would survive and write it.
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_timeout_kills_grandchildren_not_just_child() {
+        let (pm, dir, _log) = client("orphan");
+        let err = pm
+            .run(
+                &pm.compose_command(&["up", "orphanrun"]),
+                Some(pm.install_dir()),
+                Duration::from_millis(300),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }), "{err:?}");
+        let err = pm
+            .run_streaming(
+                &pm.compose_command(&["up", "orphanstream"]),
+                Some(pm.install_dir()),
+                Some(Duration::from_millis(300)),
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }), "{err:?}");
+        // Past the grandchildren's 1s write deadline (both spawned
+        // before their timeouts, ~600ms ago at this point).
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !dir.join("orphan-run.txt").exists(),
+            "captured-run grandchild survived the timeout kill"
+        );
+        assert!(
+            !dir.join("orphan-stream.txt").exists(),
+            "streaming-run grandchild survived the timeout kill"
+        );
+    }
+
     #[test]
     fn project_name_default_keeps_nyams_other_installs_suffixed() {
         let home = Path::new("/home/tester");
@@ -2278,5 +2451,60 @@ esac
         assert!(max_piece <= MAX_STREAM_CHUNK_BYTES + 1, "piece {max_piece}");
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), MAX_CAPTURE_BYTES);
+    }
+
+    #[test]
+    fn pause_process_failure_classification_exact_fixture_and_variants() {
+        // The user's exact 2026-12-23 dashboard error (exit 125).
+        assert!(is_pause_process_failure(PAUSE_PROCESS_FIXTURE));
+        assert!(is_pause_process_failure(&format!("Error: {PAUSE_PROCESS_FIXTURE}")));
+        // Podman's other phrasings of the same class.
+        for variant in [
+            "Error: fatal error, invalid internal status, unable to create a new pause process: cannot re-exec process to join the existing user namespace. Try running \"podman system migrate\" and if that doesn't work reboot to recover",
+            "ERRO[0000] invalid internal status, try resetting the pause process with \"podman system migrate\"",
+            "unable to create a new pause process: open /run/user/1000/libpod/tmp/pause.pid: no such file or directory",
+        ] {
+            assert!(is_pause_process_failure(variant), "{variant}");
+        }
+        // NOT this class: never offer migrate for these.
+        for other in [
+            "Error: no container with name or ID \"sonarr\" found: no such container",
+            "Error: container is paused",
+            "Error: pause process is running", // no corrupt-state marker
+            "permission denied",
+            "Error: short-name \"jellyfin\" did not resolve to an alias",
+            "",
+        ] {
+            assert!(!is_pause_process_failure(other), "{other}");
+        }
+        // Guidance must state the real consequences, not "restart".
+        for needle in [
+            "podman system migrate",
+            "ALL of your rootless containers",
+            "does not restart them",
+            "does not delete",
+            "nyams start",
+            "never runs migrate or reboots on its own",
+        ] {
+            assert!(PAUSE_PROCESS_RECOVERY.contains(needle), "{needle}");
+        }
+        // Error carries the classification from its detail.
+        let err = Error::Exit {
+            argv: vec!["podman".into(), "ps".into()],
+            code: Some(125),
+            stdout: String::new(),
+            stderr: PAUSE_PROCESS_FIXTURE.to_string(),
+        };
+        assert!(err.is_pause_process_failure());
+    }
+
+    #[test]
+    fn system_migrate_argv_is_exactly_podman_system_migrate() {
+        let (pm, _dir, log) = client("migrate");
+        pm.system_migrate().unwrap();
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains("system migrate"), "{log}");
+        assert!(!log.contains("--new-runtime"), "{log}");
+        assert!(!log.contains("reboot"), "{log}");
     }
 }

@@ -378,6 +378,7 @@ mod tests {
             env_raw: String::new(),
             compose_raw: compose.to_string(),
             ps_snapshot: ps.to_string(),
+            podman_pause_error: String::new(),
             probe_timeout: Duration::from_secs(2),
         }
     }

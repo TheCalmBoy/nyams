@@ -188,12 +188,11 @@ pub fn wiring_curl_args(app: &str, url: &str) -> Vec<String> {
 /// case was reported as "cannot reach qBittorrent"). `None` =
 /// the probe itself could not run or produced no output.
 fn run_wiring_probe(args: &[String], timeout: Duration) -> Option<String> {
-    let mut child = Command::new("podman")
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut command = Command::new("podman");
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Own group: a timeout kills the exec/curl tree, not just podman.
+    super::host::own_process_group(&mut command);
+    let mut child = command.spawn().ok()?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -207,7 +206,7 @@ fn run_wiring_probe(args: &[String], timeout: Duration) -> Option<String> {
             }
             Ok(None) => {
                 if Instant::now() > deadline {
-                    let _ = child.kill();
+                    super::host::kill_process_group(&mut child);
                     let _ = child.wait();
                     return None;
                 }

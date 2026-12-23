@@ -6,7 +6,7 @@ use nyams_doctor::doctor::api::{
 };
 use nyams_doctor::doctor::config::{compose_drift, env_lint, known_keys, parse_env};
 use nyams_doctor::doctor::containers::states;
-use nyams_doctor::doctor::host::{disk_outcome, parse_df};
+use nyams_doctor::doctor::host::{disk_outcome, parse_df, podman_pause};
 use nyams_doctor::doctor::render::{render_json, render_text};
 use nyams_doctor::doctor::wiring::{
     expected_qbit_host, qbit_host_for_arr, wiring_curl_args, wiring_outcome, wiring_outcome_for,
@@ -24,6 +24,7 @@ fn ctx(env: &str, compose: &str, ps: &str) -> Ctx {
         env_raw: env.to_string(),
         compose_raw: compose.to_string(),
         ps_snapshot: ps.to_string(),
+        podman_pause_error: String::new(),
         probe_timeout: Duration::from_secs(2),
     }
 }
@@ -1471,4 +1472,34 @@ fn qbit_conf_mismatch_hints_in_doctor_messages() {
     assert!(out[0].detail.contains("binds the WebUI to loopback only"), "{}", out[0].detail);
     assert!(!out[0].detail.contains(hash_sentinel), "hash leaked: {}", out[0].detail);
     assert_eq!(server.join().unwrap().len(), 3);
+}
+
+
+// Pause-process/corrupt-state: podman --version passes and the ps
+// snapshot is empty, so podman.pause is the FAIL that names it.
+// Exact user fixture (2026-12-23, exit 125).
+#[test]
+fn podman_pause_process_fails_with_migrate_guidance() {
+    let mut c = ctx("", "", "");
+    c.podman_pause_error = "fatal error; invalid internal status, unable to create a new pause process: open /run/user/1000/containers/overlay-containers/<id>/userdata/conmon.pid: no such file".to_string();
+    let out = podman_pause(&c);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(has(&out, "podman.pause", Status::Fail));
+    assert!(out[0].detail.contains("conmon.pid"), "{}", out[0].detail);
+    let fix = out[0].fix.as_deref().unwrap();
+    for needle in [
+        "podman system migrate",
+        "ALL your rootless containers",
+        "restarts none",
+        "nyams start",
+        "reboot yourself",
+    ] {
+        assert!(fix.contains(needle), "{needle}: {fix}");
+    }
+    assert_eq!(exit_code(&out), 1);
+    // No pause error captured = no row (healthy or other failure).
+    assert!(podman_pause(&ctx("", "", "")).is_empty());
+    let mut c = ctx("", "", "");
+    c.podman_pause_error = "   ".to_string();
+    assert!(podman_pause(&c).is_empty());
 }

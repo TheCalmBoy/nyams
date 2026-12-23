@@ -20,21 +20,26 @@ use crate::App;
 /// (the podman.present check FAILs with the reason). Podman answering
 /// with zero containers -> "\n": non-empty, zero rows, so the check
 /// FAILs "no nyams containers exist" instead of skipping.
-fn ps_snapshot(app: &App) -> String {
-    let argv: Vec<String> = [
-        "podman",
-        "ps",
-        "-a",
-        "--format",
-        "{{.Names}}\\t{{.State}}\\t{{.Networks}}\\t{{.Ports}}",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect();
+/// (snapshot, pause_error): pause_error is the ps stderr only when
+/// it is the rootless pause-process/corrupt-state class, so doctor
+/// can FAIL `podman.pause` with the migrate guidance instead of a
+/// misleading podman.present PASS + containers SKIP. Other ps
+/// failures keep the empty snapshot (containers SKIP; the
+/// podman.present check FAILs with the reason).
+fn ps_snapshot(app: &App) -> (String, String) {
+    let mut argv: Vec<String> = vec![app.podman.binary().to_string_lossy().into_owned()];
+    argv.extend(
+        ["ps", "-a", "--format", "{{.Names}}\\t{{.State}}\\t{{.Networks}}\\t{{.Ports}}"]
+            .iter()
+            .map(|s| (*s).to_string()),
+    );
     match app.podman.run(&argv, None, TIMEOUT_PS) {
-        Ok(out) if out.stdout.trim().is_empty() => "\n".to_string(),
-        Ok(out) => out.stdout,
-        Err(_) => String::new(),
+        Ok(out) if out.stdout.trim().is_empty() => ("\n".to_string(), String::new()),
+        Ok(out) => (out.stdout, String::new()),
+        Err(e) if e.is_pause_process_failure() => {
+            (String::new(), e.detail().trim().to_string())
+        }
+        Err(_) => (String::new(), String::new()),
     }
 }
 
@@ -44,12 +49,14 @@ pub fn outcomes(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
     // to report from env_raw. Unknown keys stay visible to env.unknown.
     let (env, _dups) = doctor::config::parse_env(&env_raw);
     let compose_raw = std::fs::read_to_string(app.compose_path()).unwrap_or_default();
+    let (ps_snapshot, podman_pause_error) = ps_snapshot(app);
     let ctx = Ctx {
         install_dir: app.install_dir.clone(),
         env,
         env_raw,
         compose_raw,
-        ps_snapshot: ps_snapshot(app),
+        ps_snapshot,
+        podman_pause_error,
         // Loopback probes run in parallel; 2s each bounds the total.
         probe_timeout: Duration::from_secs(2),
     };
@@ -338,6 +345,50 @@ mod tests {
             notes.iter().any(|n| n.contains("could not write")),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn pause_process_ps_failure_is_doctor_fail_and_fix_never_migrates() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut app, dir) = tmp_app("pause");
+        std::fs::write(dir.join(".env"), "WATCHTOWER_ENABLED=false\n").unwrap();
+        let script = dir.join("podman");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}/calls.log\"\n\
+                 case \"$1\" in\n\
+                 \x20 --version) echo 'podman version 5.3.1';;\n\
+                 \x20 ps) echo '{}' >&2; exit 125;;\n\
+                 \x20 *) echo \"direct ok: $@\";;\n\
+                 esac\n",
+                dir.display(),
+                nyams_podman::PAUSE_PROCESS_FIXTURE
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
+
+        // Snapshot capture classifies the exact fixture.
+        let (snapshot, pause_error) = ps_snapshot(&app);
+        assert!(snapshot.is_empty());
+        assert!(pause_error.contains("conmon.pid"), "{pause_error}");
+
+        let out = outcomes(&app);
+        let row = out.iter().find(|o| o.id == "podman.pause").unwrap_or_else(|| {
+            panic!("no podman.pause row: {:?}", out.iter().map(|o| &o.id).collect::<Vec<_>>())
+        });
+        assert_eq!(row.status, doctor::Status::Fail);
+        assert!(row.fix.as_deref().unwrap().contains("podman system migrate"));
+        assert_eq!(doctor::exit_code(&out), 1);
+
+        // --fix applies only its deterministic fixes; migrate stops
+        // every rootless container, so it is never one of them.
+        let (_notes, _failed) = apply_fixes(&app);
+        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(!calls.contains("system migrate"), "{calls}");
+        assert!(!calls.contains("reboot"), "{calls}");
     }
 }
 

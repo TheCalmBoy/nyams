@@ -2,6 +2,7 @@ use nyams_dashboard::sha256::sha256;
 use nyams_dashboard::{Config, Dashboard};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn start(password: &str, max_conns: usize) -> u16 {
@@ -723,4 +724,45 @@ fn origin_null_or_absent_falls_back_to_sec_fetch_and_referer() {
         assert!(r.contains(&format!("<a href=\"http://127.0.0.1:{port}/\">")),
             "headers {extra:?} rejection lacks exact URL: {r:.300}");
     }
+}
+
+#[test]
+fn state_fresh_flag_forwarded_only_for_fresh_1_and_only_when_authed() {
+    // Recording builder: the crate must forward exactly the UI's
+    // `?fresh=1&_=<ts>` probe as fresh=true; the `_` cache-buster
+    // alone, fresh=0, and a bare poll are normal (false), and an
+    // unauthenticated fresh probe never reaches the builder.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = Config::new("hunter2");
+    cfg.state_json = Arc::new(move |fresh| {
+        recorded.lock().unwrap().push(fresh);
+        "{\"services\":[]}".to_string()
+    });
+    let dash = Dashboard::new(cfg);
+    std::thread::spawn(move || { let _ = dash.serve_listener(listener); });
+
+    let get = |target: &str, cookie: &str| raw(port, &format!(
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{cookie}\r\n"));
+
+    let r = get("/api/state?fresh=1&_=123", "");
+    assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+    assert!(seen.lock().unwrap().is_empty(), "unauthed probe reached builder");
+
+    let sid = session_cookie(&login(port, "hunter2", ""));
+    let cookie = format!("Cookie: nyams_session={sid}\r\n");
+    for target in [
+        "/api/state",
+        "/api/state?fresh=1&_=123",
+        "/api/state?fresh=0&_=123",
+        "/api/state?_=123",
+        "/api/state?fresh=true",
+    ] {
+        let r = get(target, &cookie);
+        assert!(r.starts_with("HTTP/1.1 200"), "{target}: {r}");
+        assert!(r.contains("Cache-Control: no-store"), "{target}: {r}");
+    }
+    assert_eq!(*seen.lock().unwrap(), vec![false, true, false, false, false]);
 }

@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "nyams"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "nyams-arr",
  "nyams-backup",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "nyams-arr"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde_json",
  "ureq",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "nyams-backup"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "flate2",
  "sha2",
@@ -295,30 +295,30 @@ dependencies = [
 
 [[package]]
 name = "nyams-cli"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "nyams-compose"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "nyams-config"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "nyams-dashboard"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "nyams-doctor"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "nyams-config",
 ]
 
 [[package]]
 name = "nyams-podman"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "once_cell"

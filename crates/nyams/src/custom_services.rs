@@ -209,6 +209,21 @@ fn check_install_rest(service: &str, rest: &[&str], volume: &str) -> Result<(), 
     };
     match *first {
         "config" | "data" => {
+            // A custom service named like a built-in (sonarr with
+            // Sonarr disabled/external) must not claim that
+            // built-in's config/data as its "own" directory.
+            const BUILTIN_DIRS: &[&str] = &[
+                "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr",
+                "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr", "seerr",
+                "unpackerr", "recyclarr", "watchtower", "gluetun",
+            ];
+            if rest.get(1).is_some_and(|d| BUILTIN_DIRS.contains(d)) {
+                return reject(&format!(
+                    "mounts {first}/{} (a built-in service's config/data holds API \
+                     keys and databases)",
+                    rest[1]
+                ));
+            }
             if rest.get(1) != Some(&service) {
                 return reject(&format!(
                     "mounts {first}/ outside its own {first}/{service} directory \
@@ -219,12 +234,16 @@ fn check_install_rest(service: &str, rest: &[&str], volume: &str) -> Result<(), 
         "backups" | "tmp_backup" => {
             return reject("mounts the backups directory (archives contain .env secrets)");
         }
-        "jobs.json" | "qbit-state.json" | "dashboard.log" | "podman-compose.yml"
-        | "custom-services.yml" | ".nyams-install" => {
+        "jobs.json" | "qbit-state.json" | "podman-compose.yml" | "custom-services.yml"
+        | ".nyams-install" => {
             return reject("mounts a nyams state/config file");
         }
         f if f.starts_with(".env") || f.starts_with(".jobs") => {
             return reject("mounts a secrets file (.env*)");
+        }
+        // dashboard.log and its rotations (dashboard.log.1, …).
+        f if f.starts_with("dashboard.log") => {
+            return reject("mounts a nyams state/config file");
         }
         _ => {}
     }
@@ -275,25 +294,54 @@ fn validate_volume_lexical(service: &str, volume: &str) -> Result<(), String> {
 /// Canonical form of `path`, resolving symlinks in the nearest
 /// existing ancestor when the tail does not exist yet (a volume
 /// source dir is often created by the container on first start).
+/// A dangling symlink ancestor is resolved through its target too:
+/// canonicalize fails on it, but a bind mount would still follow
+/// it (and create the target), so treating it as a plain in-tree
+/// name would let `install/mine -> /etc/…` escape. Depth-capped
+/// so a symlink loop fails closed, not a hang. Mirrors
+/// `canonical_nearest` in the compose crate's volume validation.
 fn canonical_nearest(path: &Path) -> PathBuf {
-    let mut anc = path.to_path_buf();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(canon) = anc.canonicalize() {
-            let mut out = canon;
-            for part in suffix.iter().rev() {
-                out.push(part);
-            }
-            return out;
+    fn inner(path: &Path, depth: u32) -> PathBuf {
+        if depth > 40 {
+            return path.to_path_buf();
         }
-        match anc.file_name() {
-            Some(name) => {
-                suffix.push(name.to_os_string());
-                anc.pop();
+        let mut anc = path.to_path_buf();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(&anc) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(&anc) {
+                        let mut resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            anc.parent()
+                                .map(|p| p.join(&target))
+                                .unwrap_or(target)
+                        };
+                        for part in suffix.iter().rev() {
+                            resolved.push(part);
+                        }
+                        return inner(&resolved, depth + 1);
+                    }
+                }
             }
-            None => return path.to_path_buf(),
+            if let Ok(canon) = anc.canonicalize() {
+                let mut out = canon;
+                for part in suffix.iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            match anc.file_name() {
+                Some(name) => {
+                    suffix.push(name.to_os_string());
+                    anc.pop();
+                }
+                None => return path.to_path_buf(),
+            }
         }
     }
+    inner(path, 0)
 }
 
 /// On-disk volume checks at load time: literal install paths get
@@ -370,7 +418,9 @@ fn validate_volume_on_disk(
     // Wherever it came from, a source resolving into the install
     // must pass the secret-mount rules on its resolved rest
     // (e.g. config/<own> symlinked to ../backups or config/sonarr).
-    if resolved == install_canon {
+    // Equal to, or an ancestor of, the install dir (media root
+    // above the install) exposes the whole tree, .env included.
+    if install_canon.starts_with(&resolved) {
         return check_install_rest(&service.name, &[], volume);
     }
     if let Ok(rest) = resolved.strip_prefix(&install_canon) {
@@ -807,6 +857,7 @@ services:
             "${INSTALL_DIRECTORY}/.env:/x:ro",
             "${INSTALL_DIRECTORY}/.env.pre-rust:/x:ro",
             "${INSTALL_DIRECTORY}/jobs.json:/x:ro",
+            "${INSTALL_DIRECTORY}/dashboard.log.1:/x:ro",
             "${INSTALL_DIRECTORY}/podman-compose.yml:/x:ro",
             "${INSTALL_DIRECTORY}:/x",
             "${INSTALL_DIRECTORY}/./config:/x",
@@ -822,6 +873,13 @@ services:
                 "must reject {volume}"
             );
         }
+        // Impersonation: a custom service named like a built-in
+        // must not claim that built-in's config as its own.
+        assert!(parse_custom_services(
+            "services:\n  sonarr:\n    image: docker.io/library/nginx:latest\n    \
+             volumes:\n      - \"${INSTALL_DIRECTORY}/config/sonarr:/config\"\n"
+        )
+        .is_err());
         for volume in [
             "${INSTALL_DIRECTORY}/config/mine:/config",
             "${INSTALL_DIRECTORY}/config/mine/sub:/config",
@@ -856,11 +914,15 @@ services:
         fs::create_dir_all(install.join("backups")).unwrap();
         fs::create_dir_all(media.join("mine")).unwrap();
         // Symlinks: install/mine -> outside, media/link -> outside,
-        // config/mine -> ../backups (secret area via own-name path).
+        // config/mine -> ../backups (secret area via own-name path),
+        // install/dangle -> outside/not-created (dangling: a bind
+        // mount would follow it and create the target).
         std::os::unix::fs::symlink(&outside, install.join("mine")).unwrap();
         std::os::unix::fs::symlink(&outside, media.join("link")).unwrap();
         fs::create_dir_all(install.join("config")).unwrap();
         std::os::unix::fs::symlink(install.join("backups"), install.join("config/mine"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.join("not-created"), install.join("dangle"))
             .unwrap();
 
         let write = |volume: &str| {
@@ -870,6 +932,8 @@ services:
             "${INSTALL_DIRECTORY}/mine:/config",
             "${INSTALL_DIRECTORY}/config/mine:/config",
             "${MEDIA_DIRECTORY}/link:/media",
+            "${INSTALL_DIRECTORY}/dangle:/config",
+            "${INSTALL_DIRECTORY}/dangle/sub:/config",
         ] {
             write(volume);
             let err = load_custom_services_with_media(&install, Some(&media)).unwrap_err();
@@ -890,6 +954,10 @@ services:
                 .len(),
             1
         );
+        // Media root above the install: mounting it exposes the
+        // whole install tree.
+        write("${MEDIA_DIRECTORY}:/x:ro");
+        assert!(load_custom_services_with_media(&install, Some(&root)).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

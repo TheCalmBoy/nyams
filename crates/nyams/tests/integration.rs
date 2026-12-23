@@ -1218,7 +1218,7 @@ fn state_json_shape_keys_types_and_summary_arithmetic() {
     let fixture = state_json_fixture(&cfg, &rendered);
 
     let mut dash_cfg = nyams_dashboard::Config::new(ADMIN_SECRET);
-    dash_cfg.state_json = Arc::new(move || fixture.clone());
+    dash_cfg.state_json = Arc::new(move |_fresh| fixture.clone());
     let port = start_dashboard(dash_cfg);
     let host = format!("127.0.0.1:{port}");
     let sid = session_cookie(&do_login(port, &host, "", ADMIN_SECRET));
@@ -1521,6 +1521,7 @@ fn doctor_ctx(env_raw: &str, compose_raw: &str, ps: &str) -> nyams_doctor::docto
         env_raw: env_raw.to_string(),
         compose_raw: compose_raw.to_string(),
         ps_snapshot: ps.to_string(),
+        podman_pause_error: String::new(),
         probe_timeout: Duration::from_millis(100),
     }
 }

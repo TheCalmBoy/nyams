@@ -183,6 +183,25 @@ pub fn compose_config_for(
     app: &App,
     cfg: &nyams_config::Config,
 ) -> Result<ComposeConfig, String> {
+    compose_config_from(app, cfg, &app.install_dir)
+}
+
+/// As [`compose_config_for`], but `custom-services.yml` is read from
+/// `custom_services_dir` instead of the install dir. Restore staging
+/// is the one caller: the compose file is written into the staging
+/// tree (so the restored custom services must come from there), while
+/// every identity/path baked into the render — `install_directory`
+/// bind mounts, the `nyams.install-id` label, the project name —
+/// must already name the LIVE install dir the staging tree will be
+/// renamed onto. Rendering with the staging dir as the install dir
+/// (the old restore path) stamped containers with the staging
+/// install-id and staging mount paths: after the swap they were
+/// foreign to `is_managed` and invisible to status/direct ops.
+pub(crate) fn compose_config_from(
+    app: &App,
+    cfg: &nyams_config::Config,
+    custom_services_dir: &std::path::Path,
+) -> Result<ComposeConfig, String> {
     let media_service = if !cfg.media_server_enabled || cfg.media_server_mode == CfgMode::External {
         MediaService::None
     } else {
@@ -250,7 +269,15 @@ pub fn compose_config_for(
         lan_services: parse_lan_services(&cfg.lan_services)?,
         dashboard_port: cfg.dashboard_port,
         image_overrides: cfg.image_overrides.clone(),
-        custom_services: crate::custom_services::load_custom_services(&app.install_dir)?,
+        // With-media load: ${MEDIA_DIRECTORY} volume sources get
+        // symlink-escape canonicalization here too, not only the
+        // install-tree secret denylist (compose render re-checks
+        // against the live install dir; on the restore path this
+        // checks the staging tree that is about to become it).
+        custom_services: crate::custom_services::load_custom_services_with_media(
+            custom_services_dir,
+            Some(&cfg.media_directory),
+        )?,
         disabled_custom_services: cfg
             .custom_services_disabled
             .split(',')
@@ -265,8 +292,22 @@ pub fn compose_config_for(
 /// Render the compose file and atomically write it (0644) only when the
 /// content changed. On a render/validation error nothing is written.
 pub fn regenerate(app: &App) -> Result<Rendered, String> {
-    let rendered = nyams_compose::render(&compose_config(app)?).map_err(|e| e.to_string())?;
-    let path = app.compose_path();
+    regenerate_into(app, &app.compose_path())
+}
+
+/// As [`regenerate`], writing to an explicit compose path whose
+/// parent supplies `custom-services.yml`. Identity (install-id
+/// label, install bind mounts, project) still comes from
+/// `app.install_dir` — see [`compose_config_from`] for why restore
+/// staging must render this way and never as its own install.
+pub(crate) fn regenerate_into(
+    app: &App,
+    path: &std::path::Path,
+) -> Result<Rendered, String> {
+    let custom_dir = path.parent().unwrap_or(&app.install_dir);
+    let rendered = nyams_compose::render(&compose_config_from(app, &app.cfg, custom_dir)?)
+        .map_err(|e| e.to_string())?;
+    let path = path.to_path_buf();
     if fs::read_to_string(&path).is_ok_and(|existing| existing == rendered.compose_yaml) {
         return Ok(rendered);
     }
@@ -374,12 +415,80 @@ fn is_command_echo(line: &str) -> bool {
 }
 
 fn podman_err(e: nyams_podman::Error) -> String {
+    // Pause-process/corrupt-state class: every surface that reports
+    // a podman failure (start/status/stop/logs/…) names the real
+    // recovery and its consequences instead of leaving the raw
+    // conmon.pid error for the user to decode. Guidance only —
+    // nothing here runs migrate or reboots.
+    let pause = e.is_pause_process_failure();
     let detail = human_compose_output(e.detail());
-    if detail.is_empty() {
+    let base = if detail.is_empty() {
         e.to_string()
     } else {
         format!("{e}: {detail}")
+    };
+    if pause {
+        format!("{base}\n{}", nyams_podman::PAUSE_PROCESS_RECOVERY)
+    } else {
+        base
     }
+}
+
+/// Confirmed pause-process recovery (dashboard button only; the
+/// typed confirmation is checked by the caller before any job
+/// exists). Re-probes first: migrate stops ALL of the user's
+/// rootless containers, so it runs only while podman is verifiably
+/// in the pause-process failure class — a healthy podman, or a
+/// different failure, is a refusal, never a stop-everything.
+/// On migrate success the nyams stack is started again (that is
+/// what the user confirmed recovery *for*); other containers stay
+/// stopped and the summary says so. Never reboots: if migrate
+/// itself fails, the error carries the manual-reboot guidance.
+pub(crate) fn podman_migrate_recovery(app: &App) -> Result<String, String> {
+    match app.podman.list_containers() {
+        Ok(_) => {
+            return Err(
+                "Podman is responding again, so `podman system migrate` was NOT run \
+                 (it would stop all of your rootless containers for nothing). \
+                 Run Start stack / `nyams start` if services are down."
+                    .to_string(),
+            );
+        }
+        Err(e) if !e.is_pause_process_failure() => {
+            return Err(format!(
+                "Podman is failing, but not with the pause-process error, so \
+                 `podman system migrate` was NOT run (it stops all of your \
+                 rootless containers and only fixes that one failure class): {}",
+                podman_err(e)
+            ));
+        }
+        Err(_) => {} // pause-process class confirmed: proceed
+    }
+    app.podman.system_migrate().map_err(|e| {
+        format!(
+            "`podman system migrate` failed, so nothing was restarted: {}",
+            podman_err(e)
+        )
+    })?;
+    // Verify the runtime answers before claiming recovery; a fresh
+    // pause process is created by this very probe.
+    app.podman.list_containers().map_err(|e| {
+        format!(
+            "`podman system migrate` ran, but podman still cannot list containers: {}",
+            podman_err(e)
+        )
+    })?;
+    let started = start(app, &[]).map_err(|e| {
+        format!(
+            "Podman recovered (`podman system migrate` succeeded and podman answers again), \
+             but starting the nyams stack failed: {e}\nRun `nyams start` / Start stack to retry."
+        )
+    })?;
+    Ok(format!(
+        "Podman recovered: `podman system migrate` stopped all rootless containers and the \
+         broken pause process, then the nyams stack was started again. Any non-nyams \
+         containers remain stopped until you start them.\n{started}"
+    ))
 }
 
 /// Does the `.env` on disk still say `WATCHTOWER_ENABLED=true` (last
@@ -942,6 +1051,24 @@ fn compose_up_recovering_with_deadline(
             }
         ));
     }
+    // Pause-process preflight: if podman cannot even list
+    // containers because its rootless pause process/runtime state
+    // is corrupt, compose up and the whole retry ladder are doomed
+    // noise. Bail once, with guidance, before touching anything.
+    // Other ps failures do NOT block start (compose may still work;
+    // its error is the real one). Migrate/reboot are never run
+    // automatically — explicit confirmation only.
+    if let Err(e) = app.podman.list_containers() {
+        if e.is_pause_process_failure() {
+            return Err(format!(
+                "Podman cannot start anything: {}\nNothing was started and automatic \
+                 recovery was not attempted: nyams will not run `podman system migrate` \
+                 without your explicit confirmation (dashboard: Repair Podman button; \
+                 terminal: `podman system migrate`, then `nyams start`).",
+                podman_err(e)
+            ));
+        }
+    }
     let expected: Vec<String> = if services.is_empty() {
         desired.to_vec()
     } else {
@@ -1010,7 +1137,23 @@ fn compose_up_recovering_with_deadline(
             }
         }
         Err(e) => {
+            // Pause-process/corrupt state: the retry/recreate ladder
+            // cannot fix a runtime that cannot even list containers,
+            // and hammering it only buries the one useful message.
+            // Bail immediately with guidance; migrate needs explicit
+            // user confirmation (dashboard button / manual command),
+            // never an automatic run from start.
+            let pause = e.is_pause_process_failure();
             let err = podman_err(e);
+            if pause {
+                return Err(format!(
+                    "compose up failed: {err}\nAutomatic recovery was not attempted: \
+                     no retry can fix this, and nyams will not run \
+                     `podman system migrate` without your explicit confirmation \
+                     (dashboard: Repair Podman button; terminal: `podman system migrate`, \
+                     then `nyams start`)."
+                ));
+            }
             if expected.is_empty() {
                 return Err(format!("compose up failed: {err}"));
             }
@@ -1437,6 +1580,62 @@ pub fn restart(app: &App, services: &[String]) -> Result<String, String> {
     finish_up(out, reconcile_failed)
 }
 
+/// Outcome of [`restart_running_service`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigRestart {
+    /// The container was running, was restarted, and is running again.
+    Restarted,
+    /// No restart was issued: the container is absent (`None`) or in
+    /// this non-running state, so a config-file change applies when
+    /// it next starts. Paused is reported here too — only a running
+    /// container is auto-restarted.
+    NotRunning(Option<ContainerState>),
+}
+
+/// Restart one service's container so it re-reads a config file
+/// nyams just changed on its config volume (Bazarr `config.yaml`).
+/// This is deliberately NOT [`restart`]: that regenerates compose,
+/// force-recreates, and runs reconcile again — recursion when the
+/// caller is reconcile itself, and far heavier than a config-file
+/// change needs. Plain `compose restart` reuses the container
+/// (compose/env/topology unchanged, which is exactly this case) and
+/// the process re-reads its config file on the way up.
+///
+/// Only a container that is actually running is restarted: a stopped
+/// or absent container picks the new config up on its next start, so
+/// restarting it now would start a service the user had stopped.
+/// After the restart the container state is verified running again;
+/// anything else (restart command failed, container exited or
+/// vanished, state unverifiable) is an `Err` the caller reports
+/// with its fix — never a silent "restarted".
+pub(crate) fn restart_running_service(
+    app: &App,
+    service: &str,
+) -> Result<ConfigRestart, String> {
+    let state = app
+        .podman
+        .container_state(service)
+        .map_err(|e| format!("could not check whether {service} is running: {}", podman_err(e)))?;
+    match state {
+        Some(state) if state.is_running() => {}
+        other => return Ok(ConfigRestart::NotRunning(other)),
+    }
+    app.podman
+        .restart(&[service])
+        .map_err(|e| format!("restarting {service} container: {}", podman_err(e)))?;
+    match app.podman.container_state(service) {
+        Ok(Some(state)) if state.is_running() => Ok(ConfigRestart::Restarted),
+        Ok(Some(state)) => Err(format!(
+            "{service} container is {state} after restart, not running"
+        )),
+        Ok(None) => Err(format!("{service} container disappeared after restart")),
+        Err(e) => Err(format!(
+            "could not verify {service} container state after restart: {}",
+            podman_err(e)
+        )),
+    }
+}
+
 /// `compose down` without volumes: containers and networks removed,
 /// data kept. No regeneration (see `stop`).
 pub fn remove(app: &App) -> Result<String, String> {
@@ -1471,11 +1670,24 @@ pub fn destroy_containers(app: &App) -> Result<String, String> {
         Err(e) => return Err(podman_err(e)),
     }
     // Legacy-project containers of this install must not survive a
-    // destroy; failure here is a real error, not a note.
-    let removed = app
-        .podman
-        .remove_legacy_project_containers()
-        .map_err(podman_err)?;
+    // destroy; failure here is a real error, not a note. The one
+    // exception is a missing podman binary: reachable only when the
+    // compose file was already missing (a present compose file makes
+    // `down` itself fail NotFound above), i.e. a config-only install
+    // with no runtime to hide containers behind a broken state.
+    // Verified-teardown callers still report that unverifiable case.
+    let removed = match app.podman.remove_legacy_project_containers() {
+        Ok(removed) => removed,
+        Err(e) if e.is_not_found() => {
+            append(
+                &mut out,
+                "warning: no podman binary found; legacy-project containers \
+                 could not be checked",
+            );
+            Vec::new()
+        }
+        Err(e) => return Err(podman_err(e)),
+    };
     if !removed.is_empty() {
         append(
             &mut out,
@@ -1810,6 +2022,62 @@ mod tests {
     }
 
     #[test]
+    fn regenerate_into_staging_keeps_live_install_identity() {
+        // S1-1 regression: restore renders compose into staging,
+        // which is then renamed onto the live install. The render
+        // must carry the LIVE install-id/mount paths (and the
+        // staging tree's custom services), never the staging path —
+        // otherwise restored containers are foreign to is_managed.
+        let (app, dir) = tmp_app("staging-id", false);
+        let staging = dir.with_file_name(format!(
+            "{}-staging",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            staging.join("custom-services.yml"),
+            "services:\n  mine:\n    image: docker.io/library/nginx:latest\n    \
+             volumes:\n      - \"${INSTALL_DIRECTORY}/mine:/config\"\n",
+        )
+        .unwrap();
+        let rendered =
+            regenerate_into(&app, &staging.join("podman-compose.yml")).unwrap();
+        let yaml = fs::read_to_string(staging.join("podman-compose.yml")).unwrap();
+        assert_eq!(yaml, rendered.compose_yaml);
+        assert!(
+            yaml.contains(&nyams_podman::install_id_for(&dir)),
+            "live install-id label missing:\n{yaml}"
+        );
+        assert!(
+            !yaml.contains(&nyams_podman::install_id_for(&staging)),
+            "staging install-id leaked into compose:\n{yaml}"
+        );
+        assert!(
+            !yaml.contains(&staging.display().to_string()),
+            "staging path leaked into compose:\n{yaml}"
+        );
+        assert!(rendered.desired.services.contains(&"mine".to_string()));
+        // Bind mounts are never literal paths in the render (built-in
+        // services use the same form): the custom volume must keep
+        // its `${INSTALL_DIRECTORY}` placeholder verbatim, which
+        // podman-compose resolves from the staged `.env` that
+        // restore's stage_and_validate remaps to the LIVE install
+        // dir before this render. A literal staging (or any other)
+        // path here is the S1-1 bug; the staging-absence assert
+        // above plus this exact placeholder pin the live mount.
+        assert!(
+            yaml.contains("\"${INSTALL_DIRECTORY}/mine:/config\""),
+            "custom volume must mount via the live INSTALL_DIRECTORY:\n{yaml}"
+        );
+        assert!(
+            !dir.join("podman-compose.yml").exists(),
+            "staging render must not touch the live compose file"
+        );
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
     fn orphan_removal_no_podman_is_silent() {
         let (app, _dir) = tmp_app("no-podman", false);
         assert!(remove_orphan_watchtower(&app).is_empty());
@@ -2067,6 +2335,118 @@ sys.exit(0)
         assert!(!err.contains("successfully"), "{err}");
     }
 
+    /// Fake podman in the pause-process failure class (exact user
+    /// fixture on every ps), logging argv. `migrate_fails` makes
+    /// `system migrate` fail the same way; otherwise migrate
+    /// "fixes" it (marker file) and ps answers empty.
+    fn fake_pause_app(tag: &str, migrate_fails: bool) -> (App, PathBuf) {
+        let (mut app, dir) = tmp_app(tag, false);
+        let script = dir.join("podman");
+        let body = format!(
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"{dir}/calls.log\"\n\
+             case \"$1\" in\n\
+             \x20 system) {migrate};;\n\
+             \x20 ps) if [ -f \"{dir}/migrated\" ]; then echo '[]'; else echo '{fixture}' >&2; exit 125; fi;;\n\
+             \x20 *) echo \"direct ok: $@\";;\n\
+             esac\n",
+            dir = dir.display(),
+            fixture = nyams_podman::PAUSE_PROCESS_FIXTURE,
+            migrate = if migrate_fails {
+                format!(
+                    "echo '{}' >&2; exit 125",
+                    nyams_podman::PAUSE_PROCESS_FIXTURE
+                )
+            } else {
+                format!("touch \"{}/migrated\"", dir.display())
+            },
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("podman-compose.yml"), "services: {}\n").unwrap();
+        app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
+        (app, dir)
+    }
+
+    #[test]
+    fn start_bails_on_pause_process_without_up_or_auto_migrate() {
+        let (app, dir) = fake_pause_app("pause-bail", false);
+        let err = compose_up_recovering(&app, &[], &recovery_desired(), false).unwrap_err();
+        assert!(err.contains("conmon.pid"), "{err}");
+        assert!(err.contains("podman system migrate"), "{err}");
+        assert!(err.contains("ALL of your rootless containers"), "{err}");
+        assert!(err.contains("explicit confirmation"), "{err}");
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        // Preflight ps only: no compose up, no retry ladder, and
+        // above all no automatic migrate/reboot from start. Exact
+        // argv, not a substring check: the ps filter itself carries
+        // `io.podman.compose.project`, so `contains("compose")`
+        // false-positives on the one allowed call. A compose
+        // invocation would log a line starting `compose --project-name`.
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![format!(
+                "ps -a --filter label=io.podman.compose.project={} --format json",
+                app.podman.project_name()
+            )
+            .as_str()],
+            "{calls}"
+        );
+    }
+
+    #[test]
+    fn migrate_recovery_refuses_when_podman_healthy_or_other_failure() {
+        // Healthy podman: migrate would stop everything for nothing.
+        let (app, dir) = fake_recovery_app("migrate-healthy", "retry-works");
+        let err = podman_migrate_recovery(&app).unwrap_err();
+        assert!(err.contains("NOT run"), "{err}");
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(!calls.contains("system migrate"), "{calls}");
+
+        // Other failure class: also a refusal, with the real error.
+        let (mut app, dir) = tmp_app("migrate-other", false);
+        let script = dir.join("podman");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}/calls.log\"\necho 'Error: permission denied' >&2; exit 1\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
+        let err = podman_migrate_recovery(&app).unwrap_err();
+        assert!(err.contains("NOT run"), "{err}");
+        assert!(err.contains("permission denied"), "{err}");
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(!calls.contains("system migrate"), "{calls}");
+    }
+
+    #[test]
+    fn migrate_recovery_failure_names_manual_reboot_never_auto() {
+        let (app, dir) = fake_pause_app("pause-migrate-fails", true);
+        let err = podman_migrate_recovery(&app).unwrap_err();
+        assert!(err.contains("`podman system migrate` failed"), "{err}");
+        assert!(err.contains("reboot the machine yourself"), "{err}");
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        // Exactly the preflight ps plus one migrate: no reboot, no
+        // compose (a compose call would log `compose --project-name…`;
+        // the ps filter's `io.podman.compose.project` label is not one).
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![
+                format!(
+                    "ps -a --filter label=io.podman.compose.project={} --format json",
+                    app.podman.project_name()
+                )
+                .as_str(),
+                "system migrate",
+            ],
+            "{calls}"
+        );
+    }
+
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -2285,5 +2665,64 @@ sys.exit(0)
         // Primary only: no retry, no force-recreate, no rm round.
         assert_eq!(calls.matches(" up -d").count(), 1, "{calls}");
         assert!(!calls.contains("rm --force"), "{calls}");
+    }
+
+    /// Fake podman for `restart_running_service`: canned ps state,
+    /// argv log, `compose restart` succeeds.
+    fn fake_restart_app(tag: &str, state: Option<&str>) -> (App, PathBuf) {
+        let (mut app, dir) = tmp_app(tag, false);
+        fs::write(dir.join("podman-compose.yml"), "services: {}\n").unwrap();
+        let ps = match state {
+            Some(state) => format!(
+                r#"[{{"Id":"bz1","Names":["/bazarr"],"State":"{state}","Status":"x","Labels":{{"io.podman.compose.project":"nyams","io.podman.compose.service":"bazarr"}}}}]"#
+            ),
+            None => "[]".to_string(),
+        };
+        fs::write(dir.join("ps.json"), ps).unwrap();
+        let script = dir.join("podman");
+        let body = format!(
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"{}\"\n\
+             case \"$1\" in ps) cat \"{}\";; esac\n",
+            dir.join("calls.log").display(),
+            dir.join("ps.json").display()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
+        (app, dir)
+    }
+
+    #[test]
+    fn restart_running_service_only_restarts_a_running_container() {
+        // Running: plain compose restart of just that service (no
+        // force-recreate, no whole-stack restart/reconcile).
+        let (app, dir) = fake_restart_app("cfg-restart-running", Some("running"));
+        assert_eq!(
+            restart_running_service(&app, "bazarr").unwrap(),
+            ConfigRestart::Restarted
+        );
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert_eq!(calls.matches("restart bazarr").count(), 1, "{calls}");
+        assert!(!calls.contains("--force-recreate"), "{calls}");
+        assert!(!calls.contains(" up "), "{calls}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Exited / paused / absent: no restart issued at all — a
+        // stopped service stays stopped.
+        for (tag, state, want) in [
+            ("cfg-restart-exited", Some("exited"), Some(ContainerState::Exited)),
+            ("cfg-restart-paused", Some("paused"), Some(ContainerState::Paused)),
+            ("cfg-restart-absent", None, None),
+        ] {
+            let (app, dir) = fake_restart_app(tag, state);
+            assert_eq!(
+                restart_running_service(&app, "bazarr").unwrap(),
+                ConfigRestart::NotRunning(want)
+            );
+            let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+            assert!(!calls.contains("restart"), "{calls}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

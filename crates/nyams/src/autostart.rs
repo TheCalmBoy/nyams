@@ -570,21 +570,23 @@ fn systemctl(args: &[&str]) -> Option<(bool, String)> {
     if !have_systemctl() {
         return None;
     }
-    let mut child = Command::new("systemctl")
+    let mut command = Command::new("systemctl");
+    command
         .arg("--user")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    // Own group: the 30s ceiling kills systemctl's whole tree.
+    nyams_podman::own_process_group(&mut command);
+    let mut child = command.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
-                let _ = child.kill();
+                nyams_podman::kill_process_group(&mut child);
                 break;
             }
         }

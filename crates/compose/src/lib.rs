@@ -1,10 +1,13 @@
 //! Nyams compose generation (Rust rewrite, squad B).
 //!
 //! Pure function: `render(&Config) -> Result<Rendered, Error>`.
-//! No fs, no podman, no clock, no process-env reads — every host fact
+//! No podman, no clock, no process-env reads — every host fact
 //! (paths, uid, rootless) arrives in `Config`, so golden tests catch
-//! host leakage. Validation runs before any byte is produced; on error
-//! the caller writes nothing.
+//! host leakage. The one fs touch is custom-service volume
+//! validation canonicalizing existing bind sources, so a symlink
+//! inside the media/install tree cannot smuggle a secret mount past
+//! the lexical allowlist (S1-6). Validation runs before any byte is
+//! produced; on error the caller writes nothing.
 //!
 //! Fixes vs the Python template+dict-mutation base (design:
 //! nyams-rust-compose-trash-design.md):
@@ -28,6 +31,7 @@ pub mod yaml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use yaml::Yaml;
 
 // ---------------------------------------------------------------- types
@@ -767,9 +771,10 @@ const CUSTOM_SECRET_KEYS: &[&str] = &[
 /// allow the two directory roots, handled in `validate_custom_volume`.
 const CUSTOM_ALLOWED_INTERPOLATION: &[&str] = &["TZ", "PUID", "PGID"];
 
-/// Every `$VAR` / `${VAR...}` reference in `value` (`$$` is an escaped
-/// literal dollar in compose and is skipped).
-fn interpolation_refs(value: &str) -> Vec<String> {
+/// Every `$VAR` / `${VAR...}` reference in `value` with its byte
+/// position (`$$` is an escaped literal dollar in compose and is
+/// skipped).
+fn interpolation_refs_pos(value: &str) -> Vec<(usize, String)> {
     let bytes = value.as_bytes();
     let mut refs = Vec::new();
     let mut i = 0;
@@ -792,13 +797,20 @@ fn interpolation_refs(value: &str) -> Vec<String> {
             end += 1;
         }
         if end > start {
-            refs.push(value[start..end].to_string());
+            refs.push((i, value[start..end].to_string()));
             i = end;
         } else {
             i += 1;
         }
     }
     refs
+}
+
+fn interpolation_refs(value: &str) -> Vec<String> {
+    interpolation_refs_pos(value)
+        .into_iter()
+        .map(|(_, var)| var)
+        .collect()
 }
 
 fn validate_custom_environment(cfg: &Config, custom: &CustomService) -> Result<(), Error> {
@@ -832,11 +844,188 @@ fn validate_custom_environment(cfg: &Config, custom: &CustomService) -> Result<(
     Ok(())
 }
 
+/// Path components of an install-/media-relative rest with empty
+/// and `.` dropped (`..` is rejected by the caller before this is
+/// trusted), so `//config`, `./config` and `config/./sonarr` cannot
+/// spell their way past the secret-mount denylist.
+fn volume_components(rest: &str) -> Vec<&str> {
+    rest.split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect()
+}
+
+/// Why an install-relative volume source is denied, if it is: the
+/// install root and everything secret-bearing in it — other
+/// services' `config/`/`data/` (Arr API keys, databases; a service
+/// may mount only its own `config/<name>` / `data/<name>`),
+/// `backups/`/`tmp_backup/` (archives contain `.env`), `.env*`
+/// (incl. `.env.pre-rust`), and nyams' own state/compose files.
+/// Mirrors `check_install_rest` in nyams' `custom_services` loader;
+/// both layers enforce it so direct `render` callers are covered.
+fn install_rest_denied(service: &str, rest: &[&str]) -> Option<String> {
+    let Some(first) = rest.first() else {
+        return Some("mounts the whole install directory (contains .env secrets)".into());
+    };
+    match *first {
+        "config" | "data" => {
+            // A custom service named like a built-in (sonarr with
+            // Sonarr disabled/external, so no name collision at
+            // render) must not claim that built-in's config/data
+            // as its "own" directory.
+            const BUILTIN_DIRS: &[&str] = &[
+                "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr",
+                "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr", "seerr",
+                "unpackerr", "recyclarr", "watchtower", "gluetun",
+            ];
+            if rest.get(1).is_some_and(|d| BUILTIN_DIRS.contains(d)) {
+                return Some(format!(
+                    "mounts {first}/{} (a built-in service's config/data holds API \
+                     keys and databases); secrets never enter custom containers",
+                    rest[1]
+                ));
+            }
+            if rest.get(1) != Some(&service) {
+                return Some(format!(
+                    "mounts {first}/ outside its own {first}/{service} directory \
+                     (other services' config/data holds API keys and databases); \
+                     secrets never enter custom containers"
+                ));
+            }
+        }
+        "backups" | "tmp_backup" => {
+            return Some(
+                "mounts the backups directory (archives contain .env secrets); \
+                 secrets never enter custom containers"
+                    .into(),
+            );
+        }
+        "jobs.json" | "qbit-state.json" | "podman-compose.yml" | "custom-services.yml"
+        | ".nyams-install" => {
+            return Some("mounts a nyams state/config file".into());
+        }
+        f if f.starts_with(".env") || f.starts_with(".jobs") => {
+            return Some(
+                "mounts a secrets file (.env*); secrets never enter custom containers"
+                    .into(),
+            );
+        }
+        f if f.starts_with("dashboard.log") => {
+            return Some("mounts a nyams state/config file".into());
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Canonical form of `path`, resolving symlinks in the nearest
+/// existing ancestor when the tail does not exist yet (a volume
+/// source dir is often created by the container on first start).
+/// A dangling symlink ancestor is resolved through its target too:
+/// canonicalize fails on it, but a bind mount would still follow it
+/// (and create the target), so treating it as a plain in-tree name
+/// would let `install/mine -> /etc/…` escape. Depth-capped so a
+/// symlink loop fails closed as an out-of-root path, not a hang.
+fn canonical_nearest(path: &Path) -> PathBuf {
+    fn inner(path: &Path, depth: u32) -> PathBuf {
+        if depth > 40 {
+            return path.to_path_buf();
+        }
+        let mut anc = path.to_path_buf();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(&anc) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = std::fs::read_link(&anc) {
+                        let mut resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            anc.parent()
+                                .map(|p| p.join(&target))
+                                .unwrap_or(target)
+                        };
+                        for part in suffix.iter().rev() {
+                            resolved.push(part);
+                        }
+                        return inner(&resolved, depth + 1);
+                    }
+                }
+            }
+            if let Ok(canon) = anc.canonicalize() {
+                let mut out = canon;
+                for part in suffix.iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            match anc.file_name() {
+                Some(name) => {
+                    suffix.push(name.to_os_string());
+                    anc.pop();
+                }
+                None => return path.to_path_buf(),
+            }
+        }
+    }
+    inner(path, 0)
+}
+
+/// On-disk half of volume validation: the canonicalized source
+/// must stay under its canonicalized root (symlink escape), and
+/// wherever it came from — media root inside/above the install,
+/// literal path, own-name symlink — a source resolving into the
+/// install tree must pass the secret-mount denylist on its
+/// resolved rest (e.g. `config/<own>` symlinked to `../backups`).
+fn check_resolved_volume(
+    cfg: &Config,
+    custom: &CustomService,
+    volume: &str,
+    resolved: &Path,
+    root: &Path,
+    root_name: &str,
+) -> Result<(), Error> {
+    let reject = |why: String| {
+        err(format!(
+            "custom service {:?}: volume {volume:?} {why}",
+            custom.name
+        ))
+    };
+    if resolved != root && !resolved.starts_with(root) {
+        return reject(format!(
+            "resolves to {}, outside the {root_name} directory {} \
+             (symlink escape); refusing",
+            resolved.display(),
+            root.display()
+        ));
+    }
+    let install_canon = canonical_nearest(Path::new(&cfg.install_directory));
+    // Equal to, or an ancestor of, the install dir (media root
+    // above the install, `${MEDIA_DIRECTORY}:/x`): mounting it
+    // exposes the whole install tree, .env included.
+    if install_canon.starts_with(resolved) {
+        return reject(
+            "mounts the whole install directory (contains .env secrets)".into(),
+        );
+    }
+    if let Ok(rest) = resolved.strip_prefix(&install_canon) {
+        let rest: Vec<&str> = rest
+            .components()
+            .map(|c| c.as_os_str().to_str().unwrap_or(""))
+            .collect();
+        if let Some(why) = install_rest_denied(&custom.name, &rest) {
+            return reject(why);
+        }
+    }
+    Ok(())
+}
+
 /// Custom-service volumes are an allowlist, not a denylist: a named
-/// volume, or a bind under MEDIA_DIRECTORY / INSTALL_DIRECTORY (never
-/// the install root itself, which contains `.env`, and never `.env`
-/// itself). `/:/host`, the podman/docker socket, `/etc`, `$HOME`, …
-/// are all rejected by construction because they are under neither root.
+/// volume, or a bind under MEDIA_DIRECTORY / INSTALL_DIRECTORY —
+/// never the install root, its `.env*`, `backups/`, or another
+/// service's `config/`/`data/` (see `install_rest_denied`), and
+/// never through a symlink out of the tree or back into those
+/// secret areas (see `check_resolved_volume`). `/:/host`, the
+/// podman/docker socket, `/etc`, `$HOME`, … are rejected by
+/// construction because they are under neither root.
 fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) -> Result<(), Error> {
     let reject = |why: &str| {
         err(format!(
@@ -869,6 +1058,23 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
     if lower.contains("podman.sock") || lower.contains("docker.sock") {
         return reject("mounts the container-runtime socket (host control)");
     }
+    // Compose interpolates the WHOLE volume string: the only legal
+    // reference is the media/install root at position 0. A secret in
+    // the target (`mine-data:/${SONARR_API_KEY}`) or suffix would
+    // land in the mount path, visible in /proc/mounts and inspect.
+    // Checked before the named-volume return for exactly that case.
+    for (pos, var) in interpolation_refs_pos(volume) {
+        let root_ok = pos == 0
+            && matches!(var.as_str(), "MEDIA_DIRECTORY" | "INSTALL_DIRECTORY")
+            && (source.starts_with(&format!("${{{var}}}"))
+                || source.starts_with(&format!("${var}")));
+        if !root_ok {
+            return reject(&format!(
+                "interpolates ${{{var}}}; only a ${{MEDIA_DIRECTORY}}/${{INSTALL_DIRECTORY}} \\
+                 source root may be interpolated (secrets never enter custom containers)"
+            ));
+        }
+    }
     // Named volume: no path separators, no interpolation.
     if !source.contains('/') && !source.contains('$') && !source.starts_with('.') {
         if valid_container_name(source) {
@@ -884,45 +1090,58 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
         for prefix in [format!("${{{var}}}"), format!("${var}")] {
             if source == prefix || source.starts_with(&format!("{prefix}/")) {
                 let rest = source[prefix.len()..].trim_start_matches('/');
-                if is_install && rest.is_empty() {
-                    return reject(
-                        "mounts the whole install directory (contains .env secrets)",
-                    );
+                if is_install {
+                    if let Some(why) =
+                        install_rest_denied(&custom.name, &volume_components(rest))
+                    {
+                        return reject(&why);
+                    }
                 }
-                if is_install && (rest == ".env" || rest.starts_with(".env/")) {
-                    return reject("mounts the .env secrets file");
-                }
-                return Ok(());
+                let root_dir = if is_install {
+                    &cfg.install_directory
+                } else {
+                    &cfg.media_directory
+                };
+                let root = canonical_nearest(Path::new(root_dir));
+                let resolved = canonical_nearest(&Path::new(root_dir).join(rest));
+                return check_resolved_volume(
+                    cfg,
+                    custom,
+                    volume,
+                    &resolved,
+                    &root,
+                    if is_install { "install" } else { "media" },
+                );
             }
         }
     }
-    if let Some(var) = interpolation_refs(source).into_iter().next() {
-        return reject(&format!(
-            "interpolates ${{{var}}}; only ${{MEDIA_DIRECTORY}}/${{INSTALL_DIRECTORY}} \\
-             volume roots are allowed"
-        ));
-    }
-    // Literal absolute path: must live under the media tree, or under
-    // (not equal to) the install directory and not be its .env.
+    // Literal absolute path: must live under the media tree, or
+    // under (not equal to) the install directory outside its secret
+    // areas — lexically and after symlink resolution.
     if source.starts_with('/') {
         let media = cfg.media_directory.trim_end_matches('/');
         let install = cfg.install_directory.trim_end_matches('/');
-        if source == media || source.starts_with(&format!("{media}/")) {
-            return Ok(());
-        }
-        if source == install {
-            return reject("mounts the whole install directory (contains .env secrets)");
-        }
-        if let Some(rest) = source.strip_prefix(&format!("{install}/")) {
-            if rest == ".env" || rest.starts_with(".env/") {
-                return reject("mounts the .env secrets file");
-            }
-            return Ok(());
-        }
-        return reject(
-            "is outside MEDIA_DIRECTORY/INSTALL_DIRECTORY; custom services may \\
-             only mount those trees or named volumes (no /, /etc, $HOME, sockets)",
-        );
+        let (root_dir, root_name) =
+            if source == media || source.starts_with(&format!("{media}/")) {
+                (media, "media")
+            } else if source == install {
+                return reject("mounts the whole install directory (contains .env secrets)");
+            } else if let Some(rest) = source.strip_prefix(&format!("{install}/")) {
+                if let Some(why) =
+                    install_rest_denied(&custom.name, &volume_components(rest))
+                {
+                    return reject(&why);
+                }
+                (install, "install")
+            } else {
+                return reject(
+                    "is outside MEDIA_DIRECTORY/INSTALL_DIRECTORY; custom services may \\
+                     only mount those trees or named volumes (no /, /etc, $HOME, sockets)",
+                );
+            };
+        let root = canonical_nearest(Path::new(root_dir));
+        let resolved = canonical_nearest(Path::new(source));
+        return check_resolved_volume(cfg, custom, volume, &resolved, &root, root_name);
     }
     reject("must be a named volume or an absolute/${MEDIA_DIRECTORY}/${INSTALL_DIRECTORY} path")
 }

@@ -13,8 +13,20 @@
 //! Engine failure is data, not a crash: `engineError` carries the
 //! message, local services report `state:"unknown"`, and the rest of
 //! the payload (config, jobs, doctor, disk) is still real.
-//! Results are cached 5s behind one mutex held across the build, so
-//! concurrent polls single-flight instead of stampeding podman/doctor.
+//! Healthy results are cached 5s behind one mutex held across the
+//! build, so concurrent polls single-flight instead of stampeding
+//! podman/doctor. A body with an engine error is NEVER served from
+//! cache to a later poll: it reprobes, so the fix queue clears on
+//! the first poll after podman recovers (reboot/migrate) instead of
+//! presenting a stale "Podman is not responding" as current.
+//! `generatedAt`/`checkedAt` (unix seconds, the probe time) +
+//! `cacheAgeMs`/`ageSeconds`/`cached` say how old a body is and
+//! whether it was served from cache. `?fresh=1` bypasses the 5s
+//! TTL (see `state_json_fresh`) but is rate-limited to one build
+//! per second, concurrent probes coalescing single-flight, so a
+//! hammering client cannot fan out podman/doctor probes. Long
+//! attention/doctor details are truncated in `detail`/
+//! `label` with the full text in `detailFull` for expand-on-click.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,27 +40,99 @@ use crate::App;
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
+/// Minimum interval between state builds a `?fresh=1` probe may
+/// force. Fresh bypasses `CACHE_TTL`, not this: a fresh probe
+/// inside the window is served the cached body (labelled
+/// `cached: true`), so sequential hammering is capped at one
+/// build/sec and concurrent probes coalesce on the cache lock
+/// instead of fanning out podman/doctor work.
+const FRESH_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
 struct Cached {
     key: String,
     at: Instant,
     body: String,
+    engine_error: bool,
 }
 
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
-/// Cached, single-flight state JSON. The lock is held while building:
-/// waiters block, then reuse the fresh body instead of rebuilding.
+/// Stamp how old this body is, so a cached payload can never
+/// masquerade as a fresh probe. `generatedAt`/`checkedAt` are set
+/// at build (probe) time; `cacheAgeMs`/`ageSeconds`/`cached` are
+/// rewritten on every serve.
+fn with_serve_stamp(body: &str, age: Duration, cached: bool) -> String {
+    match serde_json::from_str::<Value>(body) {
+        Ok(mut v) => {
+            v["cacheAgeMs"] = json!(age.as_millis() as u64);
+            v["ageSeconds"] = json!(age.as_millis() as f64 / 1000.0);
+            v["cached"] = json!(cached);
+            v.to_string()
+        }
+        Err(_) => body.to_string(),
+    }
+}
+
+/// May this call reuse the cached body? A body built while this
+/// call waited on the lock is fresher than the call, so it always
+/// coalesces (single-flight, fresh probes included). An
+/// engine-error body is never reused by a later poll, fresh or
+/// not. Otherwise fresh probes reuse only inside
+/// `FRESH_MIN_INTERVAL` (rate limit); normal polls reuse inside
+/// `CACHE_TTL`.
+fn reuse_cached(
+    fresh: bool,
+    engine_error: bool,
+    age: Duration,
+    built_while_waiting: bool,
+) -> bool {
+    if built_while_waiting {
+        return true;
+    }
+    if engine_error {
+        return false;
+    }
+    age < if fresh { FRESH_MIN_INTERVAL } else { CACHE_TTL }
+}
+
+/// Cached, single-flight state JSON (normal poll; see
+/// `state_json_fresh`).
 pub fn state_json(app: &App) -> String {
+    state_json_fresh(app, false)
+}
+
+/// Cached, single-flight state JSON. The lock is held while building:
+/// waiters block, then reuse the body built while they waited
+/// (even an error body — it is fresher than their call). A later
+/// poll never reuses an engine-error body: it reprobes podman, so
+/// recovery (reboot, migrate, podman coming back) clears the fix
+/// queue on the next poll instead of after a TTL. Healthy bodies
+/// keep the 5s TTL, except `fresh` (the UI's `?fresh=1` probe)
+/// bypasses that TTL subject to `FRESH_MIN_INTERVAL`: at most one
+/// forced build per second, concurrent fresh probes coalescing
+/// onto the one build, and a rate-limited fresh probe honestly
+/// labelled `cached: true` with its age.
+pub fn state_json_fresh(app: &App, fresh: bool) -> String {
+    let call_start = Instant::now();
     let key = format!("{}|{}", app.install_dir.display(), app.env_path.display());
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = guard.as_ref() {
-        if c.key == key && c.at.elapsed() < CACHE_TTL {
-            return c.body.clone();
+        let built_while_waiting = c.at >= call_start;
+        if c.key == key && reuse_cached(fresh, c.engine_error, c.at.elapsed(), built_while_waiting)
+        {
+            // Built while waiting = probed after this call arrived,
+            // so it is not "cached" from the caller's viewpoint.
+            return with_serve_stamp(&c.body, c.at.elapsed(), !built_while_waiting);
         }
     }
-    let body = build(app);
-    *guard = Some(Cached { key, at: Instant::now(), body: body.clone() });
-    body
+    let (body, engine_error) = build(app);
+    *guard = Some(Cached {
+        key,
+        at: Instant::now(),
+        body: body.clone(),
+        engine_error,
+    });
+    with_serve_stamp(&body, Duration::ZERO, false)
 }
 
 // ---------------------------------------------------------------- catalog
@@ -197,8 +281,28 @@ fn url_port(url: &str) -> Option<u16> {
     authority.rsplit_once(':')?.1.parse().ok()
 }
 
+/// Fix-queue rows must not dump a multi-line podman error into the
+/// card (the stale-screenshot wall of text): `detail` is capped,
+/// the full text rides in `detailFull` with `expandable: true` for
+/// a details/expand affordance. Char-boundary safe.
+const DETAIL_MAX_CHARS: usize = 240;
+
+fn truncate_detail(detail: &str) -> (String, bool) {
+    if detail.chars().count() <= DETAIL_MAX_CHARS {
+        return (detail.to_string(), false);
+    }
+    let cut: String = detail.chars().take(DETAIL_MAX_CHARS).collect();
+    (format!("{}…", cut.trim_end()), true)
+}
+
 fn attention(sev: &str, title: String, detail: String, fix: &str) -> Value {
-    json!({ "sev": sev, "title": title, "detail": detail, "fix": fix })
+    let (short, truncated) = truncate_detail(&detail);
+    let mut item = json!({ "sev": sev, "title": title, "detail": short, "fix": fix });
+    if truncated {
+        item["detailFull"] = json!(detail);
+        item["expandable"] = json!(true);
+    }
+    item
 }
 
 fn host_memory_bytes() -> Option<u64> {
@@ -288,12 +392,30 @@ fn stale_mapping_hints(app: &App) -> Vec<String> {
 static DOCTOR_CACHE: Mutex<Option<(String, Instant, Vec<nyams_doctor::doctor::Outcome>)>> =
     Mutex::new(None);
 
-fn doctor_outcomes_cached(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
-    let key = app.install_dir.display().to_string();
+/// Doctor outcomes, cached — but never across an engine-state
+/// transition: the key carries the current engine verdict, so the
+/// first poll after podman recovers (or breaks) re-runs doctor
+/// instead of serving the pre-reboot FAIL rows for up to a minute.
+/// Outcomes containing a FAIL also cache for only 10s (a fix in
+/// progress should clear promptly); all-pass/warn keeps 60s.
+fn doctor_outcomes_cached(
+    app: &App,
+    engine_error: bool,
+    pause_process_failure: bool,
+) -> Vec<nyams_doctor::doctor::Outcome> {
+    let key = format!(
+        "{}|engine_error={engine_error}|pause={pause_process_failure}",
+        app.install_dir.display()
+    );
     {
         let guard = DOCTOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, at, outcomes)) = guard.as_ref() {
-            if *k == key && at.elapsed() < Duration::from_secs(60) {
+            let ttl = if outcomes.iter().any(|o| o.status == Status::Fail) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(60)
+            };
+            if *k == key && at.elapsed() < ttl {
                 return outcomes.clone();
             }
         }
@@ -304,30 +426,39 @@ fn doctor_outcomes_cached(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
     outcomes
 }
 
-fn build(app: &App) -> String {
+/// (body, engine_error) — the flag drives state-cache invalidation.
+fn build(app: &App) -> (String, bool) {
     let cfg = &app.cfg;
     let configured = app.env_path.exists();
     let media = cfg.media_directory.display().to_string();
 
     // Real podman data; failure becomes engineError, never a crash.
-    let (containers, engine_error) = match app.podman.list_containers() {
-        Ok(cs) => (cs, None),
+    let (containers, engine_error, pause_process_failure) = match app.podman.list_containers() {
+        Ok(cs) => (cs, None, false),
         Err(e) => {
+            let pause = e.is_pause_process_failure();
             let detail = e.detail().trim();
             let msg = if detail.is_empty() || e.to_string().contains(detail) {
                 e.to_string()
             } else {
                 format!("{e}: {detail}")
             };
-            (Vec::new(), Some(msg))
+            (Vec::new(), Some(msg), pause)
         }
     };
-    // Stats degrade to null cpu/mem on failure; list already proved
-    // (or disproved) the engine, so don't mask it with a second error.
-    let stats: Vec<ContainerStats> = if engine_error.is_none() {
-        app.podman.stats().unwrap_or_default()
+    // Stats degrade to null cpu/mem on failure — per-service AND
+    // aggregate: a failed ps/stats must read "unknown" (null),
+    // never 0% / 0 bytes, which looks like an idle healthy stack.
+    // List already proved (or disproved) the engine, so a stats
+    // failure doesn't mask it with a second error; it only voids
+    // the numbers (`stats_known`).
+    let (stats, stats_known): (Vec<ContainerStats>, bool) = if engine_error.is_none() {
+        match app.podman.stats() {
+            Ok(s) => (s, true),
+            Err(_) => (Vec::new(), false),
+        }
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
 
     // Host-network detection needs inspect (ps JSON has no network
@@ -451,12 +582,35 @@ fn build(app: &App) -> String {
     // ---- attention
     let mut attn: Vec<Value> = Vec::new();
     if let Some(err) = &engine_error {
-        attn.push(attention(
-            "bad",
-            "Podman is not responding".into(),
-            format!("{err} Service states below may be stale or unknown."),
-            "Run nyams doctor",
-        ));
+        if pause_process_failure {
+            // Structured action for the UI button: kind + typed
+            // confirm + accurate consequences. The button must
+            // confirm with the user before POSTing
+            // {kind:"podman-migrate", confirm:"migrate"}; the
+            // backend re-checks both the confirm and the failure
+            // class, single-flight, behind auth/CSRF like every
+            // other action. Never auto-run, never reboot.
+            let mut item = attention(
+                "bad",
+                "Podman pause process is broken".into(),
+                format!(
+                    "{err} Service states are unknown and CPU/RAM are unknown (not zero). {}",
+                    nyams_podman::PAUSE_PROCESS_RECOVERY
+                ),
+                "Repair Podman",
+            );
+            item["action"] = json!("podman-migrate");
+            item["confirm"] = json!(nyams_podman::PAUSE_PROCESS_CONFIRM);
+            item["confirmBody"] = json!(nyams_podman::PAUSE_PROCESS_RECOVERY);
+            attn.push(item);
+        } else {
+            attn.push(attention(
+                "bad",
+                "Podman is not responding".into(),
+                format!("{err} Service states below may be stale or unknown."),
+                "Run nyams doctor",
+            ));
+        }
     }
     let watchtower_running = container_for(&containers, "watchtower")
         .is_some_and(|c| c.state.is_running())
@@ -534,47 +688,99 @@ fn build(app: &App) -> String {
     // ---- doctor + jobs
     // Doctor probes every API + podman; running it on every 10s
     // dashboard poll is wasteful and churns allocations in the
-    // long-lived dashboard process. Cache outcomes 60s per install;
-    // `nyams doctor` CLI always runs fresh.
-    let doctor: Vec<Value> = doctor_outcomes_cached(app)
-        .into_iter()
-        .map(|o| {
-            let (status, sev) = match o.status {
-                Status::Pass => ("pass", "ok"),
-                Status::Warn => ("warn", "warn"),
-                Status::Fail => ("fail", "bad"),
-                Status::Skip => ("skip", "skip"),
-            };
-            json!({
-                "id": o.id,
-                "section": o.section.label(),
-                // Preact renders `label` as the row text, so it is the
-                // human detail; `detail` carries the same for API users.
-                "label": o.detail.clone(),
-                "status": status,
-                "sev": sev,
-                "detail": o.detail,
-                "fix": o.fix,
-            })
-        })
-        .collect();
+    // long-lived dashboard process. Cached per install + engine
+    // state (see doctor_outcomes_cached); `nyams doctor` CLI
+    // always runs fresh.
+    let doctor: Vec<Value> = doctor_outcomes_cached(
+        app,
+        engine_error.is_some(),
+        pause_process_failure,
+    )
+    .into_iter()
+    .map(|o| {
+        let (status, sev) = match o.status {
+            Status::Pass => ("pass", "ok"),
+            Status::Warn => ("warn", "warn"),
+            Status::Fail => ("fail", "bad"),
+            Status::Skip => ("skip", "skip"),
+        };
+        // Preact renders `label` as the row text: cap it like the
+        // fix queue, full text in detail/detailFull for expand.
+        let (label, truncated) = truncate_detail(&o.detail);
+        let mut row = json!({
+            "id": o.id,
+            "section": o.section.label(),
+            "label": label,
+            "status": status,
+            "sev": sev,
+            "detail": o.detail,
+            "fix": o.fix,
+        });
+        if truncated {
+            row["detailFull"] = json!(o.detail);
+            row["expandable"] = json!(true);
+        }
+        row
+    })
+    .collect();
     // This install's ring, not the default dir's: records go through
     // record_in(app.install_dir), so reading list() showed empty/stale
     // Activity for any non-default install.
     let jobs = crate::jobs::list_in(&app.install_dir);
 
     // ---- machine / resources (podman cpu% is per-core: divide by host)
-    let cpu_percent = round(cpu_sum / host_cpus, 1);
-    let cpu_cores = round(cpu_sum / 100.0, 2);
+    // Unknown (null), not 0, when podman ps/stats failed: 0% CPU /
+    // 0 RAM on a broken engine reads as a healthy idle stack.
+    // Host facts (cpu count, host RAM, disk) stay real.
+    let cpu_percent = stats_known.then(|| round(cpu_sum / host_cpus, 1)).flatten();
+    let cpu_cores = stats_known.then(|| round(cpu_sum / 100.0, 2)).flatten();
+    let mem_used: Option<u64> = stats_known.then_some(mem_sum);
     let host_mem = host_memory_bytes();
-    let ram_percent = host_mem
-        .filter(|h| *h > 0)
-        .and_then(|h| round(mem_sum as f64 / h as f64 * 100.0, 1));
+    let ram_percent = mem_used.and_then(|used| {
+        host_mem
+            .filter(|h| *h > 0)
+            .and_then(|h| round(used as f64 / h as f64 * 100.0, 1))
+    });
 
+    let has_engine_error = engine_error.is_some();
+    let generated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let body = json!({
         "demo": false,
         "configured": configured,
+        // When this body was probed (unix seconds) + cacheAgeMs /
+        // ageSeconds / cached stamped at serve time: stale data is
+        // labelled, never presented as current. `checkedAt` is the
+        // same probe instant as `generatedAt` (UI-facing alias).
+        "generatedAt": generated_at,
+        "checkedAt": generated_at,
+        "cached": false,
+        "ageSeconds": 0.0,
+        "cacheAgeMs": 0,
         "engineError": engine_error,
+        // Machine-readable failure class + recovery offer for the
+        // UI: "pause-process" is the only kind with a button, and
+        // it still requires the typed confirm in the POST.
+        "engineErrorKind": if pause_process_failure {
+            json!("pause-process")
+        } else if engine_error.is_some() {
+            json!("podman")
+        } else {
+            Value::Null
+        },
+        "podmanRecovery": if pause_process_failure {
+            json!({
+                "kind": "pause-process",
+                "action": "podman-migrate",
+                "confirm": nyams_podman::PAUSE_PROCESS_CONFIRM,
+                "title": "Repair Podman",
+                "detail": nyams_podman::PAUSE_PROCESS_RECOVERY,
+            })
+        } else {
+            Value::Null
+        },
         "version": env!("CARGO_PKG_VERSION"),
         "mediaDirectory": media.clone(),
         "summary": {
@@ -588,14 +794,14 @@ fn build(app: &App) -> String {
             "cpuPercent": cpu_percent,
             "cpuCores": cpu_cores,
             "hostCpuCount": host_cpus as u64,
-            "memoryBytes": mem_sum,
+            "memoryBytes": mem_used,
             "hostMemoryBytes": host_mem,
             "diskUsedPercent": disk.used_percent,
             "diskFreeBytes": disk.free_bytes,
         },
         "machine": {
             "cpu": { "percent": cpu_percent, "cores": cpu_cores, "hostCores": host_cpus as u64 },
-            "ram": { "usedBytes": mem_sum, "hostBytes": host_mem, "percent": ram_percent },
+            "ram": { "usedBytes": mem_used, "hostBytes": host_mem, "percent": ram_percent },
             "disk": {
                 "path": disk.path,
                 "usedPercent": disk.used_percent,
@@ -609,5 +815,275 @@ fn build(app: &App) -> String {
         "jobs": jobs,
         "doctor": doctor,
     });
-    body.to_string()
+    (body.to_string(), has_engine_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// Tests calling `state_json*` share the global one-slot cache;
+    /// serialize them so parallel tests with different install keys
+    /// cannot evict each other's entry mid-assertion.
+    static STATE_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// App whose podman is a fake script; `ps_body`/`stats_body` are
+    /// sh fragments. Logs every argv to calls.log.
+    fn fake_app(tag: &str, ps_body: &str, stats_body: &str) -> (App, PathBuf) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "nyams-state-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("podman");
+        let ps_body = ps_body.replace("{DIR}", &dir.display().to_string());
+        let stats_body = stats_body.replace("{DIR}", &dir.display().to_string());
+        let body = format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}/calls.log\"\ncase \"$1\" in\n  ps) {ps_body};;\n  stats) {stats_body};;\n  *) echo \"direct ok: $@\";;\nesac\n",
+            dir.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = nyams_config::DefaultsCtx {
+            home: dir.clone(),
+            uid: 1000,
+            gid: 1000,
+            tz: "Asia/Tehran".into(),
+        };
+        let mut cfg = nyams_config::Config::defaults(&ctx);
+        cfg.media_directory = dir.join("media");
+        cfg.install_directory = dir.clone();
+        let app = App {
+            env_path: dir.join(".env"),
+            podman: nyams_podman::Podman::new(dir.clone()).with_binary(script),
+            cfg,
+            install_dir: dir.clone(),
+        };
+        (app, dir)
+    }
+
+    #[test]
+    fn pause_process_state_offers_confirmed_recovery_and_null_stats() {
+        // Exact user fixture: podman ps exit 125, conmon.pid gone.
+        let (app, dir) = fake_app(
+            "pause",
+            &format!(
+                "echo '{}' >&2; exit 125",
+                nyams_podman::PAUSE_PROCESS_FIXTURE
+            ),
+            "echo 'stats must not run' >&2; exit 1",
+        );
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        assert_eq!(state["engineErrorKind"], json!("pause-process"));
+        assert!(state["engineError"]
+            .as_str()
+            .unwrap()
+            .contains("conmon.pid"));
+        assert_eq!(state["podmanRecovery"]["action"], json!("podman-migrate"));
+        assert_eq!(
+            state["podmanRecovery"]["confirm"],
+            json!(nyams_podman::PAUSE_PROCESS_CONFIRM)
+        );
+        assert!(state["podmanRecovery"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("ALL of your rootless containers"));
+        let attn = &state["attention"][0];
+        assert_eq!(attn["action"], json!("podman-migrate"));
+        assert_eq!(attn["confirm"], json!("migrate"));
+        assert_eq!(attn["fix"], json!("Repair Podman"));
+        // Long error truncated in the card, full text expandable.
+        assert!(attn["detail"].as_str().unwrap().chars().count() <= DETAIL_MAX_CHARS + 1);
+        assert_eq!(attn["expandable"], json!(true));
+        assert!(attn["detailFull"]
+            .as_str()
+            .unwrap()
+            .contains("ALL of your rootless containers"));
+        assert!(state["generatedAt"].as_u64().unwrap() > 0);
+        // Unknown, never 0: aggregate + machine + per-service.
+        assert_eq!(state["resources"]["cpuPercent"], Value::Null);
+        assert_eq!(state["resources"]["cpuCores"], Value::Null);
+        assert_eq!(state["resources"]["memoryBytes"], Value::Null);
+        assert_eq!(state["machine"]["cpu"]["percent"], Value::Null);
+        assert_eq!(state["machine"]["ram"]["usedBytes"], Value::Null);
+        assert_eq!(state["machine"]["ram"]["percent"], Value::Null);
+        // Host facts stay real.
+        assert!(state["resources"]["hostCpuCount"].as_u64().unwrap() >= 1);
+        for svc in state["services"].as_array().unwrap() {
+            if svc["enabled"] == json!(true) && svc["mode"] == json!("local") {
+                assert_eq!(svc["state"], json!("unknown"), "{svc}");
+                assert_eq!(svc["cpuPercent"], Value::Null, "{svc}");
+                assert_eq!(svc["memoryBytes"], Value::Null, "{svc}");
+            }
+        }
+        // Detection only: state never runs migrate/reboot/stats.
+        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        assert!(!calls.contains("system migrate"), "{calls}");
+        assert!(!calls.contains("reboot"), "{calls}");
+        assert!(!calls.contains("stats"), "{calls}");
+    }
+
+    #[test]
+    fn stats_failure_alone_is_null_not_zero_and_no_recovery_offer() {
+        let (app, _dir) = fake_app(
+            "stats-fail",
+            "echo '[]'",
+            "echo 'Error: stats exploded' >&2; exit 1",
+        );
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        assert_eq!(state["engineError"], Value::Null);
+        assert_eq!(state["engineErrorKind"], Value::Null);
+        assert_eq!(state["podmanRecovery"], Value::Null);
+        assert_eq!(state["resources"]["cpuPercent"], Value::Null);
+        assert_eq!(state["resources"]["cpuCores"], Value::Null);
+        assert_eq!(state["resources"]["memoryBytes"], Value::Null);
+        assert_eq!(state["machine"]["ram"]["usedBytes"], Value::Null);
+    }
+
+    #[test]
+    fn stale_pause_error_clears_on_first_poll_after_recovery() {
+        let _serial = STATE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Regression (user, after reboot): doctor 0 FAIL but the
+        // dashboard fix queue still showed the cached "Podman is
+        // not responding" pause-process error as current. An
+        // engine-error body must never be served to a later poll.
+        let (app, dir) = fake_app(
+            "stale-clear",
+            &format!(
+                "if [ -f '{{DIR}}/recovered' ]; then echo '[]'; else echo '{}' >&2; exit 125; fi",
+                nyams_podman::PAUSE_PROCESS_FIXTURE
+            ),
+            "echo '[]'",
+        );
+        let before: Value = serde_json::from_str(&state_json(&app)).unwrap();
+        assert_eq!(before["engineErrorKind"], json!("pause-process"));
+        assert!(before["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["title"] == json!("Podman pause process is broken")));
+        assert!(before["doctor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == json!("podman.pause") && o["status"] == json!("fail")));
+        // Podman recovers (reboot/migrate): next poll, well inside
+        // every TTL, must reprobe and clear queue + doctor row.
+        std::fs::write(dir.join("recovered"), "1").unwrap();
+        let after: Value = serde_json::from_str(&state_json(&app)).unwrap();
+        assert_eq!(after["engineError"], Value::Null, "{after}");
+        assert_eq!(after["engineErrorKind"], Value::Null);
+        assert_eq!(after["podmanRecovery"], Value::Null);
+        assert!(!after["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == json!("podman-migrate")
+                || a["title"].as_str().unwrap_or("").contains("Podman")),
+            "{}", after["attention"]);
+        assert!(!after["doctor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == json!("podman.pause")),
+            "stale doctor row survived recovery");
+        assert_eq!(after["resources"]["cpuPercent"], json!(0.0));
+        assert!(after["generatedAt"].as_u64().unwrap()
+            >= before["generatedAt"].as_u64().unwrap());
+        assert_eq!(after["cacheAgeMs"], json!(0));
+    }
+
+    #[test]
+    fn reuse_cached_matrix() {
+        let s = Duration::from_secs;
+        // Normal poll: 5s TTL.
+        assert!(reuse_cached(false, false, s(2), false));
+        assert!(!reuse_cached(false, false, s(6), false));
+        // Fresh probe bypasses the TTL past the rate-limit window…
+        assert!(!reuse_cached(true, false, s(2), false));
+        // …but inside it, fresh is coalesced onto the cached body.
+        assert!(reuse_cached(true, false, Duration::from_millis(500), false));
+        // Engine-error bodies are never reused by a later poll.
+        assert!(!reuse_cached(false, true, Duration::ZERO, false));
+        assert!(!reuse_cached(true, true, Duration::ZERO, false));
+        // Built while waiting always coalesces (single-flight),
+        // even an error body fresher than the call.
+        assert!(reuse_cached(true, true, s(60), true));
+        assert!(reuse_cached(false, false, s(60), true));
+    }
+
+    #[test]
+    fn fresh_probe_bypasses_ttl_rate_limited_and_stamps_fields() {
+        let _serial = STATE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (app, dir) = fake_app("fresh", "echo '[]'", "echo '[]'");
+        // Count builds via `stats`: only the state build calls it
+        // (doctor probes `ps`, and its cache may be evicted by a
+        // parallel test, which would skew a `ps` count).
+        let builds_so_far = |dir: &PathBuf| {
+            std::fs::read_to_string(dir.join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.starts_with("stats"))
+                .count()
+        };
+
+        // First poll builds: not cached, checkedAt == generatedAt.
+        let first: Value = serde_json::from_str(&state_json(&app)).unwrap();
+        assert_eq!(first["cached"], json!(false));
+        assert_eq!(first["checkedAt"], first["generatedAt"]);
+        assert!(first["checkedAt"].as_u64().unwrap() > 0);
+        assert_eq!(first["ageSeconds"], json!(0.0));
+        assert_eq!(first["cacheAgeMs"], json!(0));
+        let builds = builds_so_far(&dir);
+        assert_eq!(builds, 1);
+
+        // Normal poll inside the 5s TTL: cached, same probe time.
+        let polled: Value = serde_json::from_str(&state_json(&app)).unwrap();
+        assert_eq!(polled["cached"], json!(true));
+        assert_eq!(polled["generatedAt"], first["generatedAt"]);
+        assert_eq!(polled["checkedAt"], first["checkedAt"]);
+        assert!(polled["ageSeconds"].as_f64().unwrap() >= 0.0);
+        assert_eq!(builds_so_far(&dir), builds);
+
+        // Fresh probe inside the min interval: rate-limited onto
+        // the cached body, honestly labelled, no new probe fan-out.
+        let limited: Value = serde_json::from_str(&state_json_fresh(&app, true)).unwrap();
+        assert_eq!(limited["cached"], json!(true));
+        assert_eq!(limited["generatedAt"], first["generatedAt"]);
+        assert_eq!(builds_so_far(&dir), builds);
+
+        // Past the min interval (still well inside the 5s TTL) a
+        // fresh probe reprobes exactly once and restamps.
+        std::thread::sleep(FRESH_MIN_INTERVAL + Duration::from_millis(50));
+        let probed: Value = serde_json::from_str(&state_json_fresh(&app, true)).unwrap();
+        assert_eq!(probed["cached"], json!(false), "{probed}");
+        assert_eq!(probed["checkedAt"], probed["generatedAt"]);
+        assert!(probed["generatedAt"].as_u64().unwrap()
+            >= first["generatedAt"].as_u64().unwrap());
+        assert_eq!(probed["ageSeconds"], json!(0.0));
+        assert_eq!(probed["cacheAgeMs"], json!(0));
+        assert_eq!(builds_so_far(&dir), builds + 1);
+    }
+
+    #[test]
+    fn healthy_empty_stack_stats_are_real_zero() {
+        // Podman answering with no containers: 0 is the truth and
+        // must not be nulled by the failure handling above.
+        let (app, _dir) = fake_app("healthy", "echo '[]'", "echo '[]'");
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        assert_eq!(state["resources"]["cpuPercent"], json!(0.0));
+        assert_eq!(state["resources"]["memoryBytes"], json!(0));
+        assert_eq!(state["machine"]["ram"]["usedBytes"], json!(0));
+    }
 }

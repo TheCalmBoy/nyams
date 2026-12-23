@@ -109,7 +109,12 @@ pub struct Config {
     /// Extra Host values to allow (e.g. LAN hostname), host[:port] form.
     pub extra_hosts: Vec<String>,
     /// Supplies the JSON body for GET /api/state (snapshot builder).
-    pub state_json: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Arg is the UI's fresh-probe flag (`?fresh=1` exactly; any
+    /// other query, e.g. the `&_=<ts>` cache-buster, is a normal
+    /// poll). Rate-limiting/coalescing fresh probes is the
+    /// builder's job — this crate only forwards the flag, and only
+    /// after auth.
+    pub state_json: Arc<dyn Fn(bool) -> String + Send + Sync>,
     /// Integrator hook for /api/* (except state) and GET /configure.
     /// Args: method, path (with `?query` when present), body.
     /// Returns (status, content_type, body).
@@ -130,7 +135,7 @@ impl Config {
             max_conns: 32,
             session_ttl: Duration::from_secs(24 * 3600),
             extra_hosts: Vec::new(),
-            state_json: Arc::new(|| "{\"services\":[]}".to_string()),
+            state_json: Arc::new(|_| "{\"services\":[]}".to_string()),
             api_handler: Arc::new(|_, _, _| (404, "application/json", "{\"error\":\"not found\"}".to_string())),
             password_source: None,
         }
@@ -1527,7 +1532,12 @@ fn handle(inner: &Inner, mut stream: TcpStream) {
         }
         ("GET" | "HEAD", "/api/state") => {
             if session_valid(inner, &req) {
-                let body = (inner.cfg.state_json)();
+                // `?fresh=1&_=<ts>`: only fresh=1 exactly asks for
+                // a reprobe; `_` is just a cache-buster (responses
+                // are already no-store).
+                let fresh = form_field(req.query.as_bytes(), "fresh").as_deref()
+                    == Some("1");
+                let body = (inner.cfg.state_json)(fresh);
                 respond(&mut stream, &nonce, 200, "application/json",
                         body.as_bytes(), &[], head_only);
             } else {

@@ -30,6 +30,15 @@ pub struct Ctx {
     pub compose_raw: String,
     /// `podman ps -a` snapshot rows, tab-separated, captured once.
     pub ps_snapshot: String,
+    /// The `podman ps` stderr, but ONLY when the caller classified
+    /// it as the rootless pause-process/corrupt-state failure
+    /// (classification lives in nyams-podman, the one source; doctor
+    /// stays dependency-free and just renders the row). Empty =
+    /// ps worked, or failed some other way (podman.present /
+    /// containers rows cover those). `podman --version` succeeds
+    /// in this state, so without this field doctor said PASS +
+    /// SKIP while every container command was dead.
+    pub podman_pause_error: String,
     pub probe_timeout: Duration,
 }
 
@@ -57,6 +66,7 @@ pub struct Check {
 pub fn registry() -> Vec<Check> {
     vec![
         Check { id: "podman.present", section: Section::Host, run: host::podman_present },
+        Check { id: "podman.pause", section: Section::Host, run: host::podman_pause },
         Check { id: "disk", section: Section::Host, run: host::disks },
         Check { id: "inotify", section: Section::Host, run: host::inotify },
         Check { id: "uid.match", section: Section::Host, run: host::uid_match },

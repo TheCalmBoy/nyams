@@ -40,9 +40,26 @@ use std::io::Write;
 
 use nyams_cli::{exit, AutostartAction, Command, Confirm};
 
+use crate::install_lock::InstallLock;
 use crate::{
     autostart, backup_ops, dashboard_api, doctor_ops, reconcile, stack, update, vpn, App,
 };
+
+/// Run a mutating CLI operation under the inter-process install
+/// lock (see `install_lock`): a dashboard job or another CLI already
+/// mutating this install makes this command fail fast naming the
+/// holder, instead of interleaving on .env/compose/containers.
+/// Read-only commands never come through here. Internal operation
+/// functions must not re-acquire (flock conflicts with itself).
+fn locked<T>(
+    app: &App,
+    label: &str,
+    op: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard =
+        InstallLock::try_acquire(&app.install_dir, label).map_err(|e| e.to_string())?;
+    op()
+}
 
 pub fn run() -> i32 {
     let mut args: Vec<String> = Vec::new();
@@ -147,7 +164,12 @@ fn dispatch(cmd: Command) -> i32 {
             // command still reports the start failure.
             let mut start_failed = false;
             if app.compose_path().exists() {
-                match stack::start(&app, &[]) {
+                // Locked like `nyams start`; if another operation
+                // holds the install, that is a start failure to
+                // report, not a reason to withhold the dashboard.
+                // The lock is released before serve(): the dashboard
+                // locks per job/save, never for its whole lifetime.
+                match locked(&app, "nyams start", || stack::start(&app, &[])) {
                     Ok(msg) => print_text(&msg),
                     Err(e) => {
                         start_failed = true;
@@ -181,15 +203,23 @@ fn dispatch(cmd: Command) -> i32 {
             finish_unit(dashboard_api::serve(app, port, open_browser))
         }
 
-        Command::Start { services } => finish(stack::start(&app, &services)),
+        Command::Start { services } => {
+            finish(locked(&app, "nyams start", || stack::start(&app, &services)))
+        }
 
-        Command::Stop { services } => finish(stack::stop(&app, &services)),
+        Command::Stop { services } => {
+            finish(locked(&app, "nyams stop", || stack::stop(&app, &services)))
+        }
 
-        Command::Restart { services } => finish(stack::restart(&app, &services)),
+        Command::Restart { services } => finish(locked(&app, "nyams restart", || {
+            stack::restart(&app, &services)
+        })),
 
         // Recycle = destroy + recreate containers (named ones are
         // removed and recreated, not merely restarted).
-        Command::Recycle { services } => finish(stack::recycle(&app, &services)),
+        Command::Recycle { services } => finish(locked(&app, "nyams recycle", || {
+            stack::recycle(&app, &services)
+        })),
 
         Command::Remove { yes } => {
             if !confirm_yes_no(
@@ -199,7 +229,9 @@ fn dispatch(cmd: Command) -> i32 {
                 println!("Cancelled.");
                 return exit::OK;
             }
-            finish(stack::remove(&app))
+            // Prompt first (unlocked — deliberating must not block
+            // the dashboard), lock only the mutation itself.
+            finish(locked(&app, "nyams remove", || stack::remove(&app)))
         }
 
         Command::Destroy { yes, media } => {
@@ -232,7 +264,13 @@ fn dispatch(cmd: Command) -> i32 {
                     return exit::OK;
                 }
             }
-            finish(crate::destroy::execute(&app, &plan))
+            // As remove: validate + prompt unlocked (the plan's
+            // dev/ino identity is re-verified at rename-aside, so a
+            // swap during the prompt is refused, not deleted), lock
+            // only the execution.
+            finish(locked(&app, "nyams destroy", || {
+                crate::destroy::execute(&app, &plan)
+            }))
         }
 
         Command::Status { services } => match stack::status_text(&app, &services) {
@@ -249,9 +287,13 @@ fn dispatch(cmd: Command) -> i32 {
             finish(stack::logs(&app, &service, follow, tail.unwrap_or(200)))
         }
 
-        Command::Update { services } => finish(update::update(&app, &services)),
+        Command::Update { services } => {
+            finish(locked(&app, "nyams update", || update::update(&app, &services)))
+        }
 
-        Command::SyncProwlarr => finish(reconcile::sync_prowlarr(&app)),
+        Command::SyncProwlarr => finish(locked(&app, "nyams sync-prowlarr", || {
+            reconcile::sync_prowlarr(&app)
+        })),
 
         Command::CheckVpn => match vpn::check_vpn(&app) {
             // Exit 0 only on PASS; FAIL and UNKNOWN exit 1.
@@ -263,19 +305,55 @@ fn dispatch(cmd: Command) -> i32 {
             Err(e) => fail(e),
         },
 
-        Command::Backup { destination, media, list, verify } => finish(backup_ops::backup(&app, destination, media, list, verify)),
+        // Backup create mutates (archive under the install, live
+        // snapshot); list/verify are pure reads and stay usable
+        // while another operation runs. Precedence verify > list >
+        // create lives in backup_ops, mirrored here for the lock.
+        Command::Backup { destination, media, list, verify } => {
+            if verify.is_none() && !list {
+                finish(locked(&app, "nyams backup", || {
+                    backup_ops::backup(&app, destination, media, list, verify)
+                }))
+            } else {
+                finish(backup_ops::backup(&app, destination, media, list, verify))
+            }
+        }
 
         Command::Restore { file, yes } => {
             // backup_ops owns the confirmation (it carries the
-            // runnable-config warning); --yes still prints it.
-            finish(backup_ops::restore(&app, &file, yes))
+            // runnable-config warning); --yes still prints it. The
+            // lock covers staging + prompt + swap as one operation:
+            // a second mutator must not start against the tree
+            // being swapped, and the busy message names the restore
+            // while the user is still deciding.
+            finish(locked(&app, "nyams restore", || {
+                backup_ops::restore(&app, &file, yes)
+            }))
         }
 
-        Command::Doctor { json, fix } => doctor_ops::doctor(&app, json, fix),
+        // Doctor is read-only except --fix (rewrites .env/compose):
+        // only --fix locks, and a busy install fails the command
+        // rather than diagnosing unfixed and possibly exiting 0.
+        Command::Doctor { json, fix } => {
+            if fix {
+                match locked(&app, "nyams doctor --fix", || {
+                    Ok::<i32, String>(doctor_ops::doctor(&app, json, fix))
+                }) {
+                    Ok(code) => code,
+                    Err(e) => fail(e),
+                }
+            } else {
+                doctor_ops::doctor(&app, json, fix)
+            }
+        }
 
         Command::Autostart { action } => finish(match action {
-            AutostartAction::Enable => autostart::enable(&app),
-            AutostartAction::Disable => autostart::disable(&app),
+            AutostartAction::Enable => {
+                locked(&app, "nyams autostart enable", || autostart::enable(&app))
+            }
+            AutostartAction::Disable => {
+                locked(&app, "nyams autostart disable", || autostart::disable(&app))
+            }
             AutostartAction::Status => {
                 // Exit 0 only when autostart is actually enabled.
                 let (text, ok) = autostart::status_with_code(&app);

@@ -77,6 +77,11 @@
 //!   DNS may lag the first validation attempt).
 //! - Every failure is reported with its real HTTP status and body via
 //!   `ApiError`'s Display; there is no generic error label.
+//! - Bazarr wiring lives in its config.yaml, which Bazarr reads only
+//!   at startup: a changed file auto-restarts a running Bazarr
+//!   container and verifies its API answers (no change = no restart,
+//!   stopped/absent = applies on next start, failure = `failed`
+//!   line with the fix). Never "restart it yourself to apply".
 //! - Nothing here panics: each app runs in its own scoped thread and a
 //!   panic or error in one app becomes that app's report line.
 
@@ -98,7 +103,7 @@ use nyams_config::Mode;
 
 use crate::provision::secret_fingerprint;
 use crate::qbit_state::{now_unix, LoginFailureKind, QbitState};
-use crate::stack::detect_layout;
+use crate::stack::{detect_layout, restart_running_service, ConfigRestart};
 #[cfg(test)]
 use crate::stack::detect_layout_from_names;
 use crate::App;
@@ -2949,10 +2954,83 @@ fn update_yaml_sections(
     out
 }
 
+/// Local Bazarr WebUI/API port (compose template; loopback-published
+/// on bridge, loopback itself on host-net — either way 127.0.0.1).
+const BAZARR_PORT: u16 = 6767;
+/// How long to wait for Bazarr's API after an auto-restart. Bazarr
+/// (Python, linuxserver image) is slower to answer than the Servarr
+/// apps' [`WAIT_READY`]; 30s still bounds a crash-looping container.
+const BAZARR_API_WAIT: Duration = Duration::from_secs(30);
+
+/// Why the post-restart Bazarr API probe did not pass.
+enum BazarrProbe {
+    /// Bazarr is answering but rejected `BAZARR_API_KEY` (401/403):
+    /// the restart worked, the key in `.env` does not match
+    /// `auth.apikey` in config.yaml. Terminal — polling will not
+    /// change it.
+    AuthRejected(u16),
+    /// No 200 from `/api/system/status` before the deadline; carries
+    /// the last status/error seen, for the report line.
+    NotReady(String),
+}
+
+/// Poll Bazarr's API until it answers 200 on `/api/system/status`
+/// (authenticated with `BAZARR_API_KEY` when set) or `deadline`
+/// passes. At least one attempt is always made.
+fn bazarr_api_ready(
+    t: &Arc<dyn Transport>,
+    api_key: &str,
+    deadline: Duration,
+) -> Result<(), BazarrProbe> {
+    let url = format!("http://127.0.0.1:{BAZARR_PORT}/api/system/status");
+    let key = api_key.trim();
+    let headers: Vec<(&str, &str)> = if key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("X-API-KEY", key)]
+    };
+    let start = std::time::Instant::now();
+    loop {
+        let last = match t.request(
+            "Bazarr",
+            "GET",
+            &url,
+            &headers,
+            None,
+            Duration::from_secs(2),
+        ) {
+            Ok(resp) if resp.status == 200 => return Ok(()),
+            Ok(resp) if matches!(resp.status, 401 | 403) => {
+                return Err(BazarrProbe::AuthRejected(resp.status));
+            }
+            Ok(resp) => format!("HTTP {}", resp.status),
+            Err(e) => e.to_string(),
+        };
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
+            return Err(BazarrProbe::NotReady(last));
+        }
+        std::thread::sleep(Duration::from_millis(500).min(deadline - elapsed));
+    }
+}
+
 /// Reconcile local Bazarr's Sonarr/Radarr wiring in its
 /// config.yaml. External Bazarr's config is not ours to edit;
 /// that is reported, not silently claimed wired.
-fn reconcile_bazarr(app: &App) -> Option<String> {
+///
+/// A changed config.yaml is applied, not handed back to the user:
+/// Bazarr only reads it at startup, so a running Bazarr container
+/// is restarted automatically and its API verified answering
+/// before success is claimed. No change = no restart. A stopped or
+/// absent container is left alone (the new wiring applies on its
+/// next start); a paused one is reported, not auto-restarted. A
+/// failed restart or API verification is a `failed` line (core
+/// failure, exit 1) with the exact fix, never a silent success.
+fn reconcile_bazarr_with(
+    app: &App,
+    t: &Arc<dyn Transport>,
+    api_deadline: Duration,
+) -> Option<String> {
     let c = &app.cfg;
     if !c.bazarr_enabled {
         return None;
@@ -2994,10 +3072,8 @@ fn reconcile_bazarr(app: &App) -> Option<String> {
         ));
     }
     match nyams_config::atomic_write(&path, &updated) {
-        Ok(true) => Some(format!(
-            "Bazarr: Sonarr/Radarr wiring updated in config.yaml{note} \
-             (restart Bazarr to apply: nyams restart bazarr)"
-        )),
+        // Unchanged on disk (raced with an identical write): the
+        // running Bazarr already has this wiring; no restart.
         Ok(false) => Some(format!(
             "Bazarr: Sonarr/Radarr wiring already correct{note}"
         )),
@@ -3005,6 +3081,61 @@ fn reconcile_bazarr(app: &App) -> Option<String> {
             "Bazarr: wiring failed: cannot write {}: {e}",
             path.display()
         )),
+        Ok(true) => Some(bazarr_apply_after_write(app, t, api_deadline, &note)),
+    }
+}
+
+/// Apply a just-written Bazarr config.yaml: restart the container
+/// if (and only if) it is running, then verify its API answers.
+/// Every outcome is one honest report line; failures carry the
+/// word `failed` so `report_has_core_failure` fails the command.
+fn bazarr_apply_after_write(
+    app: &App,
+    t: &Arc<dyn Transport>,
+    api_deadline: Duration,
+    note: &str,
+) -> String {
+    let updated = format!("Bazarr: Sonarr/Radarr wiring updated in config.yaml{note}");
+    match restart_running_service(app, "bazarr") {
+        Ok(ConfigRestart::Restarted) => {
+            match bazarr_api_ready(t, &app.cfg.bazarr_api_key, api_deadline) {
+                Ok(()) => format!(
+                    "{updated}; restarted Bazarr to apply and its API is \
+                     answering on 127.0.0.1:{BAZARR_PORT}"
+                ),
+                Err(BazarrProbe::AuthRejected(status)) => format!(
+                    "{updated}; restarted Bazarr to apply and it is answering, \
+                     but API verification failed: HTTP {status} (BAZARR_API_KEY \
+                     rejected); fix: make BAZARR_API_KEY in .env match \
+                     auth.apikey in config.yaml, then run `nyams start` again"
+                ),
+                Err(BazarrProbe::NotReady(last)) => format!(
+                    "{updated}; restarted Bazarr to apply, but API \
+                     verification failed: not answering on \
+                     127.0.0.1:{BAZARR_PORT} within {}s ({last}); fix: check \
+                     `nyams logs bazarr`, then run `nyams restart bazarr`",
+                    api_deadline.as_secs()
+                ),
+            }
+        }
+        Ok(ConfigRestart::NotRunning(None)) => format!(
+            "{updated}; Bazarr container is not created, so no restart was \
+             needed — the new wiring applies when it next starts"
+        ),
+        Ok(ConfigRestart::NotRunning(Some(nyams_podman::ContainerState::Paused))) => {
+            format!(
+                "{updated}; Bazarr container is paused, so it was not \
+                 auto-restarted — restart it to apply: nyams restart bazarr"
+            )
+        }
+        Ok(ConfigRestart::NotRunning(Some(state))) => format!(
+            "{updated}; Bazarr container is {state} (not running), so no \
+             restart was needed — the new wiring applies when it next starts"
+        ),
+        Err(e) => format!(
+            "{updated}, but auto-restart failed: {e}; fix: run \
+             `nyams restart bazarr` to apply the new wiring"
+        ),
     }
 }
 
@@ -3207,8 +3338,11 @@ pub fn reconcile_all(app: &App) -> String {
     lines.extend(arr_lines);
     lines.extend(prowlarr_lines);
     // Bazarr Sonarr/Radarr wiring (managed config.yaml sections;
-    // provision only seeds the file once).
-    match catch_unwind(AssertUnwindSafe(|| reconcile_bazarr(app))) {
+    // provision only seeds the file once). A changed file
+    // auto-restarts a running Bazarr and verifies its API.
+    match catch_unwind(AssertUnwindSafe(|| {
+        reconcile_bazarr_with(app, &t, BAZARR_API_WAIT)
+    })) {
         Ok(Some(line)) => lines.push(line),
         Ok(None) => {}
         Err(_) => lines.push(
@@ -4926,6 +5060,264 @@ mod tests {
         assert!(sonarr.contains(&("apikey".into(), "'ext-sonarr-key'".into())));
         assert!(sonarr.contains(&("base_url".into(), "'/sonarr'".into())));
         assert!(sonarr.contains(&("ssl".into(), "true".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------ Bazarr auto-restart
+
+    /// Scripted Bazarr API: `Some(status)` answers it, `None` is
+    /// unreachable. Records (url, headers) per probe.
+    struct BazarrTransport {
+        status: Option<u16>,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl BazarrTransport {
+        fn new(status: Option<u16>) -> Arc<Self> {
+            Arc::new(BazarrTransport {
+                status,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+        fn probes(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    impl Transport for BazarrTransport {
+        fn request(
+            &self,
+            _service: &'static str,
+            _method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            _body: Option<&[u8]>,
+            _timeout: Duration,
+        ) -> Result<nyams_arr::Response, ApiError> {
+            self.seen.lock().unwrap().push((
+                url.to_string(),
+                headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+            match self.status {
+                Some(status) => Ok(nyams_arr::Response {
+                    status,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                }),
+                None => Err(ApiError::Unreachable {
+                    service: "Bazarr",
+                    url: url.to_string(),
+                    source: "connection refused".to_string(),
+                }),
+            }
+        }
+    }
+
+    fn bazarr_ps_json(state: &str) -> String {
+        format!(
+            r#"[{{"Id":"bz1","Names":["/bazarr"],"State":"{state}","Status":"x","Labels":{{"io.podman.compose.project":"nyams","io.podman.compose.service":"bazarr"}}}}]"#
+        )
+    }
+
+    /// Local enabled Bazarr with stale wiring on disk and a fake
+    /// podman serving `state` (`None` = no container) and logging
+    /// every argv. Marker files in the install dir steer the fake:
+    /// `restart-fails` makes `compose restart` exit 1,
+    /// `ps-after.json` replaces the ps output after a restart.
+    fn bazarr_app(tag: &str, state: Option<&str>) -> (App, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut app, dir) = adopt_app(tag);
+        app.cfg.bazarr_enabled = true;
+        app.cfg.bazarr_mode = Mode::Local;
+        app.cfg.bazarr_api_key = "bazarr-key".into();
+        let config_dir = dir.join("config/bazarr/config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.yaml"),
+            "auth:\n  apikey: bazarr-key\ngeneral:\n  use_sonarr: false\n  \
+             use_radarr: false\nsonarr:\n  ip: sonarr\n  port: 8989\n  \
+             apikey: old-sonarr-key\n  base_url: ''\n  ssl: false\nradarr:\n  \
+             ip: radarr\n  port: 7878\n  apikey: old-radarr-key\n  \
+             base_url: ''\n  ssl: false\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("podman-compose.yml"), "services: {}\n").unwrap();
+        std::fs::write(
+            dir.join("ps.json"),
+            state.map(bazarr_ps_json).unwrap_or_else(|| "[]".to_string()),
+        )
+        .unwrap();
+        let script = dir.join("podman");
+        let body = format!(
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"{log}\"\n\
+             case \"$1\" in\n\
+             \x20 ps) cat \"{ps}\";;\n\
+             \x20 inspect) echo bridge;;\n\
+             \x20 compose)\n\
+             \x20   if [ -f \"{dir}/restart-fails\" ]; then\n\
+             \x20     echo 'Error: restart boom' >&2; exit 1\n\
+             \x20   fi\n\
+             \x20   if [ -f \"{dir}/ps-after.json\" ]; then\n\
+             \x20     cp \"{dir}/ps-after.json\" \"{ps}\"\n\
+             \x20   fi;;\n\
+             esac\n",
+            log = dir.join("podman.log").display(),
+            ps = dir.join("ps.json").display(),
+            dir = dir.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
+        (app, dir)
+    }
+
+    fn bazarr_restarts(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("podman.log"))
+            .unwrap_or_default()
+            .matches("restart bazarr")
+            .count()
+    }
+
+    #[test]
+    fn bazarr_changed_running_restarts_and_verifies_api() {
+        let (app, dir) = bazarr_app("bazarr-restart-ok", Some("running"));
+        let api = BazarrTransport::new(Some(200));
+        let t: Arc<dyn Transport> = api.clone();
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("wiring updated in config.yaml"), "{line}");
+        assert!(line.contains("restarted Bazarr to apply"), "{line}");
+        assert!(line.contains("API is answering on 127.0.0.1:6767"), "{line}");
+        // Never the old hand-it-back-to-the-user instruction.
+        assert!(!line.contains("restart Bazarr to apply:"), "{line}");
+        assert!(!report_has_core_failure(&line), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 1);
+        // API verified at the real endpoint with the Bazarr key.
+        let seen = api.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].0, "http://127.0.0.1:6767/api/system/status");
+        assert!(seen[0].1.contains("X-API-KEY: bazarr-key"), "{seen:?}");
+        drop(seen);
+        let yaml =
+            std::fs::read_to_string(dir.join("config/bazarr/config/config.yaml")).unwrap();
+        assert!(yaml.contains("sonarr-key"), "{yaml}");
+        assert!(!yaml.contains("old-sonarr-key"), "{yaml}");
+
+        // Unchanged on the next run: already correct, NO restart,
+        // no API probe.
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("already correct"), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 1, "unchanged must not restart");
+        assert_eq!(api.probes(), 1, "unchanged must not probe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bazarr_changed_not_running_never_restarts() {
+        // Exited: left stopped; wiring applies on next start.
+        let (app, dir) = bazarr_app("bazarr-exited", Some("exited"));
+        let api = BazarrTransport::new(Some(200));
+        let t: Arc<dyn Transport> = api.clone();
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("wiring updated"), "{line}");
+        assert!(line.contains("exited (not running)"), "{line}");
+        assert!(line.contains("applies when it next starts"), "{line}");
+        assert!(!report_has_core_failure(&line), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 0);
+        assert_eq!(api.probes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Absent container: same, named as not created.
+        let (app, dir) = bazarr_app("bazarr-absent", None);
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("not created"), "{line}");
+        assert!(line.contains("applies when it next starts"), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Paused: only a running container is auto-restarted; the
+        // paused process still holds the old wiring, so say so.
+        let (app, dir) = bazarr_app("bazarr-paused", Some("paused"));
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("paused"), "{line}");
+        assert!(line.contains("nyams restart bazarr"), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bazarr_restart_and_api_failures_are_honest_core_failures() {
+        // Restart command itself fails.
+        let (app, dir) = bazarr_app("bazarr-restart-fails", Some("running"));
+        std::fs::write(dir.join("restart-fails"), "").unwrap();
+        let api = BazarrTransport::new(Some(200));
+        let t: Arc<dyn Transport> = api.clone();
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("wiring updated"), "{line}");
+        assert!(line.contains("auto-restart failed"), "{line}");
+        assert!(line.contains("restart boom"), "{line}");
+        assert!(line.contains("fix: run `nyams restart bazarr`"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(api.probes(), 0, "no API probe when restart failed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Restart issued but the container is exited afterwards:
+        // state verification catches it before any API claim.
+        let (app, dir) = bazarr_app("bazarr-exits-after", Some("running"));
+        std::fs::write(dir.join("ps-after.json"), bazarr_ps_json("exited")).unwrap();
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("auto-restart failed"), "{line}");
+        assert!(line.contains("exited after restart"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(api.probes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Restarted and running, but the API never answers.
+        let (app, dir) = bazarr_app("bazarr-api-down", Some("running"));
+        let api = BazarrTransport::new(None);
+        let t: Arc<dyn Transport> = api.clone();
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("restarted Bazarr to apply"), "{line}");
+        assert!(line.contains("API verification failed"), "{line}");
+        assert!(line.contains("connection refused"), "{line}");
+        assert!(line.contains("nyams logs bazarr"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // API answering but rejecting the key: terminal, one probe,
+        // exact fix; not claimed as verified.
+        let (app, dir) = bazarr_app("bazarr-api-401", Some("running"));
+        let api = BazarrTransport::new(Some(401));
+        let t: Arc<dyn Transport> = api.clone();
+        let line = reconcile_bazarr_with(&app, &t, Duration::from_secs(30)).unwrap();
+        assert!(line.contains("API verification failed: HTTP 401"), "{line}");
+        assert!(line.contains("BAZARR_API_KEY"), "{line}");
+        assert!(report_has_core_failure(&line), "{line}");
+        assert_eq!(api.probes(), 1, "auth rejection must not poll");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bazarr_disabled_or_external_never_restarts() {
+        let api = BazarrTransport::new(Some(200));
+        let t: Arc<dyn Transport> = api.clone();
+        let (mut app, dir) = bazarr_app("bazarr-disabled", Some("running"));
+        app.cfg.bazarr_enabled = false;
+        assert_eq!(reconcile_bazarr_with(&app, &t, Duration::ZERO), None);
+        assert_eq!(bazarr_restarts(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (mut app, dir) = bazarr_app("bazarr-external", Some("running"));
+        app.cfg.bazarr_mode = Mode::External;
+        let line = reconcile_bazarr_with(&app, &t, Duration::ZERO).unwrap();
+        assert!(line.contains("external"), "{line}");
+        assert_eq!(bazarr_restarts(&dir), 0);
+        assert_eq!(api.probes(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

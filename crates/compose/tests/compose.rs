@@ -564,6 +564,37 @@ fn custom_service_dangerous_volumes_and_secret_env_rejected() {
         "${MEDIA_DIRECTORY}/../escape:/config",
         "${NYAMS_ADMIN_PASSWORD}:/config",
         "relative/path:/config",
+        // S1-6: install-tree secret areas, every spelling.
+        "${INSTALL_DIRECTORY}/config:/loot:ro",
+        "${INSTALL_DIRECTORY}/config/sonarr:/loot:ro",
+        "${INSTALL_DIRECTORY}/data:/loot:ro",
+        "${INSTALL_DIRECTORY}/data/sonarr:/loot:ro",
+        "${INSTALL_DIRECTORY}/backups:/loot:ro",
+        "${INSTALL_DIRECTORY}/backups/nyams-backup.tar.gz:/loot:ro",
+        "${INSTALL_DIRECTORY}/tmp_backup:/loot:ro",
+        "${INSTALL_DIRECTORY}/.env.pre-rust:/loot:ro",
+        "${INSTALL_DIRECTORY}/.env.bak:/loot:ro",
+        "${INSTALL_DIRECTORY}/jobs.json:/loot:ro",
+        "${INSTALL_DIRECTORY}/qbit-state.json:/loot:ro",
+        "${INSTALL_DIRECTORY}/dashboard.log.1:/loot:ro",
+        "${INSTALL_DIRECTORY}/podman-compose.yml:/loot:ro",
+        "${INSTALL_DIRECTORY}/custom-services.yml:/loot:ro",
+        "${INSTALL_DIRECTORY}/./config:/loot:ro",
+        "${INSTALL_DIRECTORY}//config/sonarr:/loot:ro",
+        "${INSTALL_DIRECTORY}/config/./sonarr:/loot:ro",
+        "$INSTALL_DIRECTORY/config:/loot:ro",
+        // Literal spellings of the same secret areas.
+        "/home/test/.config/nyams/config:/loot:ro",
+        "/home/test/.config/nyams/config/sonarr:/loot:ro",
+        "/home/test/.config/nyams/backups:/loot:ro",
+        "/home/test/.config/nyams/.env.pre-rust:/loot:ro",
+        "/home/test/.config/nyams/./config:/loot:ro",
+        "/home/test/.config/nyams:/loot:ro",
+        // Secret interpolation outside the source root (compose
+        // interpolates the whole string, target included).
+        "${MEDIA_DIRECTORY}/mine:/${SONARR_API_KEY}",
+        "${MEDIA_DIRECTORY}/${SONARR_API_KEY}:/loot",
+        "mine-data:/${SONARR_API_KEY}",
     ] {
         let e = render(&base(vec![volume], vec![])).unwrap_err();
         assert!(e.0.contains("mine"), "{volume}: {e}");
@@ -579,15 +610,134 @@ fn custom_service_dangerous_volumes_and_secret_env_rejected() {
         assert!(e.0.contains("mine"), "{key}={value}: {e}");
     }
     // Allowed: named volume, media/install subdirs, TZ/PUID/PGID.
+    // A custom service may mount its OWN config/<name> / data/<name>
+    // and arbitrary non-secret install/media subdirs (S1-6 denylist
+    // is other services' config/data, backups, .env*, state files).
     let ok = base(
         vec![
             "mine-data:/data",
+            "${MEDIA_DIRECTORY}:/media:ro",
             "${MEDIA_DIRECTORY}/mine:/media",
             "${INSTALL_DIRECTORY}/config/mine:/config",
+            "${INSTALL_DIRECTORY}/config/mine/sub:/config-sub",
+            "${INSTALL_DIRECTORY}/data/mine:/data-mine",
+            "${INSTALL_DIRECTORY}/mine:/install-mine",
+            "/srv/media/mine:/media-literal",
+            "/home/test/.config/nyams/config/mine:/config-literal",
         ],
         vec![("TZ", "${TZ}"), ("PUID", "${PUID}")],
     );
     assert!(render(&ok).is_ok(), "{:?}", render(&ok).err());
+    // Impersonation: custom service named like a disabled built-in
+    // must not claim that built-in's config as its own.
+    let mut c = minimal();
+    c.sonarr = Mode::Disabled;
+    c.custom_services = vec![CustomService {
+        name: "sonarr".into(),
+        image: "docker.io/library/nginx:latest".into(),
+        volumes: vec!["${INSTALL_DIRECTORY}/config/sonarr:/config".into()],
+        ..Default::default()
+    }];
+    assert!(render(&c).is_err(), "builtin config impersonation must reject");
+}
+
+#[test]
+fn custom_service_volume_symlink_escapes_rejected() {
+    // S1-6 on-disk half: lexical allowlist is not enough when a
+    // subdir of the install/media tree is a symlink out of the tree
+    // or back into a secret area. Render canonicalizes existing
+    // sources (nearest existing ancestor for not-yet-created tails,
+    // dangling symlink targets included).
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!(
+        "nyams-compose-vol-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let install = root.join("nyams");
+    let media = root.join("media");
+    let outside = root.join("outside");
+    for d in [
+        install.join("config/sonarr"),
+        install.join("data/mine"),
+        install.join("backups"),
+        media.join("mine"),
+        media.join("other"),
+        outside.clone(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // Escapes: install subdir -> outside, media subdir -> outside,
+    // own config -> backups (relative), media subdir -> other
+    // service's config, own-name -> install root itself, dangling
+    // link -> outside tail that does not exist yet.
+    symlink(&outside, install.join("mine")).unwrap();
+    symlink(&outside, media.join("link")).unwrap();
+    symlink("../backups", install.join("config/mine")).unwrap();
+    symlink(install.join("config/sonarr"), media.join("secret")).unwrap();
+    symlink(".", install.join("self")).unwrap();
+    symlink(outside.join("not-created"), install.join("dangle")).unwrap();
+    // Legit in-tree links: media/mine-alias -> media/other,
+    // install/data-alias -> data/mine (own data via another name).
+    symlink(media.join("other"), media.join("mine-alias")).unwrap();
+    symlink("data/mine", install.join("data-alias")).unwrap();
+
+    let cfg_with = |volume: String| {
+        let mut c = minimal();
+        c.install_directory = install.to_string_lossy().into_owned();
+        c.media_directory = media.to_string_lossy().into_owned();
+        c.custom_services = vec![CustomService {
+            name: "mine".into(),
+            image: "docker.io/library/nginx:latest".into(),
+            volumes: vec![volume],
+            ..Default::default()
+        }];
+        c
+    };
+    for volume in [
+        "${INSTALL_DIRECTORY}/mine:/config".to_string(),
+        "${INSTALL_DIRECTORY}/mine/sub:/config".to_string(),
+        "${MEDIA_DIRECTORY}/link:/media".to_string(),
+        "${INSTALL_DIRECTORY}/config/mine:/config".to_string(),
+        "${MEDIA_DIRECTORY}/secret:/media".to_string(),
+        "${INSTALL_DIRECTORY}/self:/config".to_string(),
+        "${INSTALL_DIRECTORY}/dangle:/config".to_string(),
+        "${INSTALL_DIRECTORY}/dangle/sub:/config".to_string(),
+        // Literal path through the same symlinks.
+        format!("{}/link:/media", media.display()),
+        format!("{}/config/mine:/config", install.display()),
+    ] {
+        let e = render(&cfg_with(volume.clone())).unwrap_err();
+        assert!(e.0.contains("mine"), "{volume}: {e}");
+    }
+    for volume in [
+        "${MEDIA_DIRECTORY}/mine:/media:ro".to_string(),
+        "${MEDIA_DIRECTORY}/mine-alias:/media:ro".to_string(),
+        "${MEDIA_DIRECTORY}/not-created-yet:/media".to_string(),
+        "${INSTALL_DIRECTORY}/data/mine:/data".to_string(),
+        "${INSTALL_DIRECTORY}/data/mine/sub:/data".to_string(),
+        "${INSTALL_DIRECTORY}/data-alias:/data".to_string(),
+        "${INSTALL_DIRECTORY}/brand-new:/config".to_string(),
+    ] {
+        assert!(
+            render(&cfg_with(volume.clone())).is_ok(),
+            "must allow {volume}: {:?}",
+            render(&cfg_with(volume.clone())).err()
+        );
+    }
+    // Media root above the install: mounting it (or the install's
+    // parent through it) exposes the whole install tree.
+    let mut c = cfg_with("${MEDIA_DIRECTORY}:/loot:ro".to_string());
+    c.media_directory = root.to_string_lossy().into_owned();
+    assert!(render(&c).is_err(), "media ancestor of install must reject");
+    let mut c = cfg_with("${MEDIA_DIRECTORY}/media/mine:/media:ro".to_string());
+    c.media_directory = root.to_string_lossy().into_owned();
+    assert!(
+        render(&c).is_ok(),
+        "media subdir not containing install must allow: {:?}",
+        render(&c).err()
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

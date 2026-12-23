@@ -27,6 +27,9 @@ use crate::App;
 /// Exact relative paths never backed up (Python `_IGNORE_EXACT` parity:
 /// exact matches only, so `media-database.db` is still backed up).
 const EXCLUDE_ALWAYS: &[&str] = &[
+    // The mutator lock file: archiving it would restore a stale
+    // holder record, and restore pre-locks its own staging copy.
+    crate::install_lock::LOCK_FILE_NAME,
     "backups",
     "tmp_backup",
     "transcoding-temp",
@@ -169,6 +172,19 @@ fn stop(app: &App, services: &[String]) -> Result<(), String> {
 /// (ports/duplicates), not a bare failure that leaves the stack
 /// half-up or triggers a full restore rollback.
 fn start(app: &App, services: &[String]) -> Result<(), String> {
+    start_inner(app, services, false)
+}
+
+/// Post-restore start: force-recreate, so no pre-restore container
+/// spec (old env/mounts/labels — including a container poisoned by
+/// an older restore's staging install-id) is reused against the
+/// restored tree. Plain `up` may keep a stopped container whose
+/// compose hash still matches and silently keep its old identity.
+fn start_restored(app: &App, services: &[String]) -> Result<(), String> {
+    start_inner(app, services, true)
+}
+
+fn start_inner(app: &App, services: &[String], force_recreate: bool) -> Result<(), String> {
     let (services, excluded) = partition_compose_services(app, services);
     warn_excluded("starting", &excluded);
     if services.is_empty() {
@@ -178,7 +194,8 @@ fn start(app: &App, services: &[String]) -> Result<(), String> {
     if desired.is_empty() {
         desired = services.clone();
     }
-    let (_output, notes) = crate::stack::compose_up_recovering(app, &services, &desired, false)
+    let (_output, notes) =
+        crate::stack::compose_up_recovering(app, &services, &desired, force_recreate)
         .map_err(|e| format!("starting {} failed: {e}", services.join(", ")))?;
     for note in notes {
         eprintln!("{note}");
@@ -743,6 +760,30 @@ fn confirm_restore(app: &App, file: &Path, yes: bool, media_target: Option<&Path
     nyams_cli::confirm_answer(answer, false) == nyams_cli::Confirm::Proceed
 }
 
+/// A compose file rendered for restore staging must already name
+/// the live install: the live `nyams.install-id` label value present,
+/// the staging path nowhere in it. Anything else would start
+/// containers `is_managed` rejects as foreign (or mount a staging
+/// path that vanishes at the swap) while restore reports success.
+fn ensure_live_identity(yaml: &str, app: &App, staging: &Path) -> Result<(), String> {
+    let live_id = nyams_podman::install_id_for(&app.install_dir);
+    if !yaml.contains(&live_id) {
+        return Err(format!(
+            "regenerated compose does not carry this install's identity \
+             ({live_id}); refusing to restore, install untouched"
+        ));
+    }
+    let staging_s = staging.to_string_lossy();
+    if !staging_s.is_empty() && yaml.contains(staging_s.as_ref()) {
+        return Err(format!(
+            "regenerated compose still references the staging directory \
+             {}; refusing to restore, install untouched",
+            staging.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
     // ---- phase 1: verify, pure read, nothing stopped or prompted yet ----
     if !file.is_file() {
@@ -825,14 +866,24 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
     };
 
     // Regenerate compose inside staging from the restored .env, so a
-    // config that cannot render fails before the live install is touched.
+    // config that cannot render fails before the live install is
+    // touched. The render must carry the LIVE install identity
+    // (install-id label, install bind mounts, project): staging is
+    // renamed onto `app.install_dir`, so a compose rendered as if
+    // staging were the install stamps every restored container
+    // foreign to itself (invisible to status/direct ops, mounts
+    // pointing at a staging path that no longer exists). Only the
+    // output file and `custom-services.yml` come from staging.
     let staging_app = App {
         cfg: staged_cfg,
-        install_dir: staging.clone(),
+        install_dir: app.install_dir.clone(),
         env_path: staging.join(".env"),
         podman: Podman::for_install(app.install_dir.clone()),
     };
-    if let Err(e) = crate::stack::regenerate(&staging_app).map(|_| ()) {
+    if let Err(e) =
+        crate::stack::regenerate_into(&staging_app, &staging.join("podman-compose.yml"))
+            .map(|_| ())
+    {
         let _ = fs::remove_dir_all(&staging);
         return Err(format!(
             "restored .env does not produce a valid compose ({e}); install untouched"
@@ -845,6 +896,10 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             return Err(format!("regenerated compose unreadable: {e}"));
         }
     };
+    if let Err(e) = ensure_live_identity(&compose_yaml, app, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     let compose_services = nyams_cli::service_names_from_compose(&compose_yaml);
     if compose_services.is_empty() {
         let _ = fs::remove_dir_all(&staging);
@@ -899,6 +954,30 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
         let _ = fs::remove_dir_all(&staging);
         return Ok("cancelled (no input)".to_string());
     }
+
+    // Lock the staging tree's .nyams.lock BEFORE the swap: the
+    // entry-point lock is on the current install dir's inode, which
+    // the swap renames aside as the snapshot — without this, the
+    // restored tree would land at the install path with an unlocked
+    // (or absent) lock file and a concurrent CLI/dashboard mutator
+    // could acquire it and interleave with phase 4. Holding both
+    // locks through the swap means the inode that becomes
+    // <install>/.nyams.lock is already held. Staging is a unique
+    // sibling only this process knows, so this cannot contend;
+    // failure is an IO/symlink problem and aborts untouched.
+    let _staging_lock = match crate::install_lock::InstallLock::try_acquire(
+        &staging,
+        "nyams restore",
+    ) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "cannot lock the staged install {}: {e}; restore aborted,                  install untouched",
+                staging.display()
+            ));
+        }
+    };
 
     // ---- phase 3: stop, snapshot current install, swap by rename ----
     let previously_running = match running_services(app) {
@@ -1043,7 +1122,22 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             previously_running.join(", ")
         );
     }
-    if let Err(e) = start(&restored_app, &to_start) {
+    // Regenerate on the swapped-in tree before starting anything:
+    // belt and braces over the staging render, so the compose file
+    // phase 4 starts from is rendered from the restored .env +
+    // restored custom-services.yml under the live install identity,
+    // never whatever the archive/staging carried. Failure rolls the
+    // whole restore back rather than starting foreign containers.
+    if let Err(e) = crate::stack::regenerate(&restored_app) {
+        return rollback(
+            app,
+            snapshot.as_deref(),
+            media_rollback,
+            &previously_running,
+            &format!("regenerating compose on the restored install failed: {e}"),
+        );
+    }
+    if let Err(e) = start_restored(&restored_app, &to_start) {
         return rollback(app, snapshot.as_deref(), media_rollback, &previously_running, &e);
     }
 
@@ -1537,6 +1631,25 @@ mod tests {
             "child of source"
         );
         assert!(validate_media_target(&a, &install.join("backups")).is_err());
+    }
+
+    #[test]
+    fn staged_compose_must_carry_live_identity() {
+        // S1-1 guard: a staging-rendered compose naming the staging
+        // install-id/path (the old restore bug) is refused before
+        // the swap; the live identity passes.
+        let root = tmp("liveid");
+        let install = root.join("nyams");
+        let staging = root.join("nyams.nyams-staging-1-1");
+        fs::create_dir_all(&install).unwrap();
+        let a = app(install.clone(), root.join("media"));
+        let live = nyams_podman::install_id_for(&install);
+        let staged = nyams_podman::install_id_for(&staging);
+        assert!(ensure_live_identity(&format!("labels: {live}"), &a, &staging).is_ok());
+        assert!(ensure_live_identity(&format!("labels: {staged}"), &a, &staging).is_err());
+        assert!(ensure_live_identity("labels: none", &a, &staging).is_err());
+        let poisoned = format!("{live}\nvolumes: {}/config/sonarr", staging.display());
+        assert!(ensure_live_identity(&poisoned, &a, &staging).is_err());
     }
 
     #[test]

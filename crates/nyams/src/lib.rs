@@ -9,6 +9,7 @@ pub mod custom_services;
 pub mod dashboard_api;
 pub mod destroy;
 pub mod doctor_ops;
+pub mod install_lock;
 pub mod jobs;
 pub mod provision;
 pub mod qbit_state;

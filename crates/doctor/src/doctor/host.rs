@@ -1,18 +1,56 @@
 use super::{Ctx, Outcome, Section};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const S: Section = Section::Host;
 
+/// Own process group for a probe child, so a timeout kills its
+/// whole tree (a hung `podman exec … curl` must not orphan the
+/// exec/curl grandchildren). Duplicated from nyams-podman's
+/// `own_process_group`/`kill_process_group` — doctor deliberately
+/// has no podman dependency; keep the two in sync.
+pub(crate) fn own_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// SIGKILL the child's process group (fallback: the child alone).
+/// Call before `wait()`, while the unreaped pid still names its
+/// group and cannot have been recycled.
+pub(crate) fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pid = child.id();
+        if pid > 1 {
+            if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill(2) on a negative pid signals the group;
+            // plain ints, no memory effects, ESRCH ignored.
+            if unsafe { kill(-pid, SIGKILL) } == 0 {
+                return;
+            }
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 /// Run a command with a hard deadline; None on spawn error/timeout/non-zero.
+/// On timeout the child's whole process group is killed.
 pub fn run_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut command = Command::new(cmd);
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    own_process_group(&mut command);
+    let mut child = command.spawn().ok()?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -26,7 +64,7 @@ pub fn run_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<String
             }
             Ok(None) => {
                 if Instant::now() > deadline {
-                    let _ = child.kill();
+                    kill_process_group(&mut child);
                     let _ = child.wait();
                     return None;
                 }
@@ -47,6 +85,29 @@ pub fn podman_present(_ctx: &Ctx) -> Vec<Outcome> {
             "install podman: sudo pacman -S podman podman-compose",
         )],
     }
+}
+
+/// Rootless pause-process/corrupt-runtime-state failure: `podman
+/// --version` still passes and the ps snapshot is empty (containers
+/// SKIP), so this row is the only FAIL naming the real problem.
+/// Emits nothing when ps did not fail that way. Doctor never runs
+/// the fix: `podman system migrate` stops ALL of the user's
+/// rootless containers, so it needs explicit user action (dashboard
+/// Repair Podman button with typed confirmation, or the manual
+/// command in the fix text). Never auto-migrate, never reboot.
+pub fn podman_pause(ctx: &Ctx) -> Vec<Outcome> {
+    if ctx.podman_pause_error.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![Outcome::fail(
+        "podman.pause",
+        S,
+        format!(
+            "podman pause process / runtime state is corrupt; podman cannot list or start any container: {}",
+            ctx.podman_pause_error.trim()
+        ),
+        "podman system migrate (stops ALL your rootless containers, not just nyams, and restarts none; deletes nothing), then nyams start; or use the dashboard Repair Podman button. If migrate fails the same way, reboot yourself, then nyams start",
+    )]
 }
 
 /// Parse `df -kP <path>` output -> (used_percent, free_gb). Pure, fixture-tested.
@@ -223,4 +284,32 @@ pub fn uid_match_outcome(ctx: &Ctx, real: Option<(u32, u32)>) -> Vec<Outcome> {
 
 pub fn uid_match(ctx: &Ctx) -> Vec<Outcome> {
     uid_match_outcome(ctx, real_ids())
+}
+
+#[cfg(all(test, unix))]
+mod timeout_tree_tests {
+    use super::run_timeout;
+    use std::time::Duration;
+
+    // A timed-out probe must not orphan its grandchildren: the
+    // shell spawns a sleeper that writes a marker after the
+    // deadline; killing only the shell would let it write.
+    #[test]
+    fn run_timeout_kills_grandchildren() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyams-doctor-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("orphan.txt");
+        let script = format!(
+            "(sleep 1; echo orphan > {}) & sleep 30",
+            marker.display()
+        );
+        assert!(run_timeout("sh", &["-c", &script], Duration::from_millis(300)).is_none());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "grandchild survived the timeout kill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

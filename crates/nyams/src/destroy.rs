@@ -302,6 +302,250 @@ fn teardown_missed_compose(compose_existed: bool, summary: &str) -> bool {
     compose_existed && summary.contains("No compose file")
 }
 
+
+/// Resolve `path` for overlap checks: canonical when it exists
+/// (symlinks followed — a media symlink into `config/` is still
+/// media inside `config/`), otherwise the nearest existing
+/// ancestor canonicalized plus the remaining components, so a
+/// not-yet-created media dir under a symlinked parent still
+/// compares against the real deletion target.
+fn resolved_for_overlap(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut ancestor = absolute.as_path();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = ancestor.canonicalize() {
+            let mut out = canon;
+            for part in rest.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Dashboard destroy promises media is never deleted. That promise
+/// is false when the media tree overlaps a directory about to be
+/// deleted (`install/config`, `install/data`, or one service's
+/// slice of them) in either direction: media inside the deletion
+/// target is deleted with it, and a deletion target inside the
+/// media tree deletes part of the media tree. Refuse before
+/// anything is touched; the CLI `--media` destroy (typed
+/// confirmation) or moving the media directory are the ways out.
+pub(crate) fn ensure_media_outside_deletion(
+    app: &App,
+    deletion_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let media = resolved_for_overlap(&app.cfg.media_directory);
+    for dir in deletion_dirs {
+        if paths_overlap(&media, &resolved_for_overlap(dir)) {
+            return Err(format!(
+                "refusing dashboard destroy: the media directory {} overlaps {} \
+                 which would be deleted, so media files would be deleted too. \
+                 Move the media directory out of the install config/data tree, \
+                 or use `nyams destroy --media` in a terminal if deleting the \
+                 media is really intended. Nothing was deleted.",
+                app.cfg.media_directory.display(),
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-flight for a directory dashboard destroy will delete:
+/// missing is fine (nothing stored), a real directory is fine, a
+/// symlink or non-directory is a refusal BEFORE containers are
+/// touched — never a silent skip dressed up as "deleted".
+pub(crate) fn ensure_deletable_dir(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot stat {label} {}: {e}", path.display())),
+        Ok(md) if md.file_type().is_symlink() => Err(format!(
+            "refusing to delete {label} {}: it is a symlink; remove the link or \
+             its target manually first. Nothing was deleted.",
+            path.display()
+        )),
+        Ok(md) if !md.is_dir() => Err(format!(
+            "refusing to delete {label} {}: not a directory. Nothing was deleted.",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Delete one validated directory with the same rename-aside +
+/// dev/ino re-verification as CLI destroy targets. `Ok(false)` =
+/// it did not exist. Symlink/file targets are errors, never
+/// followed and never reported as deleted.
+pub(crate) fn delete_dir_validated(path: &Path, label: &'static str) -> Result<bool, String> {
+    let Some(canon) = canonical_dir(path, label)? else {
+        return Ok(false);
+    };
+    let md = fs::metadata(&canon)
+        .map_err(|e| format!("cannot stat {}: {e}", canon.display()))?;
+    let target = DestroyTarget {
+        path: path.to_path_buf(),
+        canonical: canon,
+        dev: md.dev(),
+        ino: md.ino(),
+        label,
+    };
+    let trash = rename_aside(&target)?;
+    fs::remove_dir_all(&trash).map_err(|e| {
+        format!(
+            "deleting {label} {} (moved to {}) failed: {e}; delete it manually",
+            path.display(),
+            trash.display()
+        )
+    })?;
+    Ok(true)
+}
+
+/// Verified container teardown shared by CLI destroy and dashboard
+/// destroy: `compose down --volumes`, then proof no managed
+/// container of this install remains. A missing compose file is
+/// NOT proof — containers outlive a deleted/renamed compose file,
+/// and `destroy_containers` alone reclassifies that as success,
+/// which is how dashboard destroy deleted bind-mounted config/data
+/// under running containers. The label query (`list_containers`)
+/// does not need the compose file, so remaining containers refuse
+/// the destroy. Podman unreachable also refuses, except a missing
+/// podman binary with no compose file (config-only install: no
+/// podman, no containers it could be hiding behind a broken
+/// runtime). Callers delete files only on `Ok`.
+pub(crate) fn verified_destroy_containers(app: &App) -> Result<String, String> {
+    let compose_existed = app.compose_path().is_file();
+    let mut summary = crate::stack::destroy_containers(app)?;
+    if teardown_missed_compose(compose_existed, &summary) {
+        return Err(
+            "container teardown reported no compose file, but one existed before \
+             teardown, so project containers may still be running. Remove the \
+             containers with podman, then re-run destroy."
+                .to_string(),
+        );
+    }
+    match app.podman.list_containers() {
+        Ok(remaining) if !remaining.is_empty() => {
+            let names: Vec<&str> = remaining.iter().map(|c| c.service_or_name()).collect();
+            Err(format!(
+                "container(s) still present after teardown: {}; they may still \
+                 have the install config/data bind-mounted. Remove them with \
+                 podman, then re-run destroy.",
+                names.join(", ")
+            ))
+        }
+        Ok(_) => Ok(summary),
+        Err(e) if e.is_not_found() && !compose_existed => {
+            if !summary.trim().is_empty() {
+                summary.push('\n');
+            }
+            summary.push_str(
+                "warning: no compose file and no podman binary found; could not \
+                 verify that no containers remain",
+            );
+            Ok(summary)
+        }
+        Err(e) => Err(format!(
+            "cannot verify containers are gone after teardown: {e}"
+        )),
+    }
+}
+
+/// Per-service destroy guard: after disabling, prove no managed
+/// container for `service` remains before its config/data dirs are
+/// deleted — removing a survivor by verified ID first (the
+/// compose file no longer names a just-disabled service, so
+/// `compose rm` cannot be the proof, and its discarded error was
+/// how data was deleted under a running container). A missing
+/// podman binary is the only tolerated unverifiable case, and it
+/// is reported, not silent.
+pub(crate) fn ensure_service_container_gone(
+    app: &App,
+    service: &str,
+) -> Result<String, String> {
+    let containers = match app.podman.managed_containers(service) {
+        Ok(c) => c,
+        Err(e) if e.is_not_found() => {
+            return Ok(format!(
+                "warning: no podman binary found; could not verify the {service} \
+                 container is gone"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot verify the {service} container is gone: {e}; \
+                 its stored data was not deleted"
+            ));
+        }
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for container in &containers {
+        let target = if container.id.is_empty() {
+            container.name.as_str()
+        } else {
+            container.id.as_str()
+        };
+        if let Err(e) = app.podman.rm_force(target) {
+            errors.push(format!("removing {service} container {}: {e}", container.name));
+        }
+    }
+    match app.podman.managed_containers(service) {
+        Ok(remaining) if remaining.is_empty() && errors.is_empty() => Ok(String::new()),
+        Ok(remaining) => {
+            let names: Vec<&str> =
+                remaining.iter().map(|c| c.service_or_name()).collect();
+            Err(format!(
+                "{service} container(s) still present{}; its stored data was not \
+                 deleted. Remove the container with podman, then retry destroy.{}",
+                if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", names.join(", "))
+                },
+                if errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", errors.join("; "))
+                }
+            ))
+        }
+        Err(e) => Err(format!(
+            "cannot verify the {service} container is gone: {e}; \
+             its stored data was not deleted{}",
+            if errors.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", errors.join("; "))
+            }
+        )),
+    }
+}
+
 /// Execute a validated plan. The caller has already confirmed with
 /// the user. Order: media guard → dashboard/autostart teardown →
 /// container destroy (compose file still in place) → verify no
@@ -317,55 +561,16 @@ pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
     }
 
     // Containers FIRST, while podman-compose.yml is still where
-    // `compose down` looks for it. (Renaming the install aside
-    // first — the old order — made down() fail ComposeMissing,
-    // which was swallowed as success: containers/volumes survived
-    // and their bind-mounted data was deleted underneath them.)
-    let compose_existed = app.compose_path().is_file();
-    let summary = crate::stack::destroy_containers(app).map_err(|e| {
+    // `compose down` looks for it, and verified gone before any
+    // file is renamed or deleted (see verified_destroy_containers:
+    // a missing compose file with containers still running is a
+    // refusal, not success).
+    let summary = verified_destroy_containers(app).map_err(|e| {
         format!(
             "{e}\ndestroy aborted; nothing was deleted \
              (dashboard autostart stays disabled)"
         )
     })?;
-    if teardown_missed_compose(compose_existed, &summary) {
-        return Err(
-            "container teardown reported no compose file, but one existed before \
-             teardown, so project containers may still be running; destroy aborted, \
-             nothing was deleted (dashboard autostart stays disabled). \
-             Remove the containers with podman, then re-run destroy."
-                .to_string(),
-        );
-    }
-    // Verify, don't trust: no managed container of this install may
-    // survive into the file-deletion step. Podman unreachable is
-    // only tolerable when there was no compose file either (a
-    // config-only install on a machine without podman); with a
-    // compose file, teardown claimed success and must be checkable.
-    match app.podman.list_containers() {
-        Ok(remaining) if !remaining.is_empty() => {
-            let names: Vec<&str> = remaining.iter().map(|c| c.service_or_name()).collect();
-            return Err(format!(
-                "container(s) still present after teardown: {}; destroy aborted, \
-                 nothing was deleted (dashboard autostart stays disabled). \
-                 Remove them with podman, then re-run destroy.",
-                names.join(", ")
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if compose_existed => {
-            return Err(format!(
-                "cannot verify containers are gone after teardown: {e}; destroy \
-                 aborted, nothing was deleted (dashboard autostart stays disabled)"
-            ));
-        }
-        Err(_) => {
-            out.push_str(
-                "warning: no compose file and podman unreachable; could not verify \
-                 that no containers remain\n",
-            );
-        }
-    }
     if !summary.trim().is_empty() {
         out.push_str(summary.trim());
         out.push('\n');
@@ -541,5 +746,180 @@ mod tests {
         assert!(trash.join(".env").exists());
         assert!(!real.exists());
         fs::remove_dir_all(&trash).unwrap();
+    }
+
+    /// Fake podman: legacy-project ps (project=nyams) is always
+    /// empty; other ps/rm behaviour is the caller's shell snippet.
+    fn fake_podman(a: &mut App, dir: &Path, ps_body: &str, rm_body: &str) {
+        let script = dir.join("podman");
+        let body = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*'project=nyams '*) echo '[]' ;;\nps*) {ps_body} ;;\nrm*) {rm_body} ;;\nesac\n"
+        );
+        fs::write(&script, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        a.podman =
+            nyams_podman::Podman::for_install(a.install_dir.clone()).with_binary(script);
+    }
+
+    fn managed_json(a: &App, service: &str) -> String {
+        format!(
+            r#"[{{"Id":"c1","Names":["/{service}"],"State":"running","Status":"Up","Labels":{{"io.podman.compose.project":"{}","io.podman.compose.service":"{service}","nyams.install-id":"{}"}}}}]"#,
+            a.podman.project_name(),
+            nyams_podman::install_id_for(&a.install_dir)
+        )
+    }
+
+    #[test]
+    fn dashboard_media_overlap_refused_both_directions() {
+        // S1-2: "media files are never deleted" must hold when the
+        // media tree lives under install/config or install/data.
+        let root = tmp("media-overlap");
+        let install = root.join("nyams");
+        for d in ["config/sonarr", "data", "media"] {
+            fs::create_dir_all(install.join(d)).unwrap();
+        }
+        let whole = vec![install.join("config"), install.join("data")];
+        for media in [
+            install.join("config"),
+            install.join("config/media"),
+            install.join("data/media"),
+            install.clone(),
+            root.clone(),
+        ] {
+            let a = app(install.clone(), media.clone());
+            assert!(
+                ensure_media_outside_deletion(&a, &whole).is_err(),
+                "media {} must refuse whole-stack dashboard destroy",
+                media.display()
+            );
+        }
+        // Media elsewhere in the install, or outside it: kept, allowed.
+        for media in [install.join("media"), root.join("elsewhere")] {
+            let a = app(install.clone(), media);
+            assert!(ensure_media_outside_deletion(&a, &whole).is_ok());
+        }
+        // Symlinked media into config/ is still media in config/.
+        let link = root.join("media-link");
+        std::os::unix::fs::symlink(install.join("config"), &link).unwrap();
+        let a = app(install.clone(), link);
+        assert!(ensure_media_outside_deletion(&a, &whole).is_err());
+        // Per-service slice: media under config/sonarr refuses that
+        // service's destroy; install/media does not.
+        let slice = vec![install.join("config/sonarr"), install.join("data/sonarr")];
+        let a = app(install.clone(), install.join("config/sonarr/media"));
+        assert!(ensure_media_outside_deletion(&a, &slice).is_err());
+        let a = app(install, root.join("media"));
+        assert!(ensure_media_outside_deletion(&a, &slice).is_ok());
+    }
+
+    #[test]
+    fn delete_dir_validated_never_follows_or_fakes() {
+        let root = tmp("delete-validated");
+        let real = root.join("config");
+        fs::create_dir_all(real.join("sonarr")).unwrap();
+        fs::write(real.join("sonarr/keep"), "x").unwrap();
+        assert!(delete_dir_validated(&real, "stack data directory").unwrap());
+        assert!(!real.exists());
+        assert!(!delete_dir_validated(&real, "stack data directory").unwrap());
+        // Symlink: refused, target untouched (never a silent skip).
+        let target = root.join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+        let link = root.join("data");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_deletable_dir(&link, "stack data directory").is_err());
+        assert!(delete_dir_validated(&link, "stack data directory").is_err());
+        assert!(target.join("keep").exists());
+        // Plain file where a data dir is expected: refused.
+        let file = root.join("afile");
+        fs::write(&file, "x").unwrap();
+        assert!(ensure_deletable_dir(&file, "stack data directory").is_err());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn verified_teardown_missing_compose_running_container_refuses() {
+        // S1-2 repro: compose file deleted, container still running.
+        // Missing compose must not read as "no containers to remove".
+        let root = tmp("verified-teardown");
+        let install = root.join("nyams");
+        fs::create_dir_all(install.join("config/sonarr")).unwrap();
+        fs::write(install.join(".env"), "x").unwrap();
+        let mut a = app(install.clone(), root.join("media"));
+        let json = managed_json(&a, "sonarr");
+        fs::write(root.join("ps.json"), &json).unwrap();
+        fake_podman(
+            &mut a,
+            &root,
+            &format!("cat '{}'", root.join("ps.json").display()),
+            "exit 0",
+        );
+        let err = verified_destroy_containers(&a).unwrap_err();
+        assert!(err.contains("still present"), "{err}");
+        assert!(install.join("config/sonarr").exists(), "nothing deleted");
+
+        // No containers remain: teardown verifies clean.
+        fs::write(root.join("ps.json"), "[]").unwrap();
+        assert!(verified_destroy_containers(&a).is_ok());
+
+        // Podman unreachable (not merely absent): unverifiable = refuse.
+        fake_podman(&mut a, &root, "echo boom >&2; exit 125", "exit 125");
+        assert!(verified_destroy_containers(&a).is_err());
+
+        // No podman binary + no compose: config-only install, allowed
+        // with the unverifiable case named in the summary.
+        a.podman = nyams_podman::Podman::for_install(install)
+            .with_binary("/nonexistent/podman-nyams-test");
+        let summary = verified_destroy_containers(&a).unwrap();
+        assert!(summary.contains("no podman binary"), "{summary}");
+    }
+
+    #[test]
+    fn service_container_gone_is_proven_not_assumed() {
+        // S1-2 per-service: a surviving container is removed by
+        // verified ID and re-checked; removal failure or an
+        // unverifiable runtime refuses the data deletion.
+        let root = tmp("service-gone");
+        let install = root.join("nyams");
+        fs::create_dir_all(&install).unwrap();
+        let mut a = app(install.clone(), root.join("media"));
+        fs::write(root.join("ps.json"), managed_json(&a, "sonarr")).unwrap();
+        let flag = root.join("removed");
+        fake_podman(
+            &mut a,
+            &root,
+            &format!(
+                "if [ -f '{}' ]; then echo '[]'; else cat '{}'; fi",
+                flag.display(),
+                root.join("ps.json").display()
+            ),
+            &format!("touch '{}'", flag.display()),
+        );
+        assert_eq!(ensure_service_container_gone(&a, "sonarr").unwrap(), "");
+        assert!(flag.exists(), "survivor removed by verified ID");
+
+        // rm fails and the container is still there: refuse.
+        let _ = fs::remove_file(&flag);
+        fake_podman(
+            &mut a,
+            &root,
+            &format!("cat '{}'", root.join("ps.json").display()),
+            "echo cannot >&2; exit 1",
+        );
+        let err = ensure_service_container_gone(&a, "sonarr").unwrap_err();
+        assert!(err.contains("still present"), "{err}");
+        assert!(err.contains("not"), "{err}");
+
+        // Runtime unreachable: cannot verify = refuse, never assume.
+        fake_podman(&mut a, &root, "echo boom >&2; exit 125", "exit 125");
+        let err = ensure_service_container_gone(&a, "sonarr").unwrap_err();
+        assert!(err.contains("cannot verify"), "{err}");
+
+        // No podman binary: tolerated only with a loud warning note.
+        a.podman = nyams_podman::Podman::for_install(install)
+            .with_binary("/nonexistent/podman-nyams-test");
+        let note = ensure_service_container_gone(&a, "sonarr").unwrap();
+        assert!(note.contains("no podman binary"), "{note}");
     }
 }
