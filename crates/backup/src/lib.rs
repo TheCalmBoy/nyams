@@ -17,6 +17,9 @@ use zip::{is_zip, zip_verify_or_extract};
 pub const MANIFEST_NAME: &str = "nyams-manifest.toml";
 /// Preflight/create must not produce a manifest verify would refuse.
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// Paths past ustar name/prefix limits ride a pax `path=` header;
+/// bound them so a planted tree cannot inflate headers unboundedly.
+const MAX_PATH_BYTES: usize = 4096;
 const BLOCK: usize = 512;
 pub(crate) const BUF: usize = 64 * 1024;
 
@@ -334,9 +337,9 @@ pub fn preflight_backup(opts: &BackupOptions) -> Result<Preflight> {
         check_rel_path(rel).map_err(|_| {
             Error::Refused(format!("unsafe backup path {rel:?}"))
         })?;
-        // Prove ustar name/prefix representable before stopping.
-        if ustar_split(rel).is_none() {
-            return Err(Error::Refused(format!("path too long for ustar: {rel}")));
+        // Long paths are representable via pax header; bound length.
+        if rel.len() > MAX_PATH_BYTES {
+            return Err(Error::Refused(format!("path too long to back up: {rel}")));
         }
     }
     // Exact manifest size: refuse oversize before stopping; create re-checks.
@@ -580,9 +583,18 @@ fn ustar_split(path: &str) -> Option<(&str, &str)> {
     split.map(|i| (&path[i + 1..], &path[..i]))
 }
 
-fn tar_header<W: Write>(w: &mut W, path: &str, size: u64, mode: u32, mtime: u64) -> Result<()> {
-    let (name, prefix) = ustar_split(path)
-        .ok_or_else(|| Error::Refused(format!("path too long for ustar: {path}")))?;
+/// One pax record: "<len> path=<path>\n", len counts itself.
+fn pax_path_record(path: &str) -> String {
+    let mut len = path.len() + " path=\n".len() + 1;
+    loop {
+        let rec = format!("{len} path={path}\n");
+        if rec.len() == len { return rec; }
+        len = rec.len();
+    }
+}
+
+fn tar_header_raw<W: Write>(w: &mut W, name: &str, prefix: &str, size: u64,
+                            mode: u32, mtime: u64, typeflag: u8) -> Result<()> {
     let mut h = [0u8; BLOCK];
     h[..name.len()].copy_from_slice(name.as_bytes());
     write_numeric(&mut h[100..108], mode as u64)?;
@@ -591,7 +603,7 @@ fn tar_header<W: Write>(w: &mut W, path: &str, size: u64, mode: u32, mtime: u64)
     write_numeric(&mut h[124..136], size)?;
     write_numeric(&mut h[136..148], mtime)?;
     h[148..156].copy_from_slice(b"        ");
-    h[156] = b'0'; // regular file, always
+    h[156] = typeflag;
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
     h[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
@@ -599,6 +611,48 @@ fn tar_header<W: Write>(w: &mut W, path: &str, size: u64, mode: u32, mtime: u64)
     let s = format!("{sum:06o}\0 ");
     h[148..156].copy_from_slice(s.as_bytes());
     w.write_all(&h).map_err(io_err("write tar header"))
+}
+
+fn tar_header<W: Write>(w: &mut W, path: &str, size: u64, mode: u32, mtime: u64) -> Result<()> {
+    if let Some((name, prefix)) = ustar_split(path) {
+        return tar_header_raw(w, name, prefix, size, mode, mtime, b'0');
+    }
+    // Path does not fit ustar name/prefix (e.g. one component >100
+    // bytes): pax extended header carries the real path, file header
+    // carries a truncated placeholder GNU tar/our reader override.
+    let rec = pax_path_record(path);
+    tar_header_raw(w, "PaxHeaders/nyams", "", rec.len() as u64, 0o600, mtime, b'x')?;
+    w.write_all(rec.as_bytes()).map_err(io_err("write pax header"))?;
+    tar_pad(w, rec.len() as u64)?;
+    let mut end = 100.min(path.len());
+    while !path.is_char_boundary(end) { end -= 1; }
+    tar_header_raw(w, &path[..end], "", size, mode, mtime, b'0')
+}
+
+/// Strict parse of our pax header body: exactly one path record.
+fn parse_pax_path(data: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(data)
+        .map_err(|_| Error::Corrupt("pax header not utf8".into()))?;
+    let (len_str, rest) = text.split_once(' ')
+        .ok_or_else(|| Error::Corrupt("bad pax record".into()))?;
+    let declared: usize = len_str.parse()
+        .map_err(|_| Error::Corrupt("bad pax record length".into()))?;
+    if declared != text.len() {
+        return corrupt("pax record length mismatch");
+    }
+    let path = rest.strip_prefix("path=").and_then(|r| r.strip_suffix('\n'))
+        .ok_or_else(|| Error::Corrupt("pax record is not a path record".into()))?;
+    if path.len() > MAX_PATH_BYTES || path.contains('\n') {
+        return corrupt("pax path out of bounds");
+    }
+    check_rel_path(path)?;
+    // Writer only emits pax for ustar-unrepresentable paths; a pax
+    // header renaming a short path is crafted and its bytes are not
+    // charged to the stream bound, so refuse it outright.
+    if ustar_split(path).is_some() {
+        return corrupt("redundant pax header for ustar-representable path");
+    }
+    Ok(path.to_string())
 }
 fn tar_pad<W: Write>(w: &mut W, size: u64) -> Result<()> {
     let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
@@ -682,8 +736,8 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
     let (files, skipped) = collect_all(opts)?;
     for (rel, _, _) in &files {
         check_rel_path(rel).map_err(|_| Error::Refused(format!("unsafe backup path {rel:?}")))?;
-        if ustar_split(rel).is_none() {
-            return Err(Error::Refused(format!("path too long for ustar: {rel}")));
+        if rel.len() > MAX_PATH_BYTES {
+            return Err(Error::Refused(format!("path too long to back up: {rel}")));
         }
     }
     let mut entries = Vec::with_capacity(files.len());
@@ -1038,10 +1092,36 @@ fn verify_pass(path: &Path, extract_to: Option<&Path>, expect: Option<&Manifest>
         stream_bound = padded(f.size)
             .and_then(|p| stream_bound.checked_add(BLOCK as u64)?.checked_add(p))
             .ok_or_else(|| Error::Corrupt("manifest declared sizes overflow".into()))?;
+        if ustar_split(&f.path).is_none() {
+            // Pax header block + padded record precede the member.
+            let rec = pax_path_record(&f.path).len() as u64;
+            stream_bound = padded(rec)
+                .and_then(|p| stream_bound.checked_add(BLOCK as u64)?.checked_add(p))
+                .ok_or_else(|| Error::Corrupt("manifest declared sizes overflow".into()))?;
+        }
     }
     let expected: BTreeMap<&str, &FileEntry> = manifest.files.iter().map(|f| (f.path.as_str(), f)).collect();
     let mut seen = std::collections::HashSet::new();
-    while let Some(member) = read_header(&mut meter)? {
+    let mut pending_path: Option<String> = None;
+    while let Some(mut member) = read_header(&mut meter)? {
+        if member.typeflag == b'x' {
+            // Pax extended header: only our single path record, only
+            // immediately before the member it renames.
+            if pending_path.is_some() {
+                return corrupt("consecutive pax headers");
+            }
+            if member.size > (MAX_PATH_BYTES + 64) as u64 {
+                return corrupt("pax header implausibly large");
+            }
+            let mut data = Vec::with_capacity(member.size as usize);
+            copy_stream(&mut meter, &mut data, member.size, None)?;
+            skip_pad(&mut meter, member.size)?;
+            pending_path = Some(parse_pax_path(&data)?);
+            continue;
+        }
+        if let Some(p) = pending_path.take() {
+            member.path = p;
+        }
         if !matches!(member.typeflag, b'0' | 0) {
             return corrupt(format!("member {:?} has type {:?}; only regular files allowed",
                 member.path, member.typeflag as char));
@@ -1100,6 +1180,9 @@ fn verify_pass(path: &Path, extract_to: Option<&Path>, expect: Option<&Manifest>
             return corrupt(format!("member {:?} sha256 mismatch", member.path));
         }
         skip_pad(&mut meter, member.size)?;
+    }
+    if pending_path.is_some() {
+        return corrupt("pax header with no following member");
     }
     if seen.len() != manifest.files.len() {
         let missing: Vec<_> = manifest.files.iter().map(|f| &f.path).filter(|p| !seen.contains(p.as_str())).collect();

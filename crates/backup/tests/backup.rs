@@ -325,13 +325,27 @@ fn sidecar_ignores_planted_wrong_candidate_and_preflight_catches_collision() {
 }
 
 #[test]
-fn preflight_rejects_unrepresentable_path_and_media_flag_lie() {
+fn long_path_roundtrips_via_pax_and_media_flag_lie_rejected() {
     let root = tmp("preflight"); let (install, dest) = seed(&root);
-    // One component >100 bytes with no usable ustar split.
-    fs::write(install.join("x".repeat(120)), "data").unwrap();
-    let e = preflight_backup(&opts(&install, &dest)).unwrap_err();
-    assert!(e.to_string().contains("too long for ustar"), "{e}");
-    fs::remove_file(install.join("x".repeat(120))).unwrap();
+    // One component >100 bytes with no usable ustar split: pax header
+    // carries it instead of aborting the whole backup. Regression:
+    // user's real tree had a sidecar-archive restore-conflict thumb
+    // path that killed every backup at preflight.
+    let long_name = "x".repeat(120);
+    fs::write(install.join(&long_name), "data").unwrap();
+    let nested = install.join("config/jellyfin/sidecar-archive/20261201-195013/Anime/Neon genesis");
+    fs::create_dir_all(&nested).unwrap();
+    let thumb = "Neon.Genesis.Evangelion.S01E02.10bit.x265.1080p.BluRay.SoftSub.DigiMoviez-thumb.jpg.20261201-201222-493056.restore-conflict";
+    fs::write(nested.join(thumb), "thumb").unwrap();
+    assert!(preflight_backup(&opts(&install, &dest)).is_ok());
+    let created = create_backup(&opts(&install, &dest)).unwrap();
+    verify_backup(&created.archive).unwrap();
+    let staging = root.join("staging"); fs::create_dir_all(&staging).unwrap();
+    verify_or_extract(&created.archive, Some(&staging)).unwrap();
+    assert_eq!(fs::read_to_string(staging.join(&long_name)).unwrap(), "data");
+    assert_eq!(fs::read_to_string(staging.join(
+        "config/jellyfin/sidecar-archive/20261201-195013/Anime/Neon genesis").join(thumb)).unwrap(), "thumb");
+    fs::remove_file(install.join(&long_name)).unwrap();
     let mut o = opts(&install, &dest);
     o.media_root = Some(install.clone());
     o.includes_media = false;
