@@ -115,6 +115,8 @@ pub(super) fn builtin_web_port(service: &str) -> Option<(u16, u16)> {
         "seerr" => (5055, 5055),
         "qbittorrent" => (8081, 8081),
         "sabnzbd" => (8080, 8080),
+        "holyarrs" => (6262, 6262),
+        "scryer" => (8082, 8080),
         _ => return None,
     })
 }
@@ -171,6 +173,9 @@ pub(super) fn expected_ports(app: &App, service: &str, desired: &[String]) -> Ve
     }
     if is_vpn_tenant(app, service, desired) {
         return Vec::new();
+    }
+    if service == "unarr" {
+        return [(18989,8989),(17878,7878),(19696,9696),(18686,8686)].into_iter().map(|(host,container)| ExpectedPort{host_ip:bind(service),host,container,udp:false}).collect();
     }
     if let Some((canonical_host, container)) = builtin_web_port(service) {
         // Concurrent media servers share container ports (8096
@@ -391,7 +396,7 @@ fn compose_up_recovering_with_deadline(
             ));
         }
     }
-    let expected: Vec<String> = if services.is_empty() {
+    let mut expected: Vec<String> = if services.is_empty() {
         desired.to_vec()
     } else {
         services.to_vec()
@@ -419,12 +424,45 @@ fn compose_up_recovering_with_deadline(
         }
     };
 
+    // Port-holder preflight: foreign holder (e.g. socat forward on
+    // 8096) blocks only its service; rest start + reconcile. Never kill.
+    let mut blocked_notes: Vec<String> = Vec::new();
+    let mut start_services: Vec<String> = services.to_vec();
+    {
+        let running: std::collections::BTreeSet<String> = app.podman.list_containers().map(|cs| cs.into_iter().filter(|c| c.state.as_str()=="running").map(|c| c.service_or_name().to_string()).collect()).unwrap_or_default();
+        let mut blocked: Vec<String> = Vec::new();
+        for svc in &expected {
+            if running.contains(svc) { continue; }
+            for port in expected_ports(app, svc, desired) {
+                if let Some(holder) = super::port_holder::holder_for_port(port.host, port.udp) {
+                    // Own rootlessport/pasta forwarder for a running
+                    // container is exempt via running check above.
+                    blocked.push(svc.clone());
+                    blocked_notes.push(format!("error: {svc} cannot start: host port {}/{} ({}) is already held by {} — not a nyams container. nyams did not kill it. Stop that process yourself, move {svc} to another port in Settings, or disable it, then run `nyams start {svc}`.", port.host, if port.udp{"udp"}else{"tcp"}, port.host_ip, holder.describe()));
+                    break;
+                }
+            }
+        }
+        if !blocked.is_empty() {
+            if blocked.len() >= expected.len() {
+                return Err(blocked_notes.join("\n"));
+            }
+            if start_services.is_empty() {
+                start_services = expected.iter().filter(|s| !blocked.contains(s)).cloned().collect();
+            } else {
+                start_services.retain(|s| !blocked.contains(s));
+                if start_services.is_empty() { return Err(blocked_notes.join("\n")); }
+            }
+            expected.retain(|s| !blocked.contains(s));
+        }
+    }
+    let services: &[String] = &start_services;
     let primary = if force_recreate {
         app.podman.up_force_recreate(&refs(services))
     } else {
         app.podman.up(&refs(services))
     };
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = blocked_notes.clone();
     let mut errors: Vec<String> = Vec::new();
     let mut last_output: Option<nyams_podman::Output> = None;
     let bad_after_primary: Option<Vec<(String, String)>>;
@@ -470,6 +508,11 @@ fn compose_up_recovering_with_deadline(
                      (dashboard: Repair Podman button; terminal: `podman system migrate`, \
                      then `nyams start`)."
                 ));
+            }
+            if super::port_holder::is_bind_conflict(&err) {
+                let mut msg = format!("compose up failed: {err}");
+                for svc in &expected { for port in expected_ports(app, svc, desired) { if let Some(h)=super::port_holder::holder_for_port(port.host, port.udp) { msg += &format!("\nerror: {svc} cannot start: host port {} is already held by {} — not a nyams container. nyams did not kill it.", port.host, h.describe()); } } }
+                return Err(msg);
             }
             if expected.is_empty() {
                 return Err(format!("compose up failed: {err}"));

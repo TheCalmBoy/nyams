@@ -127,9 +127,16 @@ fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
     // Explicit stack: deep media trees must not overflow call stack.
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir)
-            .map_err(io_err(format!("read dir {}", dir.display())))?
-            .collect::<io::Result<_>>().map_err(io_err("read dir entry"))?;
+        let mut entries: Vec<_> = match fs::read_dir(&dir) {
+            Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+            Err(e) => {
+                // Unreadable container-owned dir (e.g. silo plugins):
+                // skip + report, never fail whole backup.
+                let rel = dir.strip_prefix(root).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| dir.display().to_string());
+                skipped.push(format!("unreadable:{rel} ({e})"));
+                continue;
+            }
+        };
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let path = e.path();
@@ -157,9 +164,10 @@ fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
                         }
                         if File::open(&target).is_err() {
                             unreadable.push(rel.clone());
+                        } else {
+                            let mode = fs::metadata(&target).map(|m| m.mode() & 0o777).unwrap_or(0o600);
+                            files.push((rel, target, mode));
                         }
-                        let mode = fs::metadata(&target).map(|m| m.mode() & 0o777).unwrap_or(0o600);
-                        files.push((rel, target, mode));
                     }
                     _ => skipped.push(rel),
                 }
@@ -169,8 +177,7 @@ fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
                 if rel.contains(['\t', '\n']) {
                     return Err(Error::Refused(format!("path contains tab/newline, cannot back up safely: {rel:?}")));
                 }
-                match File::open(&path) { Ok(_) => {}, Err(_) => unreadable.push(rel.clone()) }
-                files.push((rel, path, md.mode() & 0o777));
+                match File::open(&path) { Ok(_) => files.push((rel, path, md.mode() & 0o777)), Err(_) => unreadable.push(rel.clone()) }
             } else {
                 skipped.push(rel); // fifo/device/socket: never stored
             }
@@ -189,8 +196,7 @@ fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
     }
     if !unreadable.is_empty() {
         unreadable.sort();
-        return Err(Error::Refused(format!(
-            "unreadable files (container-owned? try `podman unshare`): {}", unreadable.join(", "))));
+        for rel in unreadable { skipped.push(format!("unreadable:{rel}")); }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     skipped.sort();

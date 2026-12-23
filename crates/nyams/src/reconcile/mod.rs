@@ -78,6 +78,7 @@ mod qbit_target;
 mod qbit_verify;
 mod qbit_adopt;
 mod arr_apply;
+mod primary_arr;
 mod prowlarr;
 mod bazarr;
 mod seerr;
@@ -348,7 +349,13 @@ pub fn reconcile_all(app: &App) -> String {
                 let ep = match arr_endpoint(
                     kind, service, mode, external_url, external_key, local_key, lk, eu, ek,
                 ) {
-                    Ok(ep) => ep,
+                    Ok(mut ep) => {
+                        if app.cfg.primary_arr_stack=="unarr" {
+                            ep.service="unarr";
+                            ep.base=format!("http://127.0.0.1:{}", kind.default_port()+10000);
+                        }
+                        ep
+                    }
                     Err(reason) => return format!("{}: skipped ({reason})", kind.name()),
                 };
                 match catch_unwind(AssertUnwindSafe(|| {
@@ -402,6 +409,12 @@ pub fn reconcile_all(app: &App) -> String {
     }
     lines.extend(arr_lines);
     lines.extend(prowlarr_lines);
+    match catch_unwind(AssertUnwindSafe(|| primary_arr::reconcile_primary_arr(app, &desired, &t))) {
+        Ok(Some(line)) => lines.push(line),
+        Ok(None) => {}
+        Err(_) => lines.push("Primary Arr stack: internal error while reconciling (other apps unaffected)".into()),
+    }
+    if let Some(l)=primary_arr::recyclarr_config(app){lines.push(l);}
     match catch_unwind(AssertUnwindSafe(|| {
         reconcile_bazarr_with(app, &t, BAZARR_API_WAIT)
     })) {

@@ -482,6 +482,11 @@ schema! {
     holyarrs_api_key, "HOLYARRS_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     holyarrs_owner_password, "HOLYARRS_OWNER_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     scryer_admin_password, "SCRYER_ADMIN_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
+    subtitle_languages, "SUBTITLE_LANGUAGES", String, |_: &DefaultsCtx| "en".into(), cast_string, some(r_str), false;
+    jellyfin_api_key, "JELLYFIN_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
+    holyarrs_oldapp_sonarr_key, "HOLYARRS_OLDAPP_SONARR_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
+    holyarrs_oldapp_radarr_key, "HOLYARRS_OLDAPP_RADARR_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
+    scryer_api_key, "SCRYER_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     scryer_smg_ack, "SCRYER_SMG_ACK", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     unpackerr_enabled, "UNPACKERR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     recyclarr_enabled, "RECYCLARR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;

@@ -382,9 +382,9 @@ pub(super) fn ensure_qbit_categories(
     }
     let cookie = target.session_cookie.as_deref()?;
     let wanted: Vec<(&str, &String)> = [
-        ("tv", service_enabled(app, "sonarr")),
-        ("movies", service_enabled(app, "radarr")),
-        ("music", service_enabled(app, "lidarr")),
+        ("tv", service_enabled(app, "sonarr")||service_enabled(app,"holyarrs")||service_enabled(app,"unarr")||service_enabled(app,"scryer")),
+        ("movies", service_enabled(app, "radarr")||service_enabled(app,"holyarrs")||service_enabled(app,"unarr")||service_enabled(app,"scryer")),
+        ("music", service_enabled(app, "lidarr")||service_enabled(app,"holyarrs")||service_enabled(app,"unarr")),
     ]
     .iter()
     .filter(|(_, enabled)| *enabled)
@@ -394,6 +394,8 @@ pub(super) fn ensure_qbit_categories(
         return None;
     }
     let client = QbitClient::new(t.clone(), &target.verify_base);
+    // Automatic Torrent Management: category save paths actually apply.
+    let _=client.set_preferences(cookie,r#"{"auto_tmm_enabled":true,"torrent_changed_tmm_enabled":true,"save_path_changed_tmm_enabled":true,"category_changed_tmm_enabled":true}"#);
     let existing = match client.categories(cookie) {
         Ok(v) => v,
         Err(e) => return Some(format!("qBittorrent categories failed: {e}")),

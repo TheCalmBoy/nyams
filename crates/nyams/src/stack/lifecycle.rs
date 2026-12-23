@@ -123,7 +123,7 @@ pub fn start(app: &App, services: &[String]) -> Result<String, String> {
     append_compose_result(&mut out, "Containers started successfully.", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
     append(&mut out, &crate::autostart::ensure_dashboard(app));
-    finish_up(out, reconcile_failed)
+    finish_up(out.clone(), reconcile_failed || out.contains("cannot start: host port"))
 }
 
 /// Destroy + recreate containers, then reconcile + dashboard like
@@ -236,7 +236,7 @@ pub fn recycle(app: &App, services: &[String]) -> Result<String, String> {
     append_compose_result(&mut out, "Containers recreated successfully.", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
     append(&mut out, &crate::autostart::ensure_dashboard(app));
-    finish_up(out, reconcile_failed)
+    finish_up(out.clone(), reconcile_failed || out.contains("cannot start: host port"))
 }
 
 /// `compose stop`. No regeneration: teardown must work with a broken
@@ -322,7 +322,7 @@ pub fn restart(app: &App, services: &[String]) -> Result<String, String> {
     append_compose_result(&mut out, "Containers recreated successfully (restart applies regenerated compose/env).", &output);
     let reconcile_failed = append_reconcile(app, &mut out);
     append(&mut out, &crate::autostart::ensure_dashboard(app));
-    finish_up(out, reconcile_failed)
+    finish_up(out.clone(), reconcile_failed || out.contains("cannot start: host port"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

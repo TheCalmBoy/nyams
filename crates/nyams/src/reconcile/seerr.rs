@@ -124,6 +124,37 @@ pub(super) fn seerr_settings_repoint(
     }
 }
 
+
+pub(super) fn seerr_inject_arr(app:&App, existing:&str, host_network:bool)->Result<Option<String>,String>{
+    let mut root:serde_json::Value=serde_json::from_str(existing).map_err(|e|e.to_string())?;
+    let layout=crate::stack::detect_layout(&app.cfg.media_directory);
+    let (tv,movies,_,_)=layout.paths();
+    let primary=app.cfg.primary_arr_stack.as_str();
+    let specs:Vec<(&str,&str,u16,&str,&str)>=match primary{
+        "holyarrs"=>vec![("sonarr","holyarrs",6262,&app.cfg.holyarrs_oldapp_sonarr_key,&tv),("radarr","holyarrs",6262,&app.cfg.holyarrs_oldapp_radarr_key,&movies)],
+        "unarr"=>vec![("sonarr","unarr",8989,&app.cfg.sonarr_api_key,&tv),("radarr","unarr",7878,&app.cfg.radarr_api_key,&movies)],
+        "scryer"=>vec![],
+        _=>vec![("sonarr","sonarr",8989,&app.cfg.sonarr_api_key,&tv),("radarr","radarr",7878,&app.cfg.radarr_api_key,&movies)],
+    };
+    if specs.is_empty(){return Ok(None);}
+    let obj=root.as_object_mut().ok_or("settings not object")?;
+    for (kind,host,port,key,root_folder) in specs{
+        if key.trim().is_empty(){continue;}
+        let hostname=if host_network{"127.0.0.1"}else{host};
+        let port=if host_network && primary=="unarr"{port+10000}else{port};
+        let base=if primary=="holyarrs"{format!("/{kind}")}else{String::new()};
+        let entry=serde_json::json!({"id":0,"name":format!("{} (NYAMS)",kind),"hostname":hostname,"port":port,"useSsl":false,"apiKey":key,"baseUrl":base,"activeProfileId":1,"activeProfileName":"HD-1080p","activeDirectory":root_folder,"is4k":false,"isDefault":true,"syncEnabled":true,"preventSearch":false,"enableSeasonFolders":true,"minimumAvailability":"released"});
+        let arr=obj.entry(kind).or_insert_with(||serde_json::json!([]));
+        if let Some(list)=arr.as_array_mut(){
+            if let Some(existing)=list.iter_mut().find(|e|e.get("name").and_then(|v|v.as_str()).is_some_and(|n|n.contains("(NYAMS)"))){*existing=entry;}
+            else{list.push(entry);}
+        }
+    }
+    let updated=serde_json::to_string_pretty(&root).map_err(|e|e.to_string())?+"\n";
+    let old:serde_json::Value=serde_json::from_str(existing).map_err(|e|e.to_string())?;
+    if old==root{Ok(None)}else{Ok(Some(updated))}
+}
+
 /// Seerr follows exactly one primary; secondaries never wired in.
 /// Disabled: untouched. No primary with Seerr on is a core failure.
 /// Unconfigured Seerr is never fabricated (no invented admin/key/
@@ -224,17 +255,20 @@ pub(super) fn reconcile_seerr_with(
             ep.url()
         ));
     }
-    let (updated, note) = match seerr_settings_repoint(&existing, &ep) {
+    let (mut updated, note) = match seerr_settings_repoint(&existing, &ep) {
         Ok(Some(v)) => v,
-        Ok(None) => {
-            return Some(format!(
-                "Seerr: media server already points at primary {primary} \
-                 ({}){secondary_note}",
-                ep.url()
-            ));
-        }
+        Ok(None) => (existing.clone(), None),
         Err(e) => return Some(format!("Seerr: wiring failed: {e}")),
     };
+    match seerr_inject_arr(app,&updated,host_network){
+        Ok(Some(v))=>updated=v,
+        Ok(None)=>{
+            if updated==existing {
+                return Some(format!("Seerr: media server already points at primary {primary} ({}) and Arr servers wired{secondary_note}",ep.url()));
+            }
+        }
+        Err(e)=>return Some(format!("Seerr: wiring failed: {e}")),
+    }
     let note = note.map(|n| format!("; {n}")).unwrap_or_default();
     match nyams_config::atomic_write(&path, &updated) {
         Ok(false) => Some(format!(

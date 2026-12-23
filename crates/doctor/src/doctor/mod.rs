@@ -88,6 +88,7 @@ pub fn registry() -> Vec<Check> {
         Check { id: "media.vaapi", section: Section::Config, run: config::vaapi },
         Check { id: "paths.hardlink", section: Section::Config, run: config::hardlink_paths },
         Check { id: "containers", section: Section::Containers, run: containers::states },
+        Check { id: "ports.holder", section: Section::Containers, run: containers::port_holders },
         Check { id: "api.arr", section: Section::Api, run: api::arr_services },
         Check { id: "api.qbit", section: Section::Api, run: api::qbit },
         Check { id: "api.dashboard", section: Section::Api, run: api::dashboard },

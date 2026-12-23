@@ -54,6 +54,13 @@ pub(super) fn bazarr_desired_sections(
     existing_yaml: &str,
 ) -> Result<(Vec<(String, Vec<(String, String)>)>, Option<String>), String> {
     let mut general: Vec<(String, String)> = Vec::new();
+    general.push(("minimum_score".into(),"90".into()));
+    general.push(("use_embedded_subs".into(),"false".into()));
+    // Languages profile seeded from SUBTITLE_LANGUAGES (codes).
+    let langs:Vec<&str>=app.cfg.subtitle_languages.split(',').map(str::trim).filter(|s|!s.is_empty()).collect();
+    if !langs.is_empty(){
+        general.push(("subtitle_languages".into(),langs.join(",")));
+    }
     let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for (kind, service, enabled, mode, external_url, external_key, local_key, ..) in
         arr_specs(app)
@@ -81,10 +88,12 @@ pub(super) fn bazarr_desired_sections(
                 (
                     if bazarr_host_network {
                         "127.0.0.1".to_string()
+                    } else if app.cfg.primary_arr_stack=="unarr" {
+                        "unarr".to_string()
                     } else {
                         service.to_string()
                     },
-                    kind.default_port(),
+                    if bazarr_host_network && app.cfg.primary_arr_stack=="unarr" { kind.default_port()+10000 } else { kind.default_port() },
                     local_key.trim().to_string(),
                     String::new(),
                     false,

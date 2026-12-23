@@ -10,7 +10,7 @@ use nyams_arr::{
 use nyams_compose::DesiredState;
 use std::sync::Arc;
 use std::time::Duration;
-use super::{
+use super::{service_enabled,
     Endpoint, QbitGate, QbitTarget, SharedQbitState, WAIT_READY, parse_url, retry_note, root_for,
     secret_field_masked,
 };
@@ -508,6 +508,38 @@ pub(super) fn reconcile_arr(
     }
     if let Some(part) = apply_hardlink_fix(ep, &client) {
         parts.push(part);
+    }
+    if ep.local {
+        // Naming: rename on, season folders (Tomodachi lesson), extra files.
+        if let Ok(mut naming)=client.get_json("/config/naming"){
+            if let Some(obj)=naming.as_object_mut(){
+                obj.insert("renameEpisodes".into(),serde_json::json!(true));
+                obj.insert("renameMovies".into(),serde_json::json!(true));
+                obj.insert("seasonFolderFormat".into(),serde_json::json!("Season {season:00}"));
+                let id=obj.get("id").and_then(|v|v.as_i64()).unwrap_or(1);
+                match client.send_json("PUT",&format!("/config/naming/{id}"),&naming){
+                    Ok(_)=>parts.push("naming rename + Season folders on".into()),
+                    Err(e)=>parts.push(format!("naming failed: {e}")),
+                }
+            }
+        }
+        if let Ok(mut mm)=client.get_json("/config/mediamanagement"){
+            if let Some(obj)=mm.as_object_mut(){
+                obj.insert("importExtraFiles".into(),serde_json::json!(true));
+                obj.insert("extraFileExtensions".into(),serde_json::json!("srt,ass,ssa,nfo"));
+                obj.insert("enableMediaInfo".into(),serde_json::json!(true));
+                let id=obj.get("id").and_then(|v|v.as_i64()).unwrap_or(1);
+                let _=client.send_json("PUT",&format!("/config/mediamanagement/{id}"),&mm);
+            }
+        }
+        // SABnzbd download client
+        if service_enabled(app,"sabnzbd") && !app.cfg.sabnzbd_api_key.trim().is_empty(){
+            let payload=serde_json::json!({"name":"SABnzbd (NYAMS)","enable":true,"protocol":"usenet","priority":1,"implementation":"Sabnzbd","configContract":"SabnzbdSettings","fields":[{"name":"host","value":"sabnzbd"},{"name":"port","value":8080},{"name":"useSsl","value":false},{"name":"apiKey","value":app.cfg.sabnzbd_api_key},{"name":"tvCategory","value":"tv"},{"name":"movieCategory","value":"movies"},{"name":"musicCategory","value":"music"}]});
+            let existing=client.download_clients().unwrap_or_default();
+            if !existing.iter().any(|c|c.get("name").and_then(|v|v.as_str()).is_some_and(|n|n.contains("SABnzbd (NYAMS)"))){
+                match client.create_download_client(&payload){Ok(_)=>parts.push("SABnzbd client wired".into()),Err(e)=>parts.push(format!("SABnzbd client failed: {e}"))}
+            }
+        }
     }
 
     match qbit {

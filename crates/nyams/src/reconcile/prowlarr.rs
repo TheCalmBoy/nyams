@@ -62,7 +62,7 @@ pub(super) fn desired_application(
             let url = if !prowlarr_url_override.trim().is_empty() {
                 prowlarr_url_override.trim().trim_end_matches('/').to_string()
             } else if prowlarr.local {
-                format!("http://{service}:{}", kind.default_port())
+                if c.primary_arr_stack=="unarr" { format!("http://unarr:{}", kind.default_port()) } else { format!("http://{service}:{}", kind.default_port()) }
             } else if endpoint_this_machine(prowlarr) {
                 // Host-native Prowlarr on this machine reaches the
                 // Arr container's loopback-published port directly.
@@ -264,6 +264,23 @@ pub(super) fn prowlarr_report(
         };
     }
     let mut lines = Vec::new();
+    // FlareSolverr indexer proxy + tag
+    if super::service_enabled(app,"flaresolverr") {
+        let payload=serde_json::json!({"name":"FlareSolverr (NYAMS)","implementation":"FlareSolverr","configContract":"FlareSolverrSettings","tags":[1],"fields":[{"name":"host","value":"http://flaresolverr:8191"},{"name":"requestTimeout","value":60}]});
+        match client.get_json("/indexerproxy"){
+            Ok(v)=>{
+                let exists=v.as_array().is_some_and(|a|a.iter().any(|e|e.get("name").and_then(|n|n.as_str()).is_some_and(|n|n.contains("FlareSolverr (NYAMS)"))));
+                if !exists{
+                    match client.send_json("POST","/indexerproxy",&payload){
+                        Ok(_)=>lines.push("Prowlarr: FlareSolverr proxy wired (tag indexers 'flaresolverr' to use)".into()),
+                        Err(e)=>lines.push(format!("Prowlarr: FlareSolverr proxy failed: {e}")),
+                    }
+                }
+            }
+            Err(e)=>lines.push(format!("Prowlarr: FlareSolverr proxy check failed: {e}")),
+        }
+        let _=client.send_json("POST","/tag",&serde_json::json!({"label":"flaresolverr"}));
+    }
     // Prowlarr's own persisted proxy breaks its validation
     // connections to the Arr apps; repair before writing applications.
     if let Some(part) = apply_host_proxy_fix(app, &ep, &client) {

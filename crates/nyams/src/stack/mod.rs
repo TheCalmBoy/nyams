@@ -35,6 +35,7 @@ mod enabled;
 mod layout;
 mod lifecycle;
 mod migrate;
+mod port_holder;
 mod primary;
 mod recovery;
 mod status;

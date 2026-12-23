@@ -25,6 +25,13 @@ impl Endpoint {
 #[allow(clippy::type_complexity)]
 pub(super) fn arr_specs(app: &App) -> Vec<(ArrKind, &'static str, bool, Mode, &str, &str, &str, &'static str, &'static str, &'static str)> {
     let c = &app.cfg;
+    if c.primary_arr_stack=="unarr" && service_enabled(app,"unarr") {
+        return vec![
+        (ArrKind::Sonarr, "sonarr", true, Mode::Local, "", "", &c.sonarr_api_key, "SONARR_API_KEY", "", ""),
+        (ArrKind::Radarr, "radarr", true, Mode::Local, "", "", &c.radarr_api_key, "RADARR_API_KEY", "", ""),
+        (ArrKind::Lidarr, "lidarr", true, Mode::Local, "", "", &c.lidarr_api_key, "LIDARR_API_KEY", "", ""),
+        ];
+    }
     vec![
         (ArrKind::Sonarr, "sonarr", service_enabled(app, "sonarr"), c.sonarr_mode,
          &c.sonarr_external_url, &c.sonarr_external_api_key, &c.sonarr_api_key,
@@ -92,6 +99,9 @@ pub(super) fn arr_endpoint(
 
 pub(super) fn prowlarr_endpoint(app: &App) -> Result<Endpoint, String> {
     let c = &app.cfg;
+    if c.primary_arr_stack=="unarr" && service_enabled(app,"unarr") {
+        return Ok(Endpoint{kind:ArrKind::Prowlarr,service:"unarr",local:true,base:"http://127.0.0.1:19696".into(),api_key:c.prowlarr_api_key.clone()});
+    }
     if !service_enabled(app, "prowlarr") {
         return Err("Prowlarr is disabled (not in the enabled set)".to_string());
     }

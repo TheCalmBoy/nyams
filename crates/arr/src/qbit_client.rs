@@ -277,6 +277,7 @@ impl QbitClient {
             .collect())
     }
 
+    pub fn set_preferences(&self,cookie:&str,json:&str)->ApiResult<()>{let form=format!("json={}",form_encode(json));self.authed(cookie,"POST","/api/v2/app/setPreferences",Some(&form))?;Ok(())}
     pub fn create_category(
         &self,
         cookie: &str,

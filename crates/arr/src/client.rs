@@ -423,6 +423,8 @@ impl ArrClient {
         Ok(())
     }
 
+    pub fn get_json(&self,path:&str)->ApiResult<Value>{let r=self.call("GET",path,None)?;serde_json::from_slice(&r.body).map_err(|e|ApiError::Malformed{service:self.kind.name(),what:"json",detail:e.to_string()})}
+    pub fn send_json(&self,method:&str,path:&str,payload:&Value)->ApiResult<Value>{let r=self.call(method,path,Some(payload))?;Ok(serde_json::from_slice(&r.body).unwrap_or(Value::Null))}
     pub fn trigger_indexer_sync(&self) -> ApiResult<()> {
         self.call(
             "POST",

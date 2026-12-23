@@ -560,7 +560,7 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
     );
     if !created.skipped_symlinks.is_empty() {
         out.push_str(&format!(
-            "\nskipped {} symlink/special file(s), not followed: {}",
+            "\nskipped {} symlink/special/unreadable path(s) (container-owned? fix ownership with `podman unshare chown -R $(id -u):$(id -g) <path>`): {}",
             created.skipped_symlinks.len(),
             created.skipped_symlinks.join(", ")
         ));
