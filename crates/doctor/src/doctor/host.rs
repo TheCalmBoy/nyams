@@ -5,11 +5,9 @@ use std::time::{Duration, Instant};
 
 const S: Section = Section::Host;
 
-/// Own process group for a probe child, so a timeout kills its
-/// whole tree (a hung `podman exec … curl` must not orphan the
-/// exec/curl grandchildren). Duplicated from nyams-podman's
-/// `own_process_group`/`kill_process_group` — doctor deliberately
-/// has no podman dependency; keep the two in sync.
+/// Own process group so a timeout kills the probe's whole tree, not
+/// orphaned grandchildren. Duplicated from nyams-podman (doctor has
+/// no podman dependency); keep the two in sync.
 pub(crate) fn own_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
@@ -20,9 +18,8 @@ pub(crate) fn own_process_group(cmd: &mut Command) {
     let _ = cmd;
 }
 
-/// SIGKILL the child's process group (fallback: the child alone).
-/// Call before `wait()`, while the unreaped pid still names its
-/// group and cannot have been recycled.
+/// SIGKILL the child's process group (fallback: child alone). Call
+/// before `wait()`, while the unreaped pid cannot have been recycled.
 pub(crate) fn kill_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -44,8 +41,8 @@ pub(crate) fn kill_process_group(child: &mut Child) {
     let _ = child.kill();
 }
 
-/// Run a command with a hard deadline; None on spawn error/timeout/non-zero.
-/// On timeout the child's whole process group is killed.
+/// Run with a hard deadline (group-killed on timeout);
+/// None on spawn error/timeout/non-zero.
 pub fn run_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut command = Command::new(cmd);
     command.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -87,14 +84,10 @@ pub fn podman_present(_ctx: &Ctx) -> Vec<Outcome> {
     }
 }
 
-/// Rootless pause-process/corrupt-runtime-state failure: `podman
-/// --version` still passes and the ps snapshot is empty (containers
-/// SKIP), so this row is the only FAIL naming the real problem.
-/// Emits nothing when ps did not fail that way. Doctor never runs
-/// the fix: `podman system migrate` stops ALL of the user's
-/// rootless containers, so it needs explicit user action (dashboard
-/// Repair Podman button with typed confirmation, or the manual
-/// command in the fix text). Never auto-migrate, never reboot.
+/// Rootless pause/corrupt-state failure: `--version` still passes and
+/// ps is empty, so this is the only FAIL naming it. Never auto-run the
+/// fix: `podman system migrate` stops ALL rootless containers and
+/// needs explicit user action. Never auto-migrate, never reboot.
 pub fn podman_pause(ctx: &Ctx) -> Vec<Outcome> {
     if ctx.podman_pause_error.trim().is_empty() {
         return Vec::new();
@@ -110,7 +103,6 @@ pub fn podman_pause(ctx: &Ctx) -> Vec<Outcome> {
     )]
 }
 
-/// Parse `df -kP <path>` output -> (used_percent, free_gb). Pure, fixture-tested.
 pub fn parse_df(out: &str) -> Option<(u32, f64)> {
     let line = out.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
@@ -131,11 +123,9 @@ pub fn disk_outcome(id: &str, path: &str, pct: u32, free_gb: f64) -> Outcome {
     }
 }
 
-/// Disk per distinct path: install, media, downloads. Media disk is
-/// mandatory when the media server is local (Python doctor measured
-/// the home fs; an 89% media disk was invisible). External/disabled
-/// media and a remote qBittorrent path are not statted locally: that
-/// FAILed correct setups for paths on other machines.
+/// Disk per distinct path. Local media disk is mandatory to check;
+/// external/disabled media and remote qBit paths are not statted
+/// locally (that FAILed correct setups on other machines).
 pub fn disks(ctx: &Ctx) -> Vec<Outcome> {
     let mut targets: Vec<(&str, String)> =
         vec![("disk.install", ctx.install_dir.display().to_string())];
@@ -208,7 +198,6 @@ pub fn inotify(_ctx: &Ctx) -> Vec<Outcome> {
     }
 }
 
-/// Real uid/gid of this process (first field of Uid:/Gid:), std-only.
 pub fn real_ids() -> Option<(u32, u32)> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let get = |name: &str| {
@@ -221,8 +210,7 @@ pub fn real_ids() -> Option<(u32, u32)> {
     Some((get("Uid:")?, get("Gid:")?))
 }
 
-/// PUID/PGID against the real uid/gid, not just "not 0": a stale
-/// 1000 on a 1001 account silently breaks file ownership.
+/// PUID/PGID vs real uid/gid, not just "not 0": a stale id silently breaks ownership.
 pub fn uid_match_outcome(ctx: &Ctx, real: Option<(u32, u32)>) -> Vec<Outcome> {
     let parse = |key: &str| -> Option<Result<u32, String>> {
         ctx.get(key).map(|v| {
@@ -291,9 +279,7 @@ mod timeout_tree_tests {
     use super::run_timeout;
     use std::time::Duration;
 
-    // A timed-out probe must not orphan its grandchildren: the
-    // shell spawns a sleeper that writes a marker after the
-    // deadline; killing only the shell would let it write.
+    // Killing only the shell would let its sleeper write the marker.
     #[test]
     fn run_timeout_kills_grandchildren() {
         let dir = std::env::temp_dir().join(format!(

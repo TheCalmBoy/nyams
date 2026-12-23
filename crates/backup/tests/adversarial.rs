@@ -109,9 +109,8 @@ fn hash_lie_rejected() {
 
 #[test]
 fn failed_verify_extracts_nothing() {
-    // First member is an attacker .env whose manifest hash is honest; a
-    // later member lies. Extraction must not happen at all: staging stays
-    // empty instead of holding the unverified .env.
+    // Honest-hash attacker .env first, lying member later: no
+    // extraction at all — staging must not hold the unverified .env.
     let dir = tmp("noextract");
     let env: &[u8] = b"NYAMS_ADMIN_PASSWORD=attacker\n";
     let m = manifest(&[(".env", env), ("a.txt", b"real")]);

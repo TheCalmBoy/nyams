@@ -9,6 +9,15 @@
    (240) with detailFull/expandable for Expand; top-level
    generatedAt (unix s) + cacheAgeMs drive the freshness label;
    resources/machine stats are null when unknown (rendered "—").
+   Enabled-set catalog: GET /api/config carries the ONE canonical
+   spelling — MEDIA_SERVERS_ENABLED (media set) +
+   PRIMARY_MEDIA_SERVER (+ _primary_media_server effective
+   primary); non-media services use their *_ENABLED booleans and
+   the legacy ENABLED_SERVICES full set is never sent. Media
+   servers toggle independently (no XOR), kind:"primary" chooses
+   the one Seerr/Bazarr follow, kind:"lan" flips one service's
+   LAN_SERVICES membership. /api/state service rows carry
+   primary/lan booleans for badges (lan null = no LAN bind).
    Toasts report only
    what the server actually answered: 202 = queued, result in Activity;
    errors show the server's own error message. There is no demo data:
@@ -352,8 +361,115 @@ const monoText = hex => {
     .map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
   return (.2126 * r + .7152 * g + .0722 * b) > .32 ? "#14100a" : "#fff";
 };
-const COLORS = { jellyfin: "#7b5cd6", sonarr: "#2e9be6", radarr: "#e6b93d", lidarr: "#3fae6a", prowlarr: "#d65c5c", qbittorrent: "#4a7dd6", bazarr: "#c65cd6", seerr: "#5c8ad6", flaresolverr: "#d67b3d" };
+const COLORS = { jellyfin: "#7b5cd6", ferrofin: "#e67e22", sonarr: "#2e9be6", radarr: "#e6b93d", lidarr: "#3fae6a", prowlarr: "#d65c5c", qbittorrent: "#4a7dd6", bazarr: "#c65cd6", seerr: "#5c8ad6", flaresolverr: "#d67b3d", holyarrs: "#c9a227", unarr: "#3fae8a", scryer: "#8a5cd6" };
 const ICONS = { overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', services: 'M4 6h16M4 12h16M4 18h16', activity: 'M3 12h4l3-8 4 16 3-8h4', settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2' };
+/* ---- media catalog: enabled set + primary + per-service LAN ----
+   Media servers are a category, not a radio group: any subset may
+   be enabled and run concurrently; exactly one enabled server is
+   primary (Seerr/Bazarr follow it, badge below). RAM estimates are
+   idle-ish, for the warning only — transcoding spikes well above
+   them. Mirrored in dashboard_api.rs (media_ram_estimate_mb /
+   media_ram_warning); keep thresholds in sync. */
+const MEDIA_CATALOG = [
+  { name: "jellyfin", title: "Jellyfin", port: 8096, ramMb: 700, description: "Watch movies and shows" },
+  { name: "ferrofin", title: "Ferrofin", port: 8096, ramMb: 250, description: "Watch movies and shows (Rust Jellyfin)" },
+  { name: "emby", title: "Emby", port: 8096, ramMb: 700, description: "Watch movies and shows" },
+  { name: "plex", title: "Plex", port: 32400, ramMb: 900, description: "Watch movies and shows" },
+  { name: "silo", title: "Silo", port: 8090, ramMb: 400, description: "Watch movies and shows" },
+];
+const MEDIA_NAMES = MEDIA_CATALOG.map(m => m.name);
+const LAN_DEFAULT_SERVICES = [...MEDIA_NAMES, "seerr"];
+function parseCsvSet(raw) {
+  return new Set(String(raw ?? "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean));
+}
+/* Effective LAN set: empty LAN_SERVICES = defaults (enabled media
+   + Seerr when enabled, as the backend resolves it — callers pass
+   those defaults; the full catalog list is only the fallback for
+   a bare call), "none" = loopback-only, else the explicit list. */
+function lanSetFromRaw(raw, defaults) {
+  const text = String(raw ?? "").trim().toLowerCase();
+  if (!text) return new Set(defaults || LAN_DEFAULT_SERVICES);
+  if (text === "none") return new Set();
+  return parseCsvSet(text);
+}
+/* Enabled media names from a /api/config body, canonical spelling
+   first: MEDIA_SERVERS_ENABLED (the media set) -> legacy
+   ENABLED_SERVICES full set (old server, read-only fallback,
+   never sent back) -> legacy MEDIA_SERVICE single selection. */
+function enabledMediaFromCfg(cfg) {
+  if (!cfg) return new Set();
+  if (cfg.MEDIA_SERVERS_ENABLED != null && String(cfg.MEDIA_SERVERS_ENABLED).trim() !== "") {
+    const raw = String(cfg.MEDIA_SERVERS_ENABLED).trim().toLowerCase();
+    return raw === "none" ? new Set()
+      : new Set([...parseCsvSet(raw)].filter(n => MEDIA_NAMES.includes(n)));
+  }
+  if (cfg.ENABLED_SERVICES != null)
+    return new Set([...parseCsvSet(cfg.ENABLED_SERVICES)].filter(n => MEDIA_NAMES.includes(n)));
+  return cfg.MEDIA_SERVER_ENABLED === false || !cfg.MEDIA_SERVICE
+    ? new Set() : new Set([String(cfg.MEDIA_SERVICE).toLowerCase()]);
+}
+/* MEDIA_VAAPI knob: auto (default, /dev/dri only when the host
+   has one) / on (force) / off (CPU). Boolean spellings from a
+   hand-edited .env normalize like the config cast; anything
+   else (missing key on an old server, junk) shows auto, the
+   default the backend would resolve. */
+function vaapiFromCfg(cfg) {
+  const v = String(cfg?.MEDIA_VAAPI ?? "auto").trim().toLowerCase();
+  if (["auto", "on", "off"].includes(v)) return v;
+  if (["true", "yes", "1"].includes(v)) return "on";
+  if (["false", "no", "0"].includes(v)) return "off";
+  return "auto";
+}
+function primaryFromCfg(cfg, enabledMedia) {
+  const enabled = enabledMedia || enabledMediaFromCfg(cfg);
+  const declared = String(cfg?._primary_media_server || cfg?.PRIMARY_MEDIA_SERVER || "")
+    .trim().toLowerCase();
+  if (declared && enabled.has(declared)) return declared;
+  return MEDIA_NAMES.find(n => enabled.has(n)) || null;
+}
+function mediaCatalogRows(cfg) {
+  const enabled = enabledMediaFromCfg(cfg);
+  const primary = primaryFromCfg(cfg, enabled);
+  const lanDefaults = [...enabled, ...(cfg?.SEERR_ENABLED ? ["seerr"] : [])];
+  const lan = lanSetFromRaw(cfg?.LAN_SERVICES, lanDefaults);
+  return MEDIA_CATALOG.map(m => ({
+    ...m, enabled: enabled.has(m.name), primary: primary === m.name,
+    lan: lan.has(m.name),
+  }));
+}
+/* Same rule as the backend: warn at 3+ media servers, or when
+   idle estimates pass a quarter of host RAM. One/two servers on a
+   roomy host stay quiet. */
+function mediaRamWarning(rows, hostBytes) {
+  const on = (rows || []).filter(r => r.enabled);
+  if (on.length < 2) return null;
+  const estMb = on.reduce((sum, r) => sum + r.ramMb, 0);
+  const overShare = hostBytes > 0 && estMb * 1024 * 1024 * 4 > hostBytes;
+  if (on.length < 3 && !overShare) return null;
+  const hostNote = hostBytes > 0
+    ? ` of ${fmtBytes(hostBytes)} host RAM (${Math.round(estMb * 1024 * 1024 / hostBytes * 100)}%)`
+    : "";
+  return `RAM warning: ${on.length} media servers enabled (${on.map(r => r.title).join(", ")}) ` +
+    `idle at roughly ${estMb} MB combined${hostNote}, and transcoding spikes well above ` +
+    `idle — on a small host, disable the ones you do not use.`;
+}
+function mediaPortWarning(rows) {
+  const shared = (rows || []).filter(r => r.enabled && r.port === 8096);
+  if (shared.length < 2) return null;
+  return `${shared.map(r => r.title).join(" + ")} share container port 8096; Nyams assigns ` +
+    `distinct host ports (the primary keeps 8096) — open each server from its own card, ` +
+    `not 8096 for all of them.`;
+}
+/* Toggle one name in a comma-set string, preserving the rest
+   and canonical media-first order for the names we know. */
+function setWithToggle(raw, service, on) {
+  const set = parseCsvSet(raw);
+  if (on) set.add(service); else set.delete(service);
+  const known = [...MEDIA_NAMES, "sonarr", "radarr", "lidarr", "bazarr", "prowlarr",
+    "qbittorrent", "sabnzbd", "flaresolverr", "seerr", "unpackerr", "recyclarr"];
+  return [...known.filter(n => set.has(n)),
+          ...[...set].filter(n => !known.includes(n)).sort()].join(",");
+}
 function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
   /* No sample, no number: engine down / state unknown / not running
      renders "—", even if a payload carries 0s. A sampled 0% CPU on a
@@ -364,9 +480,16 @@ function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
   const cpu = sampled && Number.isFinite(s.cpuPercent) ? s.cpuPercent : null;
   const ramPct = mem != null && hostBytes ? Math.min(100, mem / hostBytes * 100) : 0;
   const bg = COLORS[s.name] || "#3b6fe0";
+  const isMedia = MEDIA_NAMES.includes(s.name);
+  const isPrimary = isMedia && (s.primary === true || s.isPrimary === true);
+  const highRam = mem != null && hostBytes > 0 && mem > hostBytes / 5;
   return html`<article class="svc">
     <div class="svc-id"><span class="mono" style=${`background:${bg};color:${monoText(bg)}`} aria-hidden="true">${s.title.slice(0, 1)}</span>
-      <div style="min-width:0"><h3 title=${s.title}>${s.title}</h3><p>${s.description}</p></div></div>
+      <div style="min-width:0"><h3 title=${s.title}>${s.title}
+        ${isPrimary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
+        ${typeof s.lan === "boolean" && html`<span class="badge ${s.lan ? "lan" : ""}" title=${s.lan ? "Reachable on the LAN (plaintext HTTP)" : "Loopback only"}>${s.lan ? "LAN" : "Loopback"}</span>`}
+        ${highRam && html`<span class="badge warn" title=${`${s.title} is using over 20% of host RAM`}>High RAM</span>`}
+        </h3><p>${s.description}</p></div></div>
     <span class="svc-status"><${Pill} s=${s}/></span>
     <span class="num svc-port">${s.mode === "external" ? "External" : s.port ? `:${s.port}` : "—"}</span>
     <span class="ram"><span class="num">${mem != null ? fmtBytes(mem) + " RAM" : "—"}${cpu != null ? ` · ${cpu}% CPU` : ""}</span>
@@ -375,6 +498,11 @@ function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
       ${s.url && html`<a class="btn small primary" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
       <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>
       <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
+      ${isMedia && s.enabled && !isPrimary && html`<button class="btn small ghost" disabled=${busy}
+        aria-label=${`Make ${s.title} the primary media server`} onClick=${() => act("primary", s)}>Make primary</button>`}
+      ${typeof s.lan === "boolean" && html`<button class="btn small ghost" disabled=${busy} aria-pressed=${s.lan}
+        aria-label=${`${s.lan ? "Restrict" : "Allow"} ${s.title} ${s.lan ? "to loopback only" : "on the LAN"}`}
+        onClick=${() => act("lan", s)}>${s.lan ? "LAN on" : "LAN off"}</button>`}
       <button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled} aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`}
         onClick=${() => act("toggle", s)}></button>
     </span></article>`;
@@ -564,7 +692,66 @@ function Rail({ d, act, busy }) {
   return html`<div class="rail"><${FixQueue} d=${d} act=${act} busy=${busy}/> <${Machine} d=${d}/> <${Feed} d=${d}/></div>`;
 }
 
+/* Media catalog: every media server, enabled-set toggles (any
+   subset may run), one Primary badge, per-service LAN switch,
+   idle-RAM estimate + warnings. Pure render from the /api/config
+   body; actions go through the same act() jobs as service rows. */
+function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes }) {
+  const rows = mediaCatalogRows(cfg);
+  const ramWarn = mediaRamWarning(rows, hostBytes);
+  const portWarn = mediaPortWarning(rows);
+  const setWarn = cfg && cfg._enabled_set_error
+    ? `Enabled-set configuration is invalid: ${cfg._enabled_set_error}`
+    : (cfg?._enabled_set_warnings || []).join(" ");
+  return html`<section class="panel media-catalog" aria-label="Media servers">
+    <h2>Media servers <span class="badge" aria-hidden="true">${rows.filter(r => r.enabled).length} enabled</span></h2>
+    <p class="desc">Any subset can run at once — enabling one never disables another.
+      The <strong>Primary</strong> server is the one Seerr requests and Bazarr follow.
+      LAN access is per server (plaintext HTTP, trusted network only).</p>
+    ${cfgErr && html`<p class="err-banner" role="alert">Could not load media catalog: ${cfgErr}</p>`}
+    ${!cfg && !cfgErr && html`<p class="desc" role="status">Loading media catalog…</p>`}
+    ${cfg && html`<div>
+      ${setWarn && html`<p class="ram-warn" role="alert">${setWarn}</p>`}
+      ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
+      ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
+      <ul class="catalog-rows">${rows.map(r => html`<li key=${r.name} class="catalog-row">
+        <span class="mono" style=${`background:${COLORS[r.name] || "#3b6fe0"};color:${monoText(COLORS[r.name] || "#3b6fe0")}`} aria-hidden="true">${r.title.slice(0, 1)}</span>
+        <div class="catalog-id"><h3>${r.title}
+          ${r.primary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
+          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span></h3>
+          <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
+        <span class="catalog-actions">
+          ${r.enabled && !r.primary && html`<button class="btn small ghost" disabled=${busy}
+            aria-label=${`Make ${r.title} the primary media server`}
+            onClick=${() => act("primary", r)}>Make primary</button>`}
+          <button class="btn small ghost" disabled=${busy} aria-pressed=${r.lan}
+            aria-label=${`${r.lan ? "Restrict" : "Allow"} ${r.title} ${r.lan ? "to loopback only" : "on the LAN"}`}
+            onClick=${() => act("lan", r)}>${r.lan ? "LAN on" : "LAN off"}</button>
+          <button class="switch" role="switch" disabled=${busy} aria-checked=${r.enabled}
+            aria-label=${`${r.enabled ? "Disable" : "Enable"} ${r.title}`}
+            onClick=${() => act("toggle", r)}></button>
+        </span></li>`)}</ul>
+    </div>`}
+  </section>`;
+}
+
 function Services({ d, act, busy }) {
+  const [catalogCfg, setCatalogCfg] = useState(null);
+  const [catalogErr, setCatalogErr] = useState("");
+  const loadCatalog = () => {
+    api("/api/config").then(c => {
+      if (c && c.error) throw new Error(c.error);
+      setCatalogCfg(c); setCatalogErr("");
+    }).catch(e => setCatalogErr(e.message));
+  };
+  useEffect(loadCatalog, []);
+  /* Catalog actions are jobs; re-read config after they land so
+     toggles/badges show persisted truth, not optimistic guesses. */
+  const actAndReload = async (kind, obj) => {
+    await act(kind, obj);
+    setTimeout(loadCatalog, 1600);
+    setTimeout(loadCatalog, 4600);
+  };
   const [q, setQ] = useState(""); const [f, setF] = useState("all");
   const needsAttention = s => s.enabled && s.mode !== "external" && s.state !== "running";
   const counts = { running: d.services.filter(s => s.state === "running").length,
@@ -583,7 +770,9 @@ function Services({ d, act, busy }) {
         <option value="attention">Needs attention ${counts.attention}</option><option value="external">External ${counts.external}</option></select></div>
     <a class="btn primary" href="/configure#/settings">Edit configuration</a>
   </div>
-  ${list.length ? html`<section class="panel"><${ServiceTable} list=${list} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/></section>`
+  <${MediaCatalog} cfg=${catalogCfg} cfgErr=${catalogErr} act=${actAndReload} busy=${busy}
+    hostBytes=${resourceView(d).hostMem}/>
+  ${list.length ? html`<section class="panel" style="margin-top:22px"><${ServiceTable} list=${list} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/></section>`
     : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
 }
 
@@ -619,15 +808,29 @@ function Settings({ d, act, say, reload, busy }) {
     api("/api/config").then(c => {
       if (c && c.error) throw new Error(c.error);
       setCfg(c);
+      const enabledMedia = enabledMediaFromCfg(c);
+      const primary = primaryFromCfg(c, enabledMedia);
       const f = {
         MEDIA_DIRECTORY: c.MEDIA_DIRECTORY ?? "",
-        MEDIA_SERVICE: c.MEDIA_SERVICE ?? "jellyfin",
+        /* Canonical media set only; non-media membership lives in
+           the *_ENABLED booleans and is not round-tripped here. */
+        MEDIA_SERVERS_ENABLED: enabledMedia.size
+          ? MEDIA_NAMES.filter(n => enabledMedia.has(n)).join(",") : "none",
+        PRIMARY_MEDIA_SERVER: primary || "",
+        MEDIA_VAAPI: vaapiFromCfg(c),
         TZ: c.TZ ?? "",
         PUID: c.PUID ?? "",
         PGID: c.PGID ?? "",
         NYAMS_DASHBOARD_HOST: c.NYAMS_DASHBOARD_HOST ?? "",
         NYAMS_DASHBOARD_PORT: c.NYAMS_DASHBOARD_PORT ?? "",
         USE_VPN: !!c.USE_VPN,
+        LAN_SERVICES: c.LAN_SERVICES ?? "",
+        PROXIES: "",
+        SERVICE_PROXIES: c.SERVICE_PROXIES ?? "",
+        HOLYARRS_ENABLED: !!c.HOLYARRS_ENABLED, UNARR_ENABLED: !!c.UNARR_ENABLED,
+        SCRYER_ENABLED: !!c.SCRYER_ENABLED, PRIMARY_ARR_STACK: c.PRIMARY_ARR_STACK ?? "arr",
+        HOLYARRS_METADATA_MODE: c.HOLYARRS_METADATA_MODE ?? "own", HOLYARRS_TMDB_TOKEN: "",
+        SCRYER_SMG_ACK: !!c.SCRYER_SMG_ACK,
         NYAMS_ADMIN_PASSWORD: "",
         QBITTORRENT_PASSWORD: "",
       };
@@ -637,6 +840,25 @@ function Settings({ d, act, say, reload, busy }) {
   };
   useEffect(loadCfg, []);
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  const lanSet = () => lanSetFromRaw(form?.LAN_SERVICES,
+    [...enabledMediaFromCfg(form || {}), ...(cfg?.SEERR_ENABLED ? ["seerr"] : [])]);
+  const toggleLan = (svc, on) => {
+    const cur = lanSet();
+    if (on) cur.add(svc); else cur.delete(svc);
+    set("LAN_SERVICES", cur.size ? [...cur].join(",") : "none");
+  };
+  const proxyNames = () => {
+    const typed = (form?.PROXIES || "").split(";").map(e => e.split("=")[0].trim().toLowerCase()).filter(Boolean);
+    return [...new Set([...(cfg?._proxy_names || []), ...typed])];
+  };
+  const serviceProxy = svc => Object.fromEntries((form?.SERVICE_PROXIES || "").split(",")
+    .map(e => e.trim().split("=")).filter(([k, v]) => k && v))[svc] || "";
+  const setServiceProxy = (svc, name) => {
+    const cur = Object.fromEntries((form?.SERVICE_PROXIES || "").split(",")
+      .map(e => e.trim().split("=")).filter(([k, v]) => k && v && v !== "none"));
+    if (name) cur[svc] = name; else delete cur[svc];
+    set("SERVICE_PROXIES", Object.entries(cur).map(([k, v]) => `${k}=${v}`).join(","));
+  };
   const save = async apply => {
     if (!form || saving) return;
     const payload = { ...form };
@@ -650,6 +872,8 @@ function Settings({ d, act, say, reload, busy }) {
     }
     if (!payload.NYAMS_ADMIN_PASSWORD) delete payload.NYAMS_ADMIN_PASSWORD; // blank = keep
     if (!payload.QBITTORRENT_PASSWORD) delete payload.QBITTORRENT_PASSWORD; // blank = keep
+    if (!payload.PROXIES) delete payload.PROXIES; // blank = keep (secret)
+    if (!payload.HOLYARRS_TMDB_TOKEN) delete payload.HOLYARRS_TMDB_TOKEN;
     setSaving(true);
     try {
       const saved = await api("/api/config", {
@@ -657,7 +881,10 @@ function Settings({ d, act, say, reload, busy }) {
         body: JSON.stringify(payload),
       });
       setCfg(saved);
-      const clean = { ...form, NYAMS_ADMIN_PASSWORD: "", QBITTORRENT_PASSWORD: "" };
+      const clean = { ...form, NYAMS_ADMIN_PASSWORD: "", QBITTORRENT_PASSWORD: "",
+        MEDIA_SERVERS_ENABLED: saved.MEDIA_SERVERS_ENABLED ?? form.MEDIA_SERVERS_ENABLED,
+        PRIMARY_MEDIA_SERVER: saved._primary_media_server ?? form.PRIMARY_MEDIA_SERVER,
+        MEDIA_VAAPI: saved.MEDIA_VAAPI != null ? vaapiFromCfg(saved) : form.MEDIA_VAAPI };
       setForm(clean);
       setBaseline(JSON.stringify(clean));
       say(saved._note || "Configuration saved.");
@@ -667,15 +894,42 @@ function Settings({ d, act, say, reload, busy }) {
       say(`Save failed: ${e.message}`, true);
     } finally { setSaving(false); }
   };
-  const mediaOptions = ["jellyfin", "silo", "plex"];
-  if (form && !mediaOptions.includes(form.MEDIA_SERVICE)) mediaOptions.push(form.MEDIA_SERVICE);
-  const mediaLabel = o => o[0].toUpperCase() + o.slice(1);
+  /* Enabled-set editing: checkboxes toggle MEDIA_SERVERS_ENABLED
+     membership (any subset of media servers), the radio chooses
+     the primary Seerr/Bazarr follow (choosing one enables it).
+     Disabling the primary promotes the first remaining enabled
+     server. The legacy ENABLED_SERVICES/MEDIA_SERVICE spellings
+     are never sent. */
+  const toggleMediaEnabled = (svc, on) => setForm(f => {
+    if (!f) return f;
+    const nextSet = setWithToggle(
+      f.MEDIA_SERVERS_ENABLED === "none" ? "" : f.MEDIA_SERVERS_ENABLED, svc, on);
+    const enabled = enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: nextSet || "none" });
+    let primary = f.PRIMARY_MEDIA_SERVER;
+    if (on && !primary) primary = svc;
+    if (!on && primary === svc)
+      primary = MEDIA_NAMES.find(n => enabled.has(n)) || "";
+    return { ...f, MEDIA_SERVERS_ENABLED: nextSet || "none",
+             PRIMARY_MEDIA_SERVER: primary };
+  });
+  const makePrimary = svc => setForm(f => !f ? f : {
+    ...f,
+    MEDIA_SERVERS_ENABLED: setWithToggle(
+      f.MEDIA_SERVERS_ENABLED === "none" ? "" : f.MEDIA_SERVERS_ENABLED, svc, true),
+    PRIMARY_MEDIA_SERVER: svc,
+  });
+  const catalogRows = form ? mediaCatalogRows(form) : [];
+  const ramWarn = mediaRamWarning(catalogRows, resourceView(d).hostMem);
+  const portWarn = mediaPortWarning(catalogRows);
   const dirty = !!(form && baseline && JSON.stringify(form) !== baseline);
   /* Cross-surface dedupe: a config warning already announced in the fix
      queue or as a doctor row (same page, below) is not repeated here. */
   const announced = [...dedupeAttention(d.attention).flatMap(a => [a.title, a.detail, a.detailFull]),
     ...d.doctor.flatMap(c => [c.detail || c.label, c.detailFull, c.fix])].map(normText).filter(t => t.length > 12);
-  const allWarnings = [...new Set(cfg?._warnings || [])];
+  const allWarnings = [...new Set([...(cfg?._warnings || []),
+    ...(cfg?._enabled_set_warnings || []),
+    ...(cfg?._enabled_set_error
+      ? [`Enabled-set configuration is invalid: ${cfg._enabled_set_error}`] : [])])];
   const warnings = allWarnings.filter(w => {
     const n = normText(w);
     return !announced.some(t => t.includes(n) || n.includes(t));
@@ -700,9 +954,14 @@ function Settings({ d, act, say, reload, busy }) {
       <div class="form-grid">
         <div class="field"><label for="cfg-media">Media folder</label>
           <input id="cfg-media" type="text" value=${form.MEDIA_DIRECTORY} onInput=${e => set("MEDIA_DIRECTORY", e.target.value)}/></div>
-        <div class="field"><label for="cfg-service">Media server</label>
-          <select id="cfg-service" value=${form.MEDIA_SERVICE} onChange=${e => set("MEDIA_SERVICE", e.target.value)}>
-            ${mediaOptions.map(o => html`<option key=${o} value=${o}>${mediaLabel(o)}</option>`)}</select></div>
+        <div class="field"><label>Media servers</label>
+          <p class="desc">See the catalog below — any subset can be enabled at once.</p></div>
+        <div class="field"><label for="cfg-vaapi">Hardware transcoding (VAAPI)</label>
+          <select id="cfg-vaapi" value=${form.MEDIA_VAAPI} onChange=${e => set("MEDIA_VAAPI", e.target.value)}>
+            <option value="auto">Auto — use the iGPU (/dev/dri) when present</option>
+            <option value="on">On — always pass /dev/dri through</option>
+            <option value="off">Off — CPU transcoding</option></select>
+          <p class="desc">Jellyfin/Ferrofin only. Nyams wires the device on Save and apply; also enable VAAPI hardware acceleration in the media server playback settings.</p></div>
         <div class="field"><label for="cfg-tz">Timezone</label>
           <input id="cfg-tz" type="text" value=${form.TZ} onInput=${e => set("TZ", e.target.value)}/></div>
         <div class="field"><label for="cfg-puid">PUID</label>
@@ -719,6 +978,66 @@ function Settings({ d, act, say, reload, busy }) {
           <input id="cfg-qbit-password" type="password" autocomplete="new-password" value=${form.QBITTORRENT_PASSWORD} onInput=${e => set("QBITTORRENT_PASSWORD", e.target.value)}/></div>
         <label class="check"><input type="checkbox" checked=${form.USE_VPN} onChange=${e => set("USE_VPN", e.target.checked)}/> Route downloads through VPN (gluetun)</label>
       </div>
+      <h3>Media servers (enabled set)</h3>
+      <p class="desc">Check every media server you want running — they run concurrently,
+        enabling one never disables another. The <strong>Primary</strong> is the one Seerr
+        requests and Bazarr follow. RAM figures are idle estimates; transcoding spikes above them.</p>
+      ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
+      ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
+      <ul class="catalog-rows">${catalogRows.map(r => html`<li key=${r.name} class="catalog-row">
+        <span class="mono" style=${`background:${COLORS[r.name] || "#3b6fe0"};color:${monoText(COLORS[r.name] || "#3b6fe0")}`} aria-hidden="true">${r.title.slice(0, 1)}</span>
+        <div class="catalog-id"><h3>${r.title}
+          ${r.primary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
+          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span></h3>
+          <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
+        <span class="catalog-actions">
+          <label class="check"><input type="checkbox" checked=${r.enabled}
+            aria-label=${`Enable ${r.title}`}
+            onChange=${e => toggleMediaEnabled(r.name, e.target.checked)}/> Enabled</label>
+          <label class="check"><input type="radio" name="primary-media" checked=${r.primary}
+            aria-label=${`Make ${r.title} the primary media server`}
+            onChange=${() => makePrimary(r.name)}/> Primary</label>
+          <label class="check"><input type="checkbox" checked=${r.lan}
+            aria-label=${`${r.title} on LAN`}
+            onChange=${e => toggleLan(r.name, e.target.checked)}/> LAN</label>
+        </span></li>`)}</ul>
+      <h3>LAN access (plaintext HTTP)</h3>
+      <p class="desc">Enabled media servers (above) and Seerr are LAN by default so TVs/phones can reach them. Admin UIs stay loopback unless you opt in. Unchecking all saves loopback-only. Save and apply recreates containers on the new bind.</p>
+      <div class="form-grid">
+        ${[["seerr","Seerr (requests)"],["sonarr","Sonarr (admin)"],["radarr","Radarr (admin)"],["lidarr","Lidarr (admin)"],["bazarr","Bazarr (admin)"],["prowlarr","Prowlarr (admin)"],["qbittorrent","qBittorrent (admin)"],["sabnzbd","SABnzbd (admin)"],["flaresolverr","FlareSolverr (admin)"]].map(([svc,label]) => html`
+          <label class="check" key=${svc}><input type="checkbox" checked=${lanSet().has(svc)}
+            onChange=${e => toggleLan(svc, e.target.checked)}/> ${label} on LAN</label>`)}
+      </div>
+      <h3>Arr stack alternatives</h3>
+      <p class="desc">Run side-by-side with original Arr for trial; primary stack gets automation. Originals keep running until you disable them. HolyArrs own-metadata needs your TMDB token. Scryer uses hosted metadata (no own-key mode).</p>
+      <div class="form-grid">
+        <label class="check"><input type="checkbox" checked=${form.HOLYARRS_ENABLED} onChange=${e => set("HOLYARRS_ENABLED", e.target.checked)}/> HolyArrs (all-in-one, ~150 MB)</label>
+        <label class="check"><input type="checkbox" checked=${form.UNARR_ENABLED} onChange=${e => set("UNARR_ENABLED", e.target.checked)}/> Unarr (light clones, ~110 MB)</label>
+        <label class="check"><input type="checkbox" checked=${form.SCRYER_ENABLED} onChange=${e => set("SCRYER_ENABLED", e.target.checked)}/> Scryer (anime-first, ~200 MB)</label>
+        <div class="field"><label for="cfg-primary-arr">Primary Arr stack</label>
+          <select id="cfg-primary-arr" value=${form.PRIMARY_ARR_STACK} onChange=${e => set("PRIMARY_ARR_STACK", e.target.value)}>
+            <option value="arr">Original Arr</option><option value="holyarrs">HolyArrs</option>
+            <option value="unarr">Unarr</option><option value="scryer">Scryer</option></select></div>
+        <div class="field"><label for="cfg-holy-meta">HolyArrs metadata</label>
+          <select id="cfg-holy-meta" value=${form.HOLYARRS_METADATA_MODE} onChange=${e => set("HOLYARRS_METADATA_MODE", e.target.value)}>
+            <option value="own">Own TMDB token (recommended)</option>
+            <option value="full">Hosted (author server)</option></select></div>
+        <div class="field"><label for="cfg-tmdb">HolyArrs TMDB token (${cfg.HOLYARRS_TMDB_TOKEN_SET ? "set; blank = keep" : "not set"})</label>
+          <input id="cfg-tmdb" type="password" autocomplete="off" value=${form.HOLYARRS_TMDB_TOKEN} onInput=${e => set("HOLYARRS_TMDB_TOKEN", e.target.value)}/></div>
+        <label class="check"><input type="checkbox" checked=${form.SCRYER_SMG_ACK} onChange=${e => set("SCRYER_SMG_ACK", e.target.checked)}/> I understand Scryer sends lookups to its hosted metadata gateway</label>
+      </div>
+      <h3>Per-service proxy</h3>
+      <p class="desc">Define named proxies, then choose one per service. Unassigned = direct. Loopback proxy (e.g. http://127.0.0.1:7897) means your host proxy and is rewritten for containers. Local/LAN/service traffic always bypasses. Blank proxies field keeps saved proxies${cfg.PROXIES_SET ? " (currently set: " + (cfg._proxy_names || []).join(", ") + ")" : ""}.</p>
+      <div class="field"><label for="cfg-proxies">Proxies (name=url; name2=socks5://user:pass@host:port)</label>
+        <input id="cfg-proxies" type="password" autocomplete="off" placeholder="main=http://127.0.0.1:7897" value=${form.PROXIES} onInput=${e => set("PROXIES", e.target.value)}/></div>
+      <div class="form-grid">
+        ${[["jellyfin","Jellyfin"],["ferrofin","Ferrofin"],["seerr","Seerr"],["sonarr","Sonarr"],["radarr","Radarr"],["lidarr","Lidarr"],["bazarr","Bazarr"],["prowlarr","Prowlarr"],["qbittorrent","qBittorrent"],["sabnzbd","SABnzbd"],["flaresolverr","FlareSolverr"],["holyarrs","HolyArrs"],["unarr","Unarr"],["scryer","Scryer"]].map(([svc,label]) => html`
+          <div class="field" key=${svc}><label for=${`cfg-proxy-${svc}`}>${label} proxy</label>
+          <select id=${`cfg-proxy-${svc}`} value=${serviceProxy(svc)} onChange=${e => setServiceProxy(svc, e.target.value)}>
+            <option value="">Direct (no proxy)</option>
+            ${proxyNames().map(n => html`<option key=${n} value=${n}>${n}</option>`)}
+          </select></div>`)}
+      </div>
       <div class="actions" style="margin-top:14px">
         <button class="btn primary" disabled=${saving || busy} onClick=${() => save(true)}>${saving ? "Saving…" : "Save and apply"}</button>
         <button class="btn" disabled=${saving || busy} onClick=${() => save(false)}>Save only</button>
@@ -726,7 +1045,7 @@ function Settings({ d, act, say, reload, busy }) {
         <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
         ${dirty && html`<span class="chip dirty" role="status">Unsaved changes</span>`}
       </div>
-      <p class="desc">“Save and apply” saves, then queues a stack start so the new configuration, wiring and containers take effect. Dashboard host/port and password changes take effect on dashboard restart.</p>
+      <p class="desc">“Save and apply” saves, then queues a stack start so the new configuration, wiring and containers take effect. Dashboard host/port changes restart the dashboard on Save and apply (or next nyams start).</p>
     </div>`}
   </div>
   <h2 style="margin-top:26px">Health checks (doctor)</h2>
@@ -958,6 +1277,14 @@ function App() {
         case "toggle":
           await postAction({ kind: "toggle", service: svc, enabled: !obj.enabled });
           queued(`${obj.enabled ? "Disable" : "Enable"} ${target}`);
+          break;
+        case "primary":
+          await postAction({ kind: "primary", service: svc });
+          queued(`Make ${target} primary`);
+          break;
+        case "lan":
+          await postAction({ kind: "lan", service: svc, enabled: !obj.lan });
+          queued(`${target} LAN ${obj.lan ? "off (loopback only)" : "on"}`);
           break;
         case "logs": {
           setManage(null);

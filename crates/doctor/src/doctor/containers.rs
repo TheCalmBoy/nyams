@@ -10,10 +10,9 @@ pub struct ContainerRow {
     pub ports: String,
 }
 
-/// Parse snapshot captured once as:
-/// `podman ps -a --format "{{.Names}}\t{{.State}}\t{{.Networks}}\t{{.Ports}}"`
-/// (Networks may be empty for host-net in some podman versions; the
-/// inspect batch fills network mode in the full implementation.)
+/// Parse the once-captured `podman ps -a` snapshot:
+/// `{{.Names}}\t{{.State}}\t{{.Networks}}\t{{.Ports}}` (Networks may be
+/// empty for host-net in some podman versions).
 pub fn parse_ps(snapshot: &str) -> Vec<ContainerRow> {
     snapshot
         .lines()
@@ -30,13 +29,11 @@ pub fn parse_ps(snapshot: &str) -> Vec<ContainerRow> {
         .collect()
 }
 
-/// Every container name nyams can manage. Presence here does not mean
-/// expected: [`expected_services`] filters by enabled + local mode, so
-/// a disabled service's leftover container never FAILs and an enabled
-/// qBittorrent/media/unpackerr/recyclarr/custom container is never
-/// invisible (the old list omitted all of those).
+/// Every container name nyams can manage. Presence != expected:
+/// [`expected_services`] filters by enabled+local, so disabled
+/// leftovers never FAIL and enabled services are never invisible.
 pub const STACK: &[&str] = &[
-    "jellyfin", "plex", "emby", "silo", "sonarr", "radarr", "lidarr",
+    "jellyfin", "ferrofin", "plex", "emby", "silo", "sonarr", "radarr", "lidarr",
     "prowlarr", "bazarr", "qbittorrent", "sabnzbd", "seerr",
     "flaresolverr", "unpackerr", "recyclarr", "watchtower", "gluetun",
 ];
@@ -49,8 +46,7 @@ fn local_enabled(ctx: &Ctx, enabled_env: &str, default: bool, mode_env: &str) ->
         )
 }
 
-/// Services that should have a local container, from config + compose
-/// (custom services). External/disabled services are excluded.
+/// Services expected to have a local container (external/disabled excluded).
 pub fn expected_services(ctx: &Ctx) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |name: &str| {
@@ -64,6 +60,7 @@ pub fn expected_services(ctx: &Ctx) -> Vec<String> {
             "plex" => "plex",
             "emby" => "emby",
             "silo" => "silo",
+            "ferrofin" => "ferrofin",
             _ => "jellyfin",
         });
     }
@@ -94,8 +91,6 @@ pub fn expected_services(ctx: &Ctx) -> Vec<String> {
     if ctx.enabled("USE_VPN", false) || ctx.enabled("USE_PROWLARR_VPN", false) {
         push("gluetun");
     }
-    // Custom services: compose services nyams does not know, minus the
-    // explicitly disabled list.
     let disabled: Vec<&str> = ctx
         .get("CUSTOM_SERVICES_DISABLED")
         .unwrap_or("")
@@ -111,7 +106,6 @@ pub fn expected_services(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-/// Service keys at two-space indent under top-level `services:`.
 fn compose_service_names(yaml: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut in_services = false;
@@ -137,12 +131,9 @@ fn compose_service_names(yaml: &str) -> Vec<String> {
     names
 }
 
-/// Service -> `container_name` from compose. Non-default installs
-/// prefix container names (`<project>-<service>`); matching bare
-/// service names against every container on the host FAILed those
-/// installs as "does not exist" and PASSed a foreign/other-install
-/// container literally named `sonarr` for this install. Compose is
-/// the authority for what this install's containers are called.
+/// Service -> compose `container_name`. Prefixed installs
+/// (`<project>-<service>`) FAILed on bare-name matching, and a foreign
+/// bare `sonarr` PASSed for this install; compose is the authority.
 pub fn compose_container_names(yaml: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut in_services = false;
@@ -186,16 +177,14 @@ pub fn compose_container_names(yaml: &str) -> Vec<(String, String)> {
     out
 }
 
-/// This install's container name for `service` (compose
-/// `container_name`, bare service name when compose does not say).
+/// This install's container name for `service` (compose, else bare name).
 pub fn container_name_for(ctx: &Ctx, service: &str) -> String {
     compose_container_names(&ctx.compose_raw)
         .into_iter()
         .find(|(s, _)| s == service).map_or_else(|| service.to_string(), |(_, container)| container)
 }
 
-/// The snapshot row for this install's `service` container, by
-/// compose container_name — never a bare-name foreign container.
+/// Snapshot row for this install's `service` — never a foreign bare name.
 pub fn find_container<'a>(
     ctx: &Ctx,
     rows: &'a [ContainerRow],
@@ -205,8 +194,6 @@ pub fn find_container<'a>(
     rows.iter().find(|r| r.name == wanted)
 }
 
-/// Known stack service a container name belongs to: exact bare
-/// name, or `<prefix>-<service>` (prefixed project names).
 fn service_of_container(name: &str) -> Option<&'static str> {
     STACK
         .iter()
@@ -220,12 +207,9 @@ fn service_of_container(name: &str) -> Option<&'static str> {
         .max_by_key(|svc| svc.len())
 }
 
-/// Published ports bound beyond loopback: `0.0.0.0:`, `[::]:`, or a
-/// specific LAN IP all expose the service (the old substring check
-/// only saw `0.0.0.0:`). qBittorrent's peer port 6881 is LAN-facing
-/// by design (incoming peers), so it is exempt for qbittorrent —
-/// warning on it every run, with a fix that breaks peers, is a
-/// permanent false WARN on a correct install.
+/// Ports bound beyond loopback expose the service (`0.0.0.0:`,
+/// `[::]:`, LAN IP). qBittorrent peer port 6881 is LAN-facing by
+/// design and exempt — warning on it is a permanent false WARN.
 fn ports_lan_exposed(service: &str, ports: &str) -> bool {
     ports.split(',').any(|entry| {
         let Some((bind, _)) = entry.trim().split_once("->") else {
@@ -276,12 +260,24 @@ pub fn states(ctx: &Ctx) -> Vec<Outcome> {
                         format!("{name} running but host-networked (legacy compose), ports LAN-exposed"),
                         "re-save setup in dashboard, then nyams restart",
                     ));
-                } else if ports_lan_exposed(name, &row.ports) {
+                } else if ports_lan_exposed(name, &row.ports)
+                    && !super::config::lan_services(ctx).contains(name.as_str())
+                {
                     out.push(Outcome::warn(
                         id,
                         S,
-                        format!("{name} running, port bound beyond loopback (LAN): {}", row.ports),
-                        "bind 127.0.0.1 unless LAN access is deliberate",
+                        format!("{name} running, port bound beyond loopback (LAN) but not in LAN_SERVICES: {}", row.ports),
+                        "nyams start recreates it on the configured bind",
+                    ));
+                } else if !ports_lan_exposed(name, &row.ports)
+                    && super::config::lan_services(ctx).contains(name.as_str())
+                    && !row.ports.is_empty()
+                {
+                    out.push(Outcome::warn(
+                        id,
+                        S,
+                        format!("{name} running loopback-only but LAN_SERVICES wants LAN: {}", row.ports),
+                        "nyams start recreates it on 0.0.0.0 (LAN reachable)",
                     ));
                 } else {
                     out.push(Outcome::pass(id, S, format!("{name} running")));
@@ -295,14 +291,9 @@ pub fn states(ctx: &Ctx) -> Vec<Outcome> {
             )),
         }
     }
-    // Leftovers: a known-service container that is not this
-    // install's matched container. A running leftover for a
-    // disabled/external service is a finding (WARN; FAIL for
-    // Watchtower, which holds the podman socket), not a hidden
-    // SKIP — a disabled Watchtower still running with the socket
-    // must not exit 0. A stopped leftover is SKIP. Another
-    // install's container for an expected service is noted as
-    // ignored, never matched or blamed.
+    // Leftovers: running disabled/external containers are findings
+    // (WARN; FAIL for Watchtower, which holds the podman socket),
+    // stopped ones SKIP, another install's is noted ignored.
     for row in &rows {
         if matched.contains(&row.name) {
             continue;
@@ -396,14 +387,13 @@ mod tests {
         assert_eq!(sonarr.status, Status::Pass, "{out:?}");
         let radarr = out.iter().find(|o| o.id == "container.radarr").unwrap();
         assert_eq!(radarr.status, Status::Pass, "{out:?}");
-        // Foreign container noted as ignored, with its own id.
         assert!(
             out.iter().any(|o| o.id == "container.foreign.sonarr"
                 && o.status == Status::Skip
                 && o.detail.contains("not this install's")),
             "{out:?}"
         );
-        // Prefixed missing + foreign present = FAIL, not foreign PASS.
+        // Prefixed missing + foreign present = FAIL.
         let ps = "sonarr\trunning\tbridge\t127.0.0.1:8989->8989/tcp\n";
         let out = states(&ctx(compose, ps));
         assert!(
@@ -414,7 +404,6 @@ mod tests {
 
     #[test]
     fn running_disabled_leftover_warns_watchtower_fails() {
-        // Lidarr disabled by default, Watchtower not expected.
         let ps = "lidarr\trunning\tnyams\t127.0.0.1:8686->8686/tcp\n\
                   watchtower\trunning\tnyams\t\n";
         let out = states(&ctx("", ps));
@@ -427,7 +416,6 @@ mod tests {
                 .any(|o| o.id == "container.watchtower" && o.status == Status::Fail),
             "{out:?}"
         );
-        // Stopped leftover stays SKIP.
         let out = states(&ctx("", "lidarr\texited\tnyams\t\n"));
         assert!(
             out.iter().any(|o| o.id == "container.lidarr" && o.status == Status::Skip),

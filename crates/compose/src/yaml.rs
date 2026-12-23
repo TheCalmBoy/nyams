@@ -1,8 +1,7 @@
-//! Deterministic YAML emission. Only what compose needs: nested maps with
-//! sorted keys, string lists, scalars. No parser — generation only.
-//! Byte-identical output for identical input is a hard requirement
-//! (golden tests, clean diffs), so ordering comes from BTreeMap and
-//! fixed struct field order, never HashMap iteration.
+//! Deterministic YAML emission for compose: nested maps with sorted keys,
+//! string lists, scalars. Generation only, no parser. Byte-identical
+//! output for identical input (golden tests, clean diffs): ordering from
+//! BTreeMap and fixed field order, never HashMap iteration.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -31,10 +30,9 @@ impl From<bool> for Yaml {
     }
 }
 
-/// Quote when YAML would reinterpret the scalar: ports (`127.0.0.1:8096:8096`
-/// is fine plain, but `6881:6881/udp` too; leading digit + colon is the
-/// sexagesimal trap in YAML 1.1 parsers), `${...}` interpolation, `*`,
-/// `#`, leading special chars, empty, bool/null lookalikes, `key: value`.
+/// Quote when YAML would reinterpret the scalar: sexagesimal trap
+/// (leading digit + colon, YAML 1.1), `${...}`, `*`, `#`, leading special
+/// chars, empty, bool/null lookalikes, `key: value`.
 fn needs_quote(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -46,8 +44,6 @@ fn needs_quote(s: &str) -> bool {
     ) {
         return true;
     }
-    // Pure number / port-range lookalikes stay quoted when they contain ':'
-    // or could parse as int/float where a string is meant (e.g. "8080").
     if s.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
@@ -59,7 +55,6 @@ fn needs_quote(s: &str) -> bool {
         // '-' only dangerous when followed by space; be conservative.
         return true;
     }
-    // host:container port specs and user:group — quote, compose examples do.
     if s.contains(':') && s.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
         return true;
     }
@@ -112,7 +107,6 @@ fn emit(node: &Yaml, indent: usize, out: &mut String) {
                         let _ = writeln!(out, "{pad}- {n}");
                     }
                     Yaml::List(_) | Yaml::Map(_) => {
-                        // Block sequence of maps: "- key: value" first line.
                         let mut inner = String::new();
                         emit(item, indent + 1, &mut inner);
                         let inner_pad = "  ".repeat(indent + 1);

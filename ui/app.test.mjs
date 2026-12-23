@@ -30,17 +30,18 @@
  *     240 + detailFull/expandable -> Expand verbatim (queue and
  *     doctor); generatedAt (unix s) + cacheAgeMs freshness;
  *     resources/machine nulls render unknown, never zero.
- *  7. ui/dist/index.html is in sync with ui/app.js (build.py output)
- *     and keeps the {{NONCE}} / {{CSRF}} placeholders.
+ *  7. The generated page (crates/dashboard/build.rs inlines the ui/
+ *     sources into gitignored ui/dist/index.html) embeds app.js
+ *     verbatim, keeps the {{NONCE}} / {{CSRF}} placeholders, and —
+ *     when ui/dist/index.html exists on disk — matches it exactly.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appJs = readFileSync(join(here, "app.js"), "utf8");
-const dist = readFileSync(join(here, "dist", "index.html"), "utf8");
 
 let failures = 0;
 const check = (name, ok, extra = "") => {
@@ -605,10 +606,150 @@ check("service row running null stats: —, no 0 MB / 0% CPU",
       !/0\s*MB/.test(card(svc({}), false)) &&
       !card(svc({}), false).includes("0% CPU"));
 
-/* ---- 7. dist in sync, placeholders intact ---- */
-check("dist embeds current app.js verbatim", dist.includes(appJs));
-check("dist keeps {{NONCE}} and {{CSRF}} placeholders",
-      dist.includes("{{NONCE}}") && dist.includes("const CSRF = '{{CSRF}}';"));
+/* ---- 8. enabled-set media catalog: toggles, primary, LAN, RAM ---- */
+const catalogCfg = {
+  MEDIA_SERVERS_ENABLED: "jellyfin,plex",
+  PRIMARY_MEDIA_SERVER: "jellyfin",
+  _primary_media_server: "jellyfin",
+  LAN_SERVICES: "jellyfin,seerr",
+  MEDIA_SERVICE: "jellyfin",
+};
+const rows = sandbox.mediaCatalogRows(catalogCfg);
+check("catalog lists all five media servers",
+      rows.length === 5 &&
+      rows.map(r => r.name).join(",") === "jellyfin,ferrofin,emby,plex,silo");
+check("enabled set: jellyfin+plex on, others off (no XOR)",
+      rows.find(r => r.name === "jellyfin").enabled &&
+      rows.find(r => r.name === "plex").enabled &&
+      !rows.find(r => r.name === "emby").enabled &&
+      !rows.find(r => r.name === "silo").enabled);
+check("exactly one primary badge row",
+      rows.filter(r => r.primary).length === 1 &&
+      rows.find(r => r.primary).name === "jellyfin");
+check("per-service LAN from LAN_SERVICES",
+      rows.find(r => r.name === "jellyfin").lan &&
+      !rows.find(r => r.name === "plex").lan);
+check("LAN default (empty) is enabled media + seerr only, none is loopback-only",
+      (() => { const d = sandbox.lanSetFromRaw("", ["jellyfin", "seerr"]);
+        return d.has("jellyfin") && d.has("seerr") && !d.has("plex"); })() &&
+      sandbox.lanSetFromRaw("none").size === 0 &&
+      sandbox.mediaCatalogRows({ MEDIA_SERVERS_ENABLED: "jellyfin",
+        SEERR_ENABLED: true }).find(r => r.name === "jellyfin").lan &&
+      !sandbox.mediaCatalogRows({ MEDIA_SERVERS_ENABLED: "jellyfin",
+        SEERR_ENABLED: true }).find(r => r.name === "plex").lan);
+check("canonical MEDIA_SERVERS_ENABLED wins; legacy ENABLED_SERVICES read-only fallback",
+      sandbox.enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: "plex",
+        ENABLED_SERVICES: "jellyfin,sonarr" }).has("plex") &&
+      !sandbox.enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: "plex",
+        ENABLED_SERVICES: "jellyfin,sonarr" }).has("jellyfin") &&
+      sandbox.enabledMediaFromCfg({ ENABLED_SERVICES: "jellyfin,sonarr" })
+        .has("jellyfin") &&
+      sandbox.enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: "none",
+        ENABLED_SERVICES: "jellyfin" }).size === 0);
+check("legacy cfg derives single enabled + primary",
+      sandbox.mediaCatalogRows({ MEDIA_SERVICE: "silo", MEDIA_SERVER_ENABLED: true })
+        .filter(r => r.enabled).map(r => r.name).join() === "silo" &&
+      sandbox.mediaCatalogRows({ MEDIA_SERVICE: "silo" })
+        .find(r => r.name === "silo").primary);
+check("typed MEDIA_SERVERS_ENABLED derives set, none = empty",
+      sandbox.enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: "plex,emby" }).size === 2 &&
+      sandbox.enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: "none" }).size === 0);
+check("setWithToggle preserves non-media members",
+      sandbox.setWithToggle("jellyfin,sonarr", "plex", true) === "jellyfin,plex,sonarr" &&
+      sandbox.setWithToggle("jellyfin,plex,sonarr", "jellyfin", false) === "plex,sonarr");
+check("RAM warning quiet for two servers on 12 GB, loud on 2 GB",
+      sandbox.mediaRamWarning(rows, 12e9) === null &&
+      /RAM warning/.test(sandbox.mediaRamWarning(rows, 2e9) || ""));
+const threeRows = sandbox.mediaCatalogRows({
+  MEDIA_SERVERS_ENABLED: "jellyfin,plex,silo", PRIMARY_MEDIA_SERVER: "plex" });
+check("RAM warning fires at three media servers, unknown host",
+      /3 media servers/.test(sandbox.mediaRamWarning(threeRows, null) || "") &&
+      threeRows.find(r => r.primary).name === "plex");
+check("8096 port warning only for shared-port enabled pair",
+      sandbox.mediaPortWarning(rows) === null &&
+      /8096/.test(sandbox.mediaPortWarning(sandbox.mediaCatalogRows({
+        MEDIA_SERVERS_ENABLED: "jellyfin,emby" })) || ""));
+const catalogText = render(sandbox.MediaCatalog, {
+  cfg: catalogCfg, cfgErr: "", act: () => {}, busy: false, hostBytes: 12e9 });
+check("catalog renders Primary badge, LAN state, RAM estimates",
+      catalogText.includes("Primary") && catalogText.includes("LAN on") &&
+      catalogText.includes("LAN off") && catalogText.includes("MB RAM idle (estimate)") &&
+      catalogText.includes("Make Plex the primary media server") &&
+      catalogText.includes("media-catalog"));
+check("catalog renders RAM warning when heavy",
+      render(sandbox.MediaCatalog, { cfg: catalogCfg, cfgErr: "", act: () => {},
+        busy: false, hostBytes: 2e9 }).includes("RAM warning"));
+const primaryCard = card(svc({ name: "jellyfin", title: "Jellyfin",
+  primary: true, lan: true, memoryBytes: 3e9 }), false);
+check("service card: Primary + LAN + High RAM badges",
+      primaryCard.includes("Primary") && primaryCard.includes("LAN") &&
+      primaryCard.includes("High RAM"));
+const secondaryCard = render(sandbox.ServiceCard, {
+  s: svc({ name: "plex", title: "Plex", primary: false, lan: false }),
+  act: () => {}, busy: false, hostBytes: 12e9, engineDown: false });
+check("service card: Make primary + LAN off for secondary",
+      secondaryCard.includes("Make Plex the primary media server") &&
+      secondaryCard.includes("Loopback") && secondaryCard.includes("LAN off"));
+check("primary/lan action payloads wired in act()",
+      appJs.includes('postAction({ kind: "primary", service: svc })') &&
+      appJs.includes('postAction({ kind: "lan", service: svc, enabled: !obj.lan })'));
+check("settings edits canonical media set + primary, legacy never sent",
+      appJs.includes("MEDIA_SERVERS_ENABLED") &&
+      appJs.includes("PRIMARY_MEDIA_SERVER") &&
+      appJs.includes('name="primary-media"') &&
+      !appJs.includes("ENABLED_SERVICES:") &&
+      !appJs.includes("f.ENABLED_SERVICES") &&
+      !appJs.includes('id="cfg-service"'));
+check("VAAPI knob: auto/on/off normalize, boolean spellings, junk/missing = auto",
+      sandbox.vaapiFromCfg({ MEDIA_VAAPI: "auto" }) === "auto" &&
+      sandbox.vaapiFromCfg({ MEDIA_VAAPI: "ON" }) === "on" &&
+      sandbox.vaapiFromCfg({ MEDIA_VAAPI: "off" }) === "off" &&
+      sandbox.vaapiFromCfg({ MEDIA_VAAPI: "true" }) === "on" &&
+      sandbox.vaapiFromCfg({ MEDIA_VAAPI: "0" }) === "off" &&
+      sandbox.vaapiFromCfg({ MEDIA_VAAPI: "banana" }) === "auto" &&
+      sandbox.vaapiFromCfg({}) === "auto" &&
+      sandbox.vaapiFromCfg(null) === "auto");
+check("settings VAAPI select wired load -> form -> save -> clean",
+      appJs.includes('id="cfg-vaapi"') &&
+      appJs.includes("MEDIA_VAAPI: vaapiFromCfg(c)") &&
+      appJs.includes('set("MEDIA_VAAPI", e.target.value)') &&
+      appJs.includes("saved.MEDIA_VAAPI != null ? vaapiFromCfg(saved) : form.MEDIA_VAAPI") &&
+      appJs.includes('<option value="auto">') &&
+      appJs.includes('<option value="on">') &&
+      appJs.includes('<option value="off">'));
+const stylesCss = readFileSync(join(here, "styles.css"), "utf8");
+check("catalog styles: primary badge, LAN badge, RAM warning, rows",
+      stylesCss.includes(".badge.primary") && stylesCss.includes(".badge.lan") &&
+      stylesCss.includes(".ram-warn") && stylesCss.includes(".catalog-row"));
+
+/* ---- 7. generated page in sync, placeholders intact ----
+ * Mirror crates/dashboard/build.rs: inline css + vendor + app.js
+ * into the index.html shell. ui/dist/ is gitignored build output,
+ * so it may not exist on a fresh checkout (cargo generates it);
+ * when it does exist it must equal this generation byte for byte. */
+let generated = readFileSync(join(here, "index.html"), "utf8");
+/* Replacer functions, not strings: minified vendor code contains
+ * $& / $' sequences that String.replace would expand. */
+generated = generated.replace('<link rel="stylesheet" href="styles.css">',
+  () => "<style>\n" + readFileSync(join(here, "styles.css"), "utf8") + "</style>");
+for (const src of ["vendor/preact.min.js", "vendor/hooks.umd.js",
+                   "vendor/htm.umd.js", "app.js"]) {
+  generated = generated.replace(`<script src="${src}"></script>`,
+    () => '<script nonce="{{NONCE}}">\n' +
+    readFileSync(join(here, src), "utf8") + "\n</script>");
+}
+check("generated page embeds current app.js verbatim",
+      generated.includes(appJs));
+check("generated page keeps {{NONCE}} and {{CSRF}} placeholders",
+      generated.includes("{{NONCE}}") &&
+      generated.includes("const CSRF = '{{CSRF}}';"));
+check("every generated script tag carries the nonce placeholder",
+      [...generated.matchAll(/<script[^>]*>/g)]
+        .every(m => m[0] === '<script nonce="{{NONCE}}">'));
+const distPath = join(here, "dist", "index.html");
+check("ui/dist/index.html matches generation (when present)",
+      !existsSync(distPath) ||
+      readFileSync(distPath, "utf8") === generated);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nALL PASS");
 process.exit(failures ? 1 : 0);

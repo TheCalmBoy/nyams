@@ -1,18 +1,10 @@
-//! Recent-activity ring: the last [`MAX_JOBS`] operations nyams ran
-//! (update, backup, configure, service actions), shown in the dashboard
-//! Activity view. Persisted best-effort to `jobs.json` in the install
-//! dir so a CLI run is visible to a separately-running dashboard and
-//! history survives restarts; if the file cannot be written the
-//! in-memory ring still serves this process. A corrupt/unreadable
-//! `jobs.json` is treated as empty history, never as a fatal error —
-//! losing activity history must not break the operation being recorded.
-//!
-//! [`list`]/[`record`] take no `App` (dashboard handler signature), so
-//! they resolve the install dir the same way `App::load` starts:
-//! `$NYAMS_INSTALL_DIR`, else `~/.config/nyams`. Callers that already
-//! have an `App` (whose dir may come from `INSTALL_DIRECTORY` in `.env`)
-//! should use [`record_in`]/[`list_in`] with `app.install_dir` so the
-//! record lands where that install actually lives.
+//! Recent-activity ring (last [`MAX_JOBS`] operations) for the
+//! dashboard Activity view. Persisted best-effort to `jobs.json` so
+//! CLI runs are visible to a separate dashboard; corrupt/unreadable
+//! = empty history, never fatal — losing history must not break the
+//! operation being recorded. Callers with an `App` use
+//! [`record_in`]/[`list_in`] with `app.install_dir`; [`list`]/
+//! [`record`] resolve `$NYAMS_INSTALL_DIR`, else `~/.config/nyams`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,28 +12,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Ring capacity: newest 50 operations kept, older ones dropped.
 pub const MAX_JOBS: usize = 50;
 
-/// Detail is an error/summary string, not a log dump: cap it so one
-/// chatty failure cannot bloat `jobs.json` or the Activity page.
+/// Cap detail so one chatty failure cannot bloat `jobs.json`.
 const MAX_DETAIL_CHARS: usize = 2_000;
 const MAX_LABEL_CHARS: usize = 200;
 const MAX_WHEN_CHARS: usize = 64;
-/// Hard cap on `jobs.json` reads: 50 jobs x capped fields is ~120 KiB
-/// worst case, so 256 KiB is generous. A bloated/restored/hostile file
-/// is treated as empty history instead of being slurped + parsed in
-/// full on every dashboard poll.
+/// Read cap (~2x the ~120 KiB worst case): a bloated/hostile file
+/// is empty history, not slurped+parsed on every dashboard poll.
 const MAX_JOBS_FILE_BYTES: u64 = 256 * 1024;
 
-/// One recorded operation. `when` is a display string
-/// (`YYYY-MM-DD HH:MM UTC`) because that is all the dashboard renders;
-/// ordering comes from ring position / `id`, not from parsing it back.
+/// One recorded operation. `when` is display-only; ordering is ring
+/// position / `id`, never parsed back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub id: u64,
     pub label: String,
-    /// Caller vocabulary, e.g. `succeeded` / `failed` / `running`.
     pub status: String,
     pub when: String,
     pub detail: String,
@@ -60,9 +46,7 @@ impl Job {
 
     fn from_value(v: &serde_json::Value) -> Option<Job> {
         let obj = v.as_object()?;
-        // Cap every field on read too: a legacy/crafted file must not
-        // serve a multi-MB label/detail verbatim forever just because
-        // the write-side caps did not exist when it was written.
+        // Cap on read too: legacy/crafted files predate write caps.
         Some(Job {
             id: obj.get("id")?.as_u64()?,
             label: truncate_chars(obj.get("label")?.as_str()?, MAX_LABEL_CHARS),
@@ -76,11 +60,9 @@ impl Job {
     }
 }
 
-/// In-process fallback ring (oldest first) plus the install dir it
-/// belongs to, used when `jobs.json` cannot be read/written. Also the
-/// merge base for `record_in` so a failed persist does not lose
-/// earlier entries from this process. Dir-scoped so records never
-/// leak across installs in one process.
+/// In-process fallback ring + its install dir (dir-scoped so records
+/// never leak across installs); also `record_in`'s merge base so a
+/// failed persist loses no earlier entries.
 static MEMORY: Mutex<Option<(PathBuf, Vec<Job>)>> = Mutex::new(None);
 
 fn memory_for(install_dir: &Path) -> Vec<Job> {
@@ -107,9 +89,8 @@ fn jobs_path(install_dir: &Path) -> PathBuf {
     install_dir.join("jobs.json")
 }
 
-/// Read the persisted ring. Missing/corrupt/wrong-shape/oversize =
-/// empty vec. The read is byte-capped (`take(cap + 1)`): never slurp
-/// an unbounded file on the poll path.
+/// Read the persisted ring (byte-capped); missing/corrupt/oversize
+/// = empty. Never slurp an unbounded file on the poll path.
 fn read_disk(install_dir: &Path) -> Vec<Job> {
     let Ok(file) = std::fs::File::open(jobs_path(install_dir)) else {
         return Vec::new();
@@ -129,20 +110,16 @@ fn read_disk(install_dir: &Path) -> Vec<Job> {
     let Some(items) = value.as_array() else {
         return Vec::new();
     };
-    // Only the newest MAX_JOBS entries can survive the trim; do not
-    // clone/convert the rest of a long legacy array.
     let start = items.len().saturating_sub(MAX_JOBS);
     let mut jobs: Vec<Job> = items[start..].iter().filter_map(Job::from_value).collect();
     trim(&mut jobs);
     jobs
 }
 
-/// Atomic best-effort persist: write a temp file in the same dir, then
-/// rename over `jobs.json`, so a crash mid-write cannot truncate the
-/// history. The temp file is created `O_EXCL` (`create_new`) under a
-/// unique name at mode 0600 *before* any bytes land: a pre-planted
-/// symlink at a predictable tmp path is never followed/truncated, and
-/// there is no world-readable window (details can contain paths/errors).
+/// Atomic best-effort persist (same-dir temp + rename). Temp is
+/// `O_EXCL` under a unique name at 0600 before any bytes land: a
+/// pre-planted symlink is never followed, and there is no
+/// world-readable window (details can contain paths/errors).
 fn write_disk(install_dir: &Path, jobs: &[Job]) {
     if std::fs::create_dir_all(install_dir).is_err() {
         return;
@@ -180,7 +157,6 @@ fn write_disk(install_dir: &Path, jobs: &[Job]) {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        // Best-effort directory fsync so the rename itself is durable.
         #[cfg(unix)]
         if let Ok(dir) = std::fs::File::open(install_dir) {
             let _ = dir.sync_all();
@@ -205,8 +181,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// `YYYY-MM-DD HH:MM UTC` from the system clock, std-only
-/// (civil-from-days; no chrono for one timestamp).
+/// `YYYY-MM-DD HH:MM UTC`, std-only (no chrono for one timestamp).
 fn now_display() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -228,18 +203,13 @@ fn now_display() -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
 }
 
-/// Record one finished/started operation in `install_dir`'s ring.
-/// Best-effort and infallible by design: recording must never fail the
-/// operation it describes. Merges with whatever is on disk first, so a
-/// CLI process and the dashboard do not clobber each other's history
-/// (in-process writers are serialized by a lock; a simultaneous
-/// cross-process writer can still win last, acceptable for an
-/// activity feed, and the rename keeps the file itself uncorrupted).
+/// Record an operation in `install_dir`'s ring. Best-effort and
+/// infallible: recording must never fail the operation it describes.
+/// Merges with disk first so CLI and dashboard don't clobber each
+/// other (cross-process last-writer-wins is acceptable here).
 pub fn record_in(install_dir: &Path, label: &str, status: &str, detail: &str) {
-    // Serialize the whole read-modify-write in-process: parallel
-    // dashboard jobs / CLI threads must not lose each other's entries
-    // (or race the temp file). Cross-process writers can still race
-    // last-writer-wins; the rename keeps the file itself uncorrupted.
+    // Serialize read-modify-write in-process so parallel writers
+    // don't lose entries or race the temp file.
     static RECORD_LOCK: Mutex<()> = Mutex::new(());
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut jobs = read_disk(install_dir);
@@ -262,15 +232,12 @@ pub fn record_in(install_dir: &Path, label: &str, status: &str, detail: &str) {
     }
 }
 
-/// Record into the default install dir (`$NYAMS_INSTALL_DIR` or
-/// `~/.config/nyams`). Prefer [`record_in`] when an `App` is at hand.
 pub fn record(label: &str, status: &str, detail: &str) {
     record_in(&default_install_dir(), label, status, detail);
 }
 
-/// Newest-first jobs from `install_dir` as dashboard-ready JSON objects
-/// (`{id,label,status,when,detail}`). Disk wins when present (it sees
-/// other processes' records); the in-memory ring is the fallback.
+/// Newest-first jobs as JSON. Disk wins (sees other processes);
+/// in-memory ring is the fallback.
 pub fn list_in(install_dir: &Path) -> Vec<serde_json::Value> {
     let mut jobs = read_disk(install_dir);
     if jobs.is_empty() {
@@ -279,7 +246,6 @@ pub fn list_in(install_dir: &Path) -> Vec<serde_json::Value> {
     jobs.iter().rev().map(Job::to_value).collect()
 }
 
-/// Newest-first jobs from the default install dir. See [`list_in`].
 pub fn list() -> Vec<serde_json::Value> {
     list_in(&default_install_dir())
 }
@@ -314,7 +280,6 @@ mod tests {
     fn corrupt_file_is_empty_history_not_an_error() {
         let dir = temp_dir("corrupt");
         std::fs::write(jobs_path(&dir), "not json {{{").unwrap();
-        // Disk unreadable-as-history: falls back to memory, must not panic.
         let _ = list_in(&dir);
         record_in(&dir, "after corrupt", "failed", "boom");
         let jobs = read_disk(&dir);
@@ -334,11 +299,9 @@ mod tests {
     #[test]
     fn oversize_file_is_empty_and_legacy_fields_capped_on_read() {
         let dir = temp_dir("oversize");
-        // Valid JSON but over the byte cap: refused wholesale, no slurp.
         let big = format!("[{}]", " ".repeat((MAX_JOBS_FILE_BYTES + 10) as usize));
         std::fs::write(jobs_path(&dir), big).unwrap();
         assert!(read_disk(&dir).is_empty());
-        // Legacy uncapped fields are truncated on read, not served raw.
         let legacy = serde_json::json!([{
             "id": 7,
             "label": "l".repeat(5_000),

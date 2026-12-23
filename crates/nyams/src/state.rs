@@ -1,32 +1,14 @@
-//! `GET /api/state` payload for the Preact dashboard.
+//! `GET /api/state` payload for the dashboard.
 //!
-//! Shape is a superset of the demo object in `nyams-preact-ui/app.js`
-//! (lines 6-45): every demo key is emitted with the demo's name/type,
-//! plus the integration aliases (`label`/`cpu`/`mem` on services,
-//! `status` on doctor rows, `machine{...}`) so both consumers work.
-//!
-//! Contracts with sibling modules:
-//! - `crate::jobs::list_in(&app.install_dir) -> Vec<serde_json::Value>`, already shaped
-//!   `{id,label,status,when,detail}` (passed through untouched).
-//! - `crate::doctor_ops::outcomes(&App) -> Vec<nyams_doctor::doctor::Outcome>`.
-//!
-//! Engine failure is data, not a crash: `engineError` carries the
-//! message, local services report `state:"unknown"`, and the rest of
-//! the payload (config, jobs, doctor, disk) is still real.
-//! Healthy results are cached 5s behind one mutex held across the
-//! build, so concurrent polls single-flight instead of stampeding
-//! podman/doctor. A body with an engine error is NEVER served from
-//! cache to a later poll: it reprobes, so the fix queue clears on
-//! the first poll after podman recovers (reboot/migrate) instead of
-//! presenting a stale "Podman is not responding" as current.
-//! `generatedAt`/`checkedAt` (unix seconds, the probe time) +
-//! `cacheAgeMs`/`ageSeconds`/`cached` say how old a body is and
-//! whether it was served from cache. `?fresh=1` bypasses the 5s
-//! TTL (see `state_json_fresh`) but is rate-limited to one build
-//! per second, concurrent probes coalescing single-flight, so a
-//! hammering client cannot fan out podman/doctor probes. Long
-//! attention/doctor details are truncated in `detail`/
-//! `label` with the full text in `detailFull` for expand-on-click.
+//! Engine failure is data, not a crash: `engineError` carries the message,
+//! local services report `state:"unknown"`, the rest stays real. Healthy
+//! bodies cache 5s behind one mutex held across the build (single-flight,
+//! no podman/doctor stampede); an engine-error body is never served to a
+//! later poll, so recovery clears the fix queue on the next poll.
+//! `generatedAt`/`checkedAt` + `cacheAgeMs`/`ageSeconds`/`cached` label a
+//! body's age. `?fresh=1` bypasses the TTL but is rate-limited to one
+//! build/sec. Long details are capped in `detail`/`label`, full text in
+//! `detailFull`.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -40,12 +22,9 @@ use crate::App;
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Minimum interval between state builds a `?fresh=1` probe may
-/// force. Fresh bypasses `CACHE_TTL`, not this: a fresh probe
-/// inside the window is served the cached body (labelled
-/// `cached: true`), so sequential hammering is capped at one
-/// build/sec and concurrent probes coalesce on the cache lock
-/// instead of fanning out podman/doctor work.
+/// `?fresh=1` bypasses `CACHE_TTL`, not this: inside the window a fresh
+/// probe gets the cached body (labelled `cached: true`), capping forced
+/// builds at one/sec and coalescing concurrent probes on the lock.
 const FRESH_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Cached {
@@ -57,10 +36,8 @@ struct Cached {
 
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
-/// Stamp how old this body is, so a cached payload can never
-/// masquerade as a fresh probe. `generatedAt`/`checkedAt` are set
-/// at build (probe) time; `cacheAgeMs`/`ageSeconds`/`cached` are
-/// rewritten on every serve.
+/// Stamp a body's age so cached data never masquerades as a fresh probe.
+/// Age fields are rewritten on every serve.
 fn with_serve_stamp(body: &str, age: Duration, cached: bool) -> String {
     match serde_json::from_str::<Value>(body) {
         Ok(mut v) => {
@@ -73,12 +50,9 @@ fn with_serve_stamp(body: &str, age: Duration, cached: bool) -> String {
     }
 }
 
-/// May this call reuse the cached body? A body built while this
-/// call waited on the lock is fresher than the call, so it always
-/// coalesces (single-flight, fresh probes included). An
-/// engine-error body is never reused by a later poll, fresh or
-/// not. Otherwise fresh probes reuse only inside
-/// `FRESH_MIN_INTERVAL` (rate limit); normal polls reuse inside
+/// Reuse rules: built-while-waiting always coalesces (fresher than the
+/// call); engine-error bodies are never reused by a later poll; fresh
+/// probes reuse only inside `FRESH_MIN_INTERVAL`, normal polls inside
 /// `CACHE_TTL`.
 fn reuse_cached(
     fresh: bool,
@@ -95,23 +69,14 @@ fn reuse_cached(
     age < if fresh { FRESH_MIN_INTERVAL } else { CACHE_TTL }
 }
 
-/// Cached, single-flight state JSON (normal poll; see
-/// `state_json_fresh`).
 pub fn state_json(app: &App) -> String {
     state_json_fresh(app, false)
 }
 
-/// Cached, single-flight state JSON. The lock is held while building:
-/// waiters block, then reuse the body built while they waited
-/// (even an error body — it is fresher than their call). A later
-/// poll never reuses an engine-error body: it reprobes podman, so
-/// recovery (reboot, migrate, podman coming back) clears the fix
-/// queue on the next poll instead of after a TTL. Healthy bodies
-/// keep the 5s TTL, except `fresh` (the UI's `?fresh=1` probe)
-/// bypasses that TTL subject to `FRESH_MIN_INTERVAL`: at most one
-/// forced build per second, concurrent fresh probes coalescing
-/// onto the one build, and a rate-limited fresh probe honestly
-/// labelled `cached: true` with its age.
+/// Cached, single-flight state JSON: the lock is held while building, so
+/// waiters reuse the body built while they waited. A later poll never
+/// reuses an engine-error body. Healthy bodies keep the 5s TTL; `fresh`
+/// bypasses it subject to `FRESH_MIN_INTERVAL`, labelled honestly.
 pub fn state_json_fresh(app: &App, fresh: bool) -> String {
     let call_start = Instant::now();
     let key = format!("{}|{}", app.install_dir.display(), app.env_path.display());
@@ -135,33 +100,65 @@ pub fn state_json_fresh(app: &App, fresh: bool) -> String {
     with_serve_stamp(&body, Duration::ZERO, false)
 }
 
-// ---------------------------------------------------------------- catalog
 
 struct Svc {
     name: String,
     label: &'static str,
     description: &'static str,
-    /// Catalog web-UI port (local mode); None = background service.
     port: Option<u16>,
     enabled: bool,
     mode: Mode,
     external_url: String,
-    /// Per-service "wiring inputs present" (see `configured` below).
     configured: bool,
     /// Show even when disabled (core stack); extras only when on/present.
     core: bool,
+    primary: bool,
+    /// Effective LAN membership; None = no LAN bind to flip.
+    lan: Option<bool>,
+    /// In the enabled media set but dormant
+    /// (`MEDIA_SERVER_ENABLED=false`): remembered, not running.
+    dormant: bool,
 }
 
-fn catalog(app: &App, configured: bool) -> Vec<Svc> {
+/// Resolved enabled + LAN sets. On an invalid set both are empty and the
+/// caller surfaces the error — rows fall back to legacy booleans, never
+/// a crash or a silently invented set.
+fn resolved_sets(
+    app: &App,
+) -> (
+    Option<crate::stack::EnabledSet>,
+    std::collections::BTreeSet<String>,
+) {
+    match crate::stack::enabled_set(&app.cfg) {
+        Ok(set) => {
+            let lan = crate::stack::effective_lan_services(&app.cfg, &set)
+                .unwrap_or_else(|_| {
+                    crate::stack::parse_lan_services(&app.cfg.lan_services)
+                        .unwrap_or_default()
+                });
+            (Some(set), lan)
+        }
+        Err(_) => (None, std::collections::BTreeSet::new()),
+    }
+}
+
+fn catalog(
+    app: &App,
+    configured: bool,
+    present: &std::collections::BTreeSet<String>,
+) -> Vec<Svc> {
     let c = &app.cfg;
-    let (media_label, media_port, media_desc) = match c.media_service.as_str() {
-        "silo" => ("Silo", Some(8090), "Watch movies and shows"),
-        "plex" => ("Plex", Some(32400), "Watch movies and shows"),
-        _ => ("Jellyfin", Some(8096), "Watch movies and shows"),
+    let (set, lan) = resolved_sets(app);
+    let lan_of = |name: &str| -> Option<bool> {
+        crate::stack::LAN_OPT_IN_SERVICES
+            .contains(&name)
+            .then(|| lan.contains(name))
     };
-    // Local Arr/Prowlarr/Bazarr need their API key before reconcile can
-    // wire them; external ones need URL + key. Everything else just
-    // needs a saved config (local) or a URL (external).
+    let enabled_of = |name: &str, fallback: bool| -> bool {
+        set.as_ref().map(|s| s.contains(name)).unwrap_or(fallback)
+    };
+    // Local Arr/Prowlarr/Bazarr need their API key for reconcile wiring;
+    // external ones need URL + key.
     let keyed = |mode: Mode, url: &str, key: &str| match mode {
         Mode::Local => configured && !key.is_empty(),
         Mode::External => !url.is_empty() && !key.is_empty(),
@@ -170,62 +167,158 @@ fn catalog(app: &App, configured: bool) -> Vec<Svc> {
         Mode::Local => configured,
         Mode::External => !url.is_empty(),
     };
-    vec![
-        Svc { name: c.media_service.clone(), label: media_label, description: media_desc,
-              port: media_port, enabled: c.media_server_enabled, mode: c.media_server_mode,
-              external_url: c.media_server_external_url.clone(),
-              configured: plain(c.media_server_mode, &c.media_server_external_url), core: true },
-        Svc { name: "sonarr".into(), label: "Sonarr", description: "TV shows — search and organize",
-              port: Some(8989), enabled: c.sonarr_enabled, mode: c.sonarr_mode,
-              external_url: c.sonarr_external_url.clone(),
-              configured: keyed(c.sonarr_mode, &c.sonarr_external_url, &c.sonarr_external_api_key), core: true },
-        Svc { name: "radarr".into(), label: "Radarr", description: "Movies — search and organize",
-              port: Some(7878), enabled: c.radarr_enabled, mode: c.radarr_mode,
-              external_url: c.radarr_external_url.clone(),
-              configured: keyed(c.radarr_mode, &c.radarr_external_url, &c.radarr_external_api_key), core: true },
-        Svc { name: "lidarr".into(), label: "Lidarr", description: "Music — search and organize",
-              port: Some(8686), enabled: c.lidarr_enabled, mode: c.lidarr_mode,
-              external_url: c.lidarr_external_url.clone(),
-              configured: keyed(c.lidarr_mode, &c.lidarr_external_url, &c.lidarr_external_api_key), core: true },
-        Svc { name: "prowlarr".into(), label: "Prowlarr", description: "Indexer manager for Sonarr/Radarr",
-              port: Some(9696), enabled: c.prowlarr_enabled, mode: c.prowlarr_mode,
-              external_url: c.external_prowlarr_url.clone(),
-              configured: keyed(c.prowlarr_mode, &c.external_prowlarr_url, &c.external_prowlarr_api_key), core: true },
-        Svc { name: "qbittorrent".into(), label: "qBittorrent", description: "Torrent download client",
-              port: Some(8081), enabled: c.qbittorrent_enabled, mode: c.qbittorrent_mode,
-              external_url: c.qbittorrent_external_url.clone(),
-              configured: plain(c.qbittorrent_mode, &c.qbittorrent_external_url), core: true },
-        Svc { name: "sabnzbd".into(), label: "SABnzbd", description: "Usenet download client",
-              port: Some(8080), enabled: c.sabnzbd_enabled, mode: c.sabnzbd_mode,
-              external_url: c.sabnzbd_external_url.clone(),
-              configured: keyed(c.sabnzbd_mode, &c.sabnzbd_external_url, &c.sabnzbd_api_key), core: false },
-        Svc { name: "bazarr".into(), label: "Bazarr", description: "Subtitles for Sonarr/Radarr",
-              port: Some(6767), enabled: c.bazarr_enabled, mode: c.bazarr_mode,
-              external_url: c.bazarr_external_url.clone(),
-              configured: keyed(c.bazarr_mode, &c.bazarr_external_url, &c.bazarr_external_api_key), core: true },
-        Svc { name: "seerr".into(), label: "Seerr", description: "Request movies and shows",
-              port: Some(5055), enabled: c.seerr_enabled, mode: Mode::Local,
-              external_url: String::new(), configured, core: true },
-        Svc { name: "flaresolverr".into(), label: "FlareSolverr", description: "Cloudflare challenge solver for indexers",
-              port: Some(8191), enabled: c.flaresolverr_enabled, mode: c.flaresolverr_mode,
-              external_url: c.flaresolverr_external_url.clone(),
-              configured: plain(c.flaresolverr_mode, &c.flaresolverr_external_url), core: true },
-        Svc { name: "unpackerr".into(), label: "Unpackerr", description: "Extracts completed downloads for Sonarr/Radarr",
-              port: None, enabled: c.unpackerr_enabled, mode: Mode::Local,
-              external_url: String::new(), configured, core: false },
-        Svc { name: "recyclarr".into(), label: "Recyclarr", description: "Syncs TRaSH quality profiles",
-              port: None, enabled: c.recyclarr_enabled, mode: Mode::Local,
-              external_url: String::new(), configured, core: false },
-        Svc { name: "watchtower".into(), label: "Watchtower", description: "Legacy auto-updater holding the Podman socket",
-              port: None, enabled: c.watchtower_enabled, mode: Mode::Local,
-              external_url: String::new(), configured, core: false },
-        Svc { name: "gluetun".into(), label: "Gluetun", description: "VPN gateway for the download client",
-              port: None, enabled: c.use_vpn, mode: Mode::Local,
-              external_url: String::new(), configured, core: false },
-    ]
+    let mut rows: Vec<Svc> = Vec::new();
+    // Every enabled media server gets a row (secondaries too), plus a
+    // disabled server whose container is still present, plus — when none
+    // is enabled — the legacy selection as the one disabled core row.
+    let media_label = |name: &str| -> (&'static str, &'static str) {
+        match name {
+            "ferrofin" => ("Ferrofin", "Watch movies and shows (Rust Jellyfin)"),
+            "emby" => ("Emby", "Watch movies and shows"),
+            "silo" => ("Silo", "Watch movies and shows"),
+            "plex" => ("Plex", "Watch movies and shows"),
+            _ => ("Jellyfin", "Watch movies and shows"),
+        }
+    };
+    let enabled_media: Vec<&'static str> = set
+        .as_ref()
+        .map(|s| s.media_servers())
+        .unwrap_or_default();
+    let mut media_rows: Vec<&'static str> = crate::stack::MEDIA_SERVERS
+        .iter()
+        .copied()
+        .filter(|name| enabled_media.contains(name) || present.contains(*name))
+        .collect();
+    if media_rows.is_empty() {
+        let fallback = set
+            .as_ref()
+            .and_then(|s| s.declared_primary.as_deref())
+            .unwrap_or(c.media_service.as_str());
+        if let Some(name) = crate::stack::MEDIA_SERVERS
+            .iter()
+            .find(|name| **name == fallback)
+        {
+            media_rows.push(name);
+        }
+    }
+    for name in media_rows {
+        let (label, description) = media_label(name);
+        let enabled = enabled_media.contains(&name);
+        let primary = set
+            .as_ref()
+            .is_some_and(|s| s.primary_media.as_deref() == Some(name));
+        let external = set
+            .as_ref()
+            .is_some_and(|s| s.external_primary(c) == Some(name));
+        let mode = if external { Mode::External } else { Mode::Local };
+        let port = if external {
+            url_port(&c.media_server_external_url)
+        } else {
+            set.as_ref()
+                .and_then(|s| crate::stack::media_host_port(c, s, name))
+        };
+        rows.push(Svc {
+            name: name.to_string(),
+            label,
+            description,
+            port,
+            enabled,
+            mode,
+            external_url: if external {
+                c.media_server_external_url.clone()
+            } else {
+                String::new()
+            },
+            configured: plain(
+                mode,
+                if external {
+                    &c.media_server_external_url
+                } else {
+                    ""
+                },
+            ),
+            core: true,
+            primary,
+            lan: lan_of(name),
+            dormant: enabled && !c.media_server_enabled,
+        });
+    }
+    let mut push = |svc: Svc| rows.push(svc);
+    push(Svc { name: "sonarr".into(), label: "Sonarr", description: "TV shows — search and organize",
+          port: Some(8989), enabled: enabled_of("sonarr", c.sonarr_enabled), mode: c.sonarr_mode,
+          external_url: c.sonarr_external_url.clone(),
+          configured: keyed(c.sonarr_mode, &c.sonarr_external_url, &c.sonarr_external_api_key), core: true,
+          primary: false, lan: lan_of("sonarr"), dormant: false });
+    push(Svc { name: "radarr".into(), label: "Radarr", description: "Movies — search and organize",
+          port: Some(7878), enabled: enabled_of("radarr", c.radarr_enabled), mode: c.radarr_mode,
+          external_url: c.radarr_external_url.clone(),
+          configured: keyed(c.radarr_mode, &c.radarr_external_url, &c.radarr_external_api_key), core: true,
+          primary: false, lan: lan_of("radarr"), dormant: false });
+    push(Svc { name: "lidarr".into(), label: "Lidarr", description: "Music — search and organize",
+          port: Some(8686), enabled: enabled_of("lidarr", c.lidarr_enabled), mode: c.lidarr_mode,
+          external_url: c.lidarr_external_url.clone(),
+          configured: keyed(c.lidarr_mode, &c.lidarr_external_url, &c.lidarr_external_api_key), core: true,
+          primary: false, lan: lan_of("lidarr"), dormant: false });
+    push(Svc { name: "prowlarr".into(), label: "Prowlarr", description: "Indexer manager for Sonarr/Radarr",
+          port: Some(9696), enabled: enabled_of("prowlarr", c.prowlarr_enabled), mode: c.prowlarr_mode,
+          external_url: c.external_prowlarr_url.clone(),
+          configured: keyed(c.prowlarr_mode, &c.external_prowlarr_url, &c.external_prowlarr_api_key), core: true,
+          primary: false, lan: lan_of("prowlarr"), dormant: false });
+    push(Svc { name: "qbittorrent".into(), label: "qBittorrent", description: "Torrent download client",
+          port: Some(8081), enabled: enabled_of("qbittorrent", c.qbittorrent_enabled), mode: c.qbittorrent_mode,
+          external_url: c.qbittorrent_external_url.clone(),
+          configured: plain(c.qbittorrent_mode, &c.qbittorrent_external_url), core: true,
+          primary: false, lan: lan_of("qbittorrent"), dormant: false });
+    push(Svc { name: "sabnzbd".into(), label: "SABnzbd", description: "Usenet download client",
+          port: Some(8080), enabled: enabled_of("sabnzbd", c.sabnzbd_enabled), mode: c.sabnzbd_mode,
+          external_url: c.sabnzbd_external_url.clone(),
+          configured: keyed(c.sabnzbd_mode, &c.sabnzbd_external_url, &c.sabnzbd_api_key), core: false,
+          primary: false, lan: lan_of("sabnzbd"), dormant: false });
+    push(Svc { name: "bazarr".into(), label: "Bazarr", description: "Subtitles for Sonarr/Radarr",
+          port: Some(6767), enabled: enabled_of("bazarr", c.bazarr_enabled), mode: c.bazarr_mode,
+          external_url: c.bazarr_external_url.clone(),
+          configured: keyed(c.bazarr_mode, &c.bazarr_external_url, &c.bazarr_external_api_key), core: true,
+          primary: false, lan: lan_of("bazarr"), dormant: false });
+    push(Svc { name: "seerr".into(), label: "Seerr", description: "Request movies and shows",
+          port: Some(5055), enabled: enabled_of("seerr", c.seerr_enabled), mode: Mode::Local,
+          external_url: String::new(), configured, core: true,
+          primary: false, lan: lan_of("seerr"), dormant: false });
+    push(Svc { name: "flaresolverr".into(), label: "FlareSolverr", description: "Cloudflare challenge solver for indexers",
+          port: Some(8191), enabled: enabled_of("flaresolverr", c.flaresolverr_enabled), mode: c.flaresolverr_mode,
+          external_url: c.flaresolverr_external_url.clone(),
+          configured: plain(c.flaresolverr_mode, &c.flaresolverr_external_url), core: true,
+          primary: false, lan: lan_of("flaresolverr"), dormant: false });
+    push(Svc { name: "holyarrs".into(), label: "HolyArrs", description: "All-in-one Arr replacement (~150 MB RAM)",
+          port: Some(c.holyarrs_port.unwrap_or(6262)), enabled: enabled_of("holyarrs", c.holyarrs_enabled), mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: c.primary_arr_stack == "holyarrs", lan: lan_of("holyarrs"), dormant: false });
+    push(Svc { name: "unarr".into(), label: "Unarr", description: "Light Arr clones, keep Bazarr/Seerr (~110 MB RAM)",
+          port: Some(18989), enabled: enabled_of("unarr", c.unarr_enabled), mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: c.primary_arr_stack == "unarr", lan: lan_of("unarr"), dormant: false });
+    push(Svc { name: "scryer".into(), label: "Scryer", description: "Anime-first Arr alternative, music stays Lidarr (~200 MB RAM)",
+          port: Some(c.scryer_port.unwrap_or(8181)), enabled: enabled_of("scryer", c.scryer_enabled), mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: c.primary_arr_stack == "scryer", lan: lan_of("scryer"), dormant: false });
+    push(Svc { name: "unpackerr".into(), label: "Unpackerr", description: "Extracts completed downloads for Sonarr/Radarr",
+          port: None, enabled: enabled_of("unpackerr", c.unpackerr_enabled), mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: false, lan: None, dormant: false });
+    push(Svc { name: "recyclarr".into(), label: "Recyclarr", description: "Syncs TRaSH quality profiles",
+          port: None, enabled: enabled_of("recyclarr", c.recyclarr_enabled), mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: false, lan: None, dormant: false });
+    push(Svc { name: "watchtower".into(), label: "Watchtower", description: "Legacy auto-updater holding the Podman socket",
+          port: None, enabled: c.watchtower_enabled, mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: false, lan: None, dormant: false });
+    push(Svc { name: "gluetun".into(), label: "Gluetun", description: "VPN gateway for the download client",
+          port: None, enabled: c.use_vpn, mode: Mode::Local,
+          external_url: String::new(), configured, core: false,
+          primary: false, lan: None, dormant: false });
+    rows
 }
 
-// ---------------------------------------------------------------- helpers
 
 fn round(v: f64, places: i32) -> Option<f64> {
     if !v.is_finite() {
@@ -257,8 +350,8 @@ fn stats_for<'a>(
     })
 }
 
-/// Actual published host port for the catalog port, else catalog port.
-/// qBittorrent's 6881 peer port is never the web UI.
+/// Actual published host port, else catalog port. qBittorrent's 6881 peer
+/// port is never the web UI.
 fn published_port(container: Option<&ContainerStatus>, catalog: Option<u16>) -> Option<u16> {
     if let Some(c) = container {
         if let Some(p) = c.ports.iter().find(|p| {
@@ -281,10 +374,8 @@ fn url_port(url: &str) -> Option<u16> {
     authority.rsplit_once(':')?.1.parse().ok()
 }
 
-/// Fix-queue rows must not dump a multi-line podman error into the
-/// card (the stale-screenshot wall of text): `detail` is capped,
-/// the full text rides in `detailFull` with `expandable: true` for
-/// a details/expand affordance. Char-boundary safe.
+/// Cap `detail` so a multi-line podman error cannot wall the card; full
+/// text in `detailFull` with `expandable: true`. Char-boundary safe.
 const DETAIL_MAX_CHARS: usize = 240;
 
 fn truncate_detail(detail: &str) -> (String, bool) {
@@ -324,8 +415,8 @@ struct Disk {
     total_bytes: Option<u64>,
 }
 
-/// `df -kP <path>` with doctor's hard timeout; media dir first,
-/// install dir as fallback so a missing media mount still reports.
+/// `df -kP` with a hard timeout; install dir fallback so a missing media
+/// mount still reports.
 fn disk(app: &App) -> Disk {
     for path in [&app.cfg.media_directory, &app.install_dir] {
         let p = path.display().to_string();
@@ -355,8 +446,7 @@ fn disk(app: &App) -> Disk {
     }
 }
 
-/// Legacy wiring hints: stale Prowlarr URL overrides in .env (pasta /
-/// host-loopback era) and host-mapping leftovers in the compose file.
+/// Stale host-loopback wiring leftovers in .env / the compose file.
 fn stale_mapping_hints(app: &App) -> Vec<String> {
     let mut hints = Vec::new();
     for (key, url) in [
@@ -387,17 +477,13 @@ fn stale_mapping_hints(app: &App) -> Vec<String> {
     hints
 }
 
-// ---------------------------------------------------------------- build
 
 static DOCTOR_CACHE: Mutex<Option<(String, Instant, Vec<nyams_doctor::doctor::Outcome>)>> =
     Mutex::new(None);
 
-/// Doctor outcomes, cached — but never across an engine-state
-/// transition: the key carries the current engine verdict, so the
-/// first poll after podman recovers (or breaks) re-runs doctor
-/// instead of serving the pre-reboot FAIL rows for up to a minute.
-/// Outcomes containing a FAIL also cache for only 10s (a fix in
-/// progress should clear promptly); all-pass/warn keeps 60s.
+/// Doctor outcomes cached per engine verdict: the first poll after podman
+/// recovers (or breaks) re-runs doctor instead of serving stale rows.
+/// FAIL outcomes cache 10s (fixes clear promptly); pass/warn keeps 60s.
 fn doctor_outcomes_cached(
     app: &App,
     engine_error: bool,
@@ -426,13 +512,11 @@ fn doctor_outcomes_cached(
     outcomes
 }
 
-/// (body, engine_error) — the flag drives state-cache invalidation.
 fn build(app: &App) -> (String, bool) {
     let cfg = &app.cfg;
     let configured = app.env_path.exists();
     let media = cfg.media_directory.display().to_string();
 
-    // Real podman data; failure becomes engineError, never a crash.
     let (containers, engine_error, pause_process_failure) = match app.podman.list_containers() {
         Ok(cs) => (cs, None, false),
         Err(e) => {
@@ -446,12 +530,9 @@ fn build(app: &App) -> (String, bool) {
             (Vec::new(), Some(msg), pause)
         }
     };
-    // Stats degrade to null cpu/mem on failure — per-service AND
-    // aggregate: a failed ps/stats must read "unknown" (null),
-    // never 0% / 0 bytes, which looks like an idle healthy stack.
-    // List already proved (or disproved) the engine, so a stats
-    // failure doesn't mask it with a second error; it only voids
-    // the numbers (`stats_known`).
+    // Stats failure degrades to null, never 0% / 0 bytes — that reads as
+    // an idle healthy stack. It does not mask the engine verdict ps
+    // already proved; it only voids the numbers.
     let (stats, stats_known): (Vec<ContainerStats>, bool) = if engine_error.is_none() {
         match app.podman.stats() {
             Ok(s) => (s, true),
@@ -461,8 +542,8 @@ fn build(app: &App) -> (String, bool) {
         (Vec::new(), false)
     };
 
-    // Host-network detection needs inspect (ps JSON has no network
-    // mode); probe running containers in parallel, ignore failures.
+    // Host-network detection needs inspect (ps has no network mode);
+    // probe in parallel, ignore failures.
     let host_net: Vec<String> = if engine_error.is_none() {
         let running: Vec<&ContainerStatus> =
             containers.iter().filter(|c| c.state.is_running()).collect();
@@ -487,11 +568,14 @@ fn build(app: &App) -> (String, bool) {
     let disk = disk(app);
     let host_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
 
-    // ---- services
     let mut services: Vec<Value> = Vec::new();
     let (mut n_running, mut n_stopped, mut n_external, mut n_disabled) = (0, 0, 0, 0);
     let (mut cpu_sum, mut mem_sum) = (0.0f64, 0u64);
-    for svc in catalog(app, configured) {
+    let present: std::collections::BTreeSet<String> = containers
+        .iter()
+        .map(|c| c.service_or_name().to_string())
+        .collect();
+    for svc in catalog(app, configured, &present) {
         let container = container_for(&containers, &svc.name);
         if !svc.core && !svc.enabled && container.is_none() {
             continue; // extras appear only when enabled or actually present
@@ -506,6 +590,13 @@ fn build(app: &App) -> (String, bool) {
         } else if external {
             n_external += 1;
             "external"
+        } else if svc.dormant {
+            // Set remembered, global toggle off: stopped by design.
+            n_disabled += 1;
+            match container {
+                Some(c) if c.state.is_running() => "running",
+                _ => "stopped",
+            }
         } else if engine_error.is_some() {
             "unknown"
         } else {
@@ -551,7 +642,7 @@ fn build(app: &App) -> (String, bool) {
         } else {
             published_port(container, svc.port)
         };
-        let url: Option<String> = if !svc.enabled {
+        let url: Option<String> = if !svc.enabled || svc.dormant {
             None
         } else if external {
             (!svc.external_url.is_empty()).then(|| svc.external_url.clone())
@@ -569,6 +660,8 @@ fn build(app: &App) -> (String, bool) {
             "status": container.map(|c| c.status.clone()),
             "mode": svc.mode.as_str(),
             "enabled": svc.enabled,
+            "primary": svc.primary,
+            "lan": svc.lan,
             "configured": svc.configured,
             "port": port,
             "cpu": cpu,
@@ -579,17 +672,12 @@ fn build(app: &App) -> (String, bool) {
         }));
     }
 
-    // ---- attention
     let mut attn: Vec<Value> = Vec::new();
     if let Some(err) = &engine_error {
         if pause_process_failure {
-            // Structured action for the UI button: kind + typed
-            // confirm + accurate consequences. The button must
-            // confirm with the user before POSTing
-            // {kind:"podman-migrate", confirm:"migrate"}; the
-            // backend re-checks both the confirm and the failure
-            // class, single-flight, behind auth/CSRF like every
-            // other action. Never auto-run, never reboot.
+            // Structured action: the button must confirm before POSTing;
+            // the backend re-checks confirm + failure class, single-flight,
+            // behind auth/CSRF. Never auto-run, never reboot.
             let mut item = attention(
                 "bad",
                 "Podman pause process is broken".into(),
@@ -645,9 +733,11 @@ fn build(app: &App) -> (String, bool) {
         ));
     } else {
         // Bridge containers publishing on 0.0.0.0 (qBit peer port excluded).
+        let deliberate = resolved_sets(app).1;
         let lan: Vec<String> = containers
             .iter()
             .filter(|c| c.state.is_running())
+            .filter(|c| !deliberate.contains(c.service_or_name()))
             .filter(|c| {
                 c.ports.iter().any(|p| {
                     p.host_port.is_some_and(|h| h != 6881)
@@ -661,7 +751,7 @@ fn build(app: &App) -> (String, bool) {
                 "warn",
                 "Ports exposed on the LAN".into(),
                 format!("{} publish web ports beyond loopback.", lan.join(", ")),
-                "Re-save configuration",
+                "Edit LAN access in Settings",
             ));
         }
     }
@@ -685,12 +775,39 @@ fn build(app: &App) -> (String, bool) {
         ));
     }
 
-    // ---- doctor + jobs
-    // Doctor probes every API + podman; running it on every 10s
-    // dashboard poll is wasteful and churns allocations in the
-    // long-lived dashboard process. Cached per install + engine
-    // state (see doctor_outcomes_cached); `nyams doctor` CLI
-    // always runs fresh.
+    // Invalid set, primary substitution, or pending legacy migration is
+    // named in the fix queue, not only in Settings.
+    match crate::stack::enabled_set(cfg) {
+        Ok(set) => {
+            for warning in &set.warnings {
+                attn.push(attention(
+                    "warn",
+                    "Enabled set needs attention".into(),
+                    warning.clone(),
+                    "Edit configuration",
+                ));
+            }
+            if set.legacy_enabled_services_present {
+                attn.push(attention(
+                    "warn",
+                    "Legacy ENABLED_SERVICES will be migrated".into(),
+                    "The next start/save folds ENABLED_SERVICES into                      MEDIA_SERVERS_ENABLED / PRIMARY_MEDIA_SERVER /                      *_ENABLED and removes the legacy key."
+                        .into(),
+                    "Start the stack",
+                ));
+            }
+        }
+        Err(e) => attn.push(attention(
+            "bad",
+            "Enabled set is invalid".into(),
+            e,
+            "Fix ~/.config/nyams/.env",
+        )),
+    }
+
+        // Doctor probes every API + podman; cache it (see
+        // doctor_outcomes_cached) instead of running per dashboard poll.
+        // The CLI always runs fresh.
     let doctor: Vec<Value> = doctor_outcomes_cached(
         app,
         engine_error.is_some(),
@@ -704,8 +821,7 @@ fn build(app: &App) -> (String, bool) {
             Status::Fail => ("fail", "bad"),
             Status::Skip => ("skip", "skip"),
         };
-        // Preact renders `label` as the row text: cap it like the
-        // fix queue, full text in detail/detailFull for expand.
+        // Preact renders `label` as row text: cap it, full text expandable.
         let (label, truncated) = truncate_detail(&o.detail);
         let mut row = json!({
             "id": o.id,
@@ -723,15 +839,12 @@ fn build(app: &App) -> (String, bool) {
         row
     })
     .collect();
-    // This install's ring, not the default dir's: records go through
-    // record_in(app.install_dir), so reading list() showed empty/stale
+    // This install's ring: reading the default dir's showed empty/stale
     // Activity for any non-default install.
     let jobs = crate::jobs::list_in(&app.install_dir);
 
-    // ---- machine / resources (podman cpu% is per-core: divide by host)
-    // Unknown (null), not 0, when podman ps/stats failed: 0% CPU /
-    // 0 RAM on a broken engine reads as a healthy idle stack.
-    // Host facts (cpu count, host RAM, disk) stay real.
+    // podman cpu% is per-core: divide by host. Unknown (null), not 0, when
+    // ps/stats failed; host facts stay real.
     let cpu_percent = stats_known.then(|| round(cpu_sum / host_cpus, 1)).flatten();
     let cpu_cores = stats_known.then(|| round(cpu_sum / 100.0, 2)).flatten();
     let mem_used: Option<u64> = stats_known.then_some(mem_sum);
@@ -742,6 +855,7 @@ fn build(app: &App) -> (String, bool) {
             .and_then(|h| round(used as f64 / h as f64 * 100.0, 1))
     });
 
+    let (resolved_set, resolved_lan) = resolved_sets(app);
     let has_engine_error = engine_error.is_some();
     let generated_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -750,19 +864,16 @@ fn build(app: &App) -> (String, bool) {
     let body = json!({
         "demo": false,
         "configured": configured,
-        // When this body was probed (unix seconds) + cacheAgeMs /
-        // ageSeconds / cached stamped at serve time: stale data is
-        // labelled, never presented as current. `checkedAt` is the
-        // same probe instant as `generatedAt` (UI-facing alias).
+        // Probe time + serve-time age stamp: stale data is labelled, never
+        // presented as current.
         "generatedAt": generated_at,
         "checkedAt": generated_at,
         "cached": false,
         "ageSeconds": 0.0,
         "cacheAgeMs": 0,
         "engineError": engine_error,
-        // Machine-readable failure class + recovery offer for the
-        // UI: "pause-process" is the only kind with a button, and
-        // it still requires the typed confirm in the POST.
+        // Failure class + recovery offer; the one button kind still
+        // requires the typed confirm in the POST.
         "engineErrorKind": if pause_process_failure {
             json!("pause-process")
         } else if engine_error.is_some() {
@@ -783,6 +894,11 @@ fn build(app: &App) -> (String, bool) {
         },
         "version": env!("CARGO_PKG_VERSION"),
         "mediaDirectory": media.clone(),
+        "primaryMediaServer": resolved_set.as_ref()
+            .and_then(|s| s.primary_media.clone()),
+        "mediaServersEnabled": resolved_set.as_ref()
+            .map(|s| s.media_servers()).unwrap_or_default(),
+        "lanServices": resolved_lan.into_iter().collect::<Vec<_>>(),
         "summary": {
             "total": services.len(),
             "running": n_running,
@@ -827,13 +943,11 @@ mod tests {
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-    /// Tests calling `state_json*` share the global one-slot cache;
-    /// serialize them so parallel tests with different install keys
+    /// Tests share the global one-slot cache; serialize so parallel tests
     /// cannot evict each other's entry mid-assertion.
     static STATE_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// App whose podman is a fake script; `ps_body`/`stats_body` are
-    /// sh fragments. Logs every argv to calls.log.
+    /// App with a fake podman script; logs every argv to calls.log.
     fn fake_app(tag: &str, ps_body: &str, stats_body: &str) -> (App, PathBuf) {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
@@ -871,7 +985,6 @@ mod tests {
 
     #[test]
     fn pause_process_state_offers_confirmed_recovery_and_null_stats() {
-        // Exact user fixture: podman ps exit 125, conmon.pid gone.
         let (app, dir) = fake_app(
             "pause",
             &format!(
@@ -899,7 +1012,6 @@ mod tests {
         assert_eq!(attn["action"], json!("podman-migrate"));
         assert_eq!(attn["confirm"], json!("migrate"));
         assert_eq!(attn["fix"], json!("Repair Podman"));
-        // Long error truncated in the card, full text expandable.
         assert!(attn["detail"].as_str().unwrap().chars().count() <= DETAIL_MAX_CHARS + 1);
         assert_eq!(attn["expandable"], json!(true));
         assert!(attn["detailFull"]
@@ -907,14 +1019,12 @@ mod tests {
             .unwrap()
             .contains("ALL of your rootless containers"));
         assert!(state["generatedAt"].as_u64().unwrap() > 0);
-        // Unknown, never 0: aggregate + machine + per-service.
         assert_eq!(state["resources"]["cpuPercent"], Value::Null);
         assert_eq!(state["resources"]["cpuCores"], Value::Null);
         assert_eq!(state["resources"]["memoryBytes"], Value::Null);
         assert_eq!(state["machine"]["cpu"]["percent"], Value::Null);
         assert_eq!(state["machine"]["ram"]["usedBytes"], Value::Null);
         assert_eq!(state["machine"]["ram"]["percent"], Value::Null);
-        // Host facts stay real.
         assert!(state["resources"]["hostCpuCount"].as_u64().unwrap() >= 1);
         for svc in state["services"].as_array().unwrap() {
             if svc["enabled"] == json!(true) && svc["mode"] == json!("local") {
@@ -923,7 +1033,7 @@ mod tests {
                 assert_eq!(svc["memoryBytes"], Value::Null, "{svc}");
             }
         }
-        // Detection only: state never runs migrate/reboot/stats.
+        // Detection only: state never runs migrate/reboot.
         let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         assert!(!calls.contains("system migrate"), "{calls}");
         assert!(!calls.contains("reboot"), "{calls}");
@@ -952,10 +1062,9 @@ mod tests {
         let _serial = STATE_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Regression (user, after reboot): doctor 0 FAIL but the
-        // dashboard fix queue still showed the cached "Podman is
-        // not responding" pause-process error as current. An
-        // engine-error body must never be served to a later poll.
+        // Regression: doctor 0 FAIL but the fix queue still showed the
+        // cached engine error as current. Error bodies are never reused
+        // by a later poll.
         let (app, dir) = fake_app(
             "stale-clear",
             &format!(
@@ -976,8 +1085,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|o| o["id"] == json!("podman.pause") && o["status"] == json!("fail")));
-        // Podman recovers (reboot/migrate): next poll, well inside
-        // every TTL, must reprobe and clear queue + doctor row.
+        // Recovery inside every TTL must reprobe and clear the queue.
         std::fs::write(dir.join("recovered"), "1").unwrap();
         let after: Value = serde_json::from_str(&state_json(&app)).unwrap();
         assert_eq!(after["engineError"], Value::Null, "{after}");
@@ -1005,18 +1113,12 @@ mod tests {
     #[test]
     fn reuse_cached_matrix() {
         let s = Duration::from_secs;
-        // Normal poll: 5s TTL.
         assert!(reuse_cached(false, false, s(2), false));
         assert!(!reuse_cached(false, false, s(6), false));
-        // Fresh probe bypasses the TTL past the rate-limit window…
         assert!(!reuse_cached(true, false, s(2), false));
-        // …but inside it, fresh is coalesced onto the cached body.
         assert!(reuse_cached(true, false, Duration::from_millis(500), false));
-        // Engine-error bodies are never reused by a later poll.
         assert!(!reuse_cached(false, true, Duration::ZERO, false));
         assert!(!reuse_cached(true, true, Duration::ZERO, false));
-        // Built while waiting always coalesces (single-flight),
-        // even an error body fresher than the call.
         assert!(reuse_cached(true, true, s(60), true));
         assert!(reuse_cached(false, false, s(60), true));
     }
@@ -1027,9 +1129,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (app, dir) = fake_app("fresh", "echo '[]'", "echo '[]'");
-        // Count builds via `stats`: only the state build calls it
-        // (doctor probes `ps`, and its cache may be evicted by a
-        // parallel test, which would skew a `ps` count).
+        // Count builds via `stats` (only the state build calls it; a `ps`
+        // count would be skewed by doctor's cache).
         let builds_so_far = |dir: &PathBuf| {
             std::fs::read_to_string(dir.join("calls.log"))
                 .unwrap_or_default()
@@ -1038,7 +1139,6 @@ mod tests {
                 .count()
         };
 
-        // First poll builds: not cached, checkedAt == generatedAt.
         let first: Value = serde_json::from_str(&state_json(&app)).unwrap();
         assert_eq!(first["cached"], json!(false));
         assert_eq!(first["checkedAt"], first["generatedAt"]);
@@ -1048,7 +1148,6 @@ mod tests {
         let builds = builds_so_far(&dir);
         assert_eq!(builds, 1);
 
-        // Normal poll inside the 5s TTL: cached, same probe time.
         let polled: Value = serde_json::from_str(&state_json(&app)).unwrap();
         assert_eq!(polled["cached"], json!(true));
         assert_eq!(polled["generatedAt"], first["generatedAt"]);
@@ -1056,15 +1155,13 @@ mod tests {
         assert!(polled["ageSeconds"].as_f64().unwrap() >= 0.0);
         assert_eq!(builds_so_far(&dir), builds);
 
-        // Fresh probe inside the min interval: rate-limited onto
-        // the cached body, honestly labelled, no new probe fan-out.
+        // Fresh inside the min interval: rate-limited, labelled cached.
         let limited: Value = serde_json::from_str(&state_json_fresh(&app, true)).unwrap();
         assert_eq!(limited["cached"], json!(true));
         assert_eq!(limited["generatedAt"], first["generatedAt"]);
         assert_eq!(builds_so_far(&dir), builds);
 
-        // Past the min interval (still well inside the 5s TTL) a
-        // fresh probe reprobes exactly once and restamps.
+        // Past the min interval, fresh reprobes exactly once.
         std::thread::sleep(FRESH_MIN_INTERVAL + Duration::from_millis(50));
         let probed: Value = serde_json::from_str(&state_json_fresh(&app, true)).unwrap();
         assert_eq!(probed["cached"], json!(false), "{probed}");
@@ -1078,12 +1175,123 @@ mod tests {
 
     #[test]
     fn healthy_empty_stack_stats_are_real_zero() {
-        // Podman answering with no containers: 0 is the truth and
-        // must not be nulled by the failure handling above.
+        // No containers: 0 is the truth, must not be nulled.
         let (app, _dir) = fake_app("healthy", "echo '[]'", "echo '[]'");
         let state: Value = serde_json::from_str(&build(&app).0).unwrap();
         assert_eq!(state["resources"]["cpuPercent"], json!(0.0));
         assert_eq!(state["resources"]["memoryBytes"], json!(0));
         assert_eq!(state["machine"]["ram"]["usedBytes"], json!(0));
+    }
+
+    #[test]
+    fn state_rows_primary_lan_secondary_and_external_primary() {
+        let (mut app, _dir) = fake_app("rows", "echo '[]'", "echo '[]'");
+        app.cfg
+            .set_media_servers(
+                vec![
+                    nyams_config::MediaServer::Jellyfin,
+                    nyams_config::MediaServer::Plex,
+                ],
+                Some(nyams_config::MediaServer::Plex),
+            )
+            .unwrap();
+        app.cfg.seerr_enabled = true;
+        app.cfg.unpackerr_enabled = true;
+        app.cfg.recyclarr_enabled = true;
+        app.cfg.lan_services = "jellyfin,seerr".into();
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        let row = |name: &str| {
+            state["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == json!(name))
+                .cloned()
+                .unwrap_or_else(|| panic!("no {name} row in {}", state["services"]))
+        };
+        assert_eq!(row("jellyfin")["enabled"], json!(true));
+        assert_eq!(row("jellyfin")["primary"], json!(false));
+        assert_eq!(row("jellyfin")["lan"], json!(true));
+        assert_eq!(row("plex")["primary"], json!(true));
+        assert_eq!(row("plex")["lan"], json!(false));
+        assert_eq!(row("seerr")["lan"], json!(true));
+        assert_eq!(row("sonarr")["lan"], json!(false));
+        assert_eq!(row("unpackerr")["lan"], Value::Null);
+        assert_eq!(state["primaryMediaServer"], json!("plex"));
+        assert_eq!(state["mediaServersEnabled"], json!(["jellyfin", "plex"]));
+        assert_eq!(state["lanServices"], json!(["jellyfin", "seerr"]));
+        assert_eq!(
+            state["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["primary"] == json!(true))
+                .count(),
+            1
+        );
+
+        // External primary only; secondary stays a local row.
+        app.cfg.media_server_mode = Mode::External;
+        app.cfg.media_server_external_url = "http://127.0.0.1:32400".into();
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        let row = |name: &str| {
+            state["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == json!(name))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("plex")["mode"], json!("external"));
+        assert_eq!(row("plex")["state"], json!("external"));
+        assert_eq!(row("plex")["primary"], json!(true));
+        assert_eq!(row("jellyfin")["mode"], json!("local"));
+        assert_eq!(row("jellyfin")["enabled"], json!(true));
+        assert_eq!(state["primaryMediaServer"], json!("plex"));
+
+        // Legacy set resolves to the same rows; migration in fix queue.
+        let (mut app, _dir) = fake_app("rows-legacy", "echo '[]'", "echo '[]'");
+        app.cfg.media_servers_enabled = None;
+        app.cfg.primary_media_server = None;
+        app.cfg.unknown.push((
+            "ENABLED_SERVICES".into(),
+            "jellyfin,emby,seerr".into(),
+            0,
+        ));
+        app.cfg
+            .unknown
+            .push(("PRIMARY_MEDIA_SERVER".into(), "emby".into(), 0));
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        assert_eq!(state["primaryMediaServer"], json!("emby"));
+        assert_eq!(state["mediaServersEnabled"], json!(["jellyfin", "emby"]));
+        assert_eq!(state["lanServices"], json!(["emby", "jellyfin", "seerr"]));
+        assert!(state["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["title"] == json!("Legacy ENABLED_SERVICES will be migrated")));
+        let emby = state["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == json!("emby"))
+            .unwrap();
+        assert_eq!(emby["primary"], json!(true));
+        assert_eq!(emby["lan"], json!(true));
+
+        app.cfg.media_server_enabled = false;
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        assert_eq!(state["primaryMediaServer"], Value::Null);
+        let emby = state["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == json!("emby"))
+            .unwrap();
+        assert_eq!(emby["enabled"], json!(true));
+        assert_eq!(emby["primary"], json!(false));
+        assert_eq!(emby["state"], json!("stopped"));
+        assert_eq!(emby["url"], Value::Null);
     }
 }

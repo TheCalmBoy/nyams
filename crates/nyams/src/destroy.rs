@@ -1,28 +1,12 @@
-//! `nyams destroy` file-deletion guards.
-//!
-//! Destroy is the one irreversible operation, so every target is
-//! validated *before* containers, dashboard or files are touched:
-//!
-//! - the install dir must look like a nyams install (`.env`,
-//!   `podman-compose.yml`, or the `.nyams-install` marker) — pointing
-//!   `NYAMS_INSTALL_DIR` at `~/Documents` must not delete it;
-//! - media must not be the install dir, an ancestor of it, `$HOME`,
-//!   an ancestor of `$HOME`, or a system directory;
-//! - symlinked targets are refused outright;
-//! - deletion is rename-then-delete: the validated canonical dir is
-//!   renamed to a sibling trash name, re-verified (not a symlink,
-//!   same canonical path), and only then removed. A symlink swapped
-//!   in after validation moves the link, not its target, and the
-//!   re-verification refuses to delete through it.
-//!
-//! Ordering in `execute`: validate → stop dashboard/disable autostart
-//! (so it cannot resurrect the install) → destroy containers (the
-//! compose file must still be in place for `compose down` to find
-//! the project — renaming first made teardown a swallowed
-//! ComposeMissing no-op and deleted data under running containers)
-//! → verify no project containers remain → rename targets aside →
-//! delete renamed trees. If container destroy or verification
-//! fails, nothing has been renamed or deleted yet.
+//! `nyams destroy` guards: irreversible, so validate every target before
+//! touching containers/dashboard/files. Install must look like nyams
+//! (`.env`/`podman-compose.yml`/`.nyams-install`); media must not be
+//! install/ancestor/`$HOME`/ancestor/system dir; symlinked targets refused.
+//! Rename-then-delete with re-verification defeats symlink swap.
+//! Order: validate → stop dashboard/autostart (no resurrection) → destroy
+//! containers (compose still in place; renaming first made teardown a
+//! swallowed no-op deleting data under running containers) → verify none
+//! remain → rename aside → delete. Failure before rename deletes nothing.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -30,8 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::App;
 
-/// Marker file written into fresh install dirs (see app::ensure_install_dir
-/// callers / stack regeneration); any one of these proves ownership.
+/// Any one proves install ownership.
 pub const MARKER_FILES: &[&str] = &[".env", "podman-compose.yml", ".nyams-install"];
 
 const SYSTEM_DIRS: &[&str] = &[
@@ -41,12 +24,9 @@ const SYSTEM_DIRS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct DestroyTarget {
-    /// Path as configured (what the user sees).
     pub path: PathBuf,
-    /// Canonical path validated at plan time.
     pub canonical: PathBuf,
-    /// Device+inode validated at plan time; the rename-aside check
-    /// compares these (the canonical path itself changes on rename).
+    /// Dev+inode at plan time; rename check compares these (path changes).
     pub dev: u64,
     pub ino: u64,
     pub label: &'static str,
@@ -55,13 +35,9 @@ pub struct DestroyTarget {
 #[derive(Debug, Clone)]
 pub struct DestroyPlan {
     pub targets: Vec<DestroyTarget>,
-    /// Media lives inside the install dir: deleting the install
-    /// deletes it too; no separate target. Computed whether or not
-    /// `--media` was passed, so the prompt always shows it and
-    /// `execute` can refuse a plain destroy that would silently
-    /// take the media with it.
+    /// Media inside install: computed regardless of `--media`, so prompt
+    /// shows it and plain destroy can refuse silently taking it.
     pub media_inside_install: bool,
-    /// The caller explicitly asked to delete media too (`--media`).
     pub media_requested: bool,
 }
 
@@ -71,8 +47,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Refuse roots, system dirs, $HOME and its ancestors. `what` names
-/// the target in the error. Canonical input expected.
+/// Refuse roots/system/$HOME/ancestors. Canonical input expected.
 fn refuse_dangerous(canon: &Path, what: &str) -> Result<(), String> {
     if canon.parent().is_none() {
         return Err(format!("refusing to delete {what} {}: filesystem root", canon.display()));
@@ -102,9 +77,7 @@ fn refuse_dangerous(canon: &Path, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonicalize a target that must exist as a real directory (not a
-/// symlink, not a file). Missing install dir is `Ok(None)`: nothing
-/// to delete, containers may still exist.
+/// Real dir only; missing = `Ok(None)` (containers may still exist).
 fn canonical_dir(path: &Path, what: &str) -> Result<Option<PathBuf>, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -125,9 +98,8 @@ fn canonical_dir(path: &Path, what: &str) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// Validate every destroy target. Pure filesystem reads; call before
-/// prompting and before touching containers/dashboard/files, so a
-/// refusal is never partial destruction.
+/// Validate all targets before prompting/touching anything: refusal is
+/// never partial destruction.
 pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
     let mut targets = Vec::new();
     let install_canon = canonical_dir(&app.install_dir, "install directory")?;
@@ -157,10 +129,8 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
         });
     }
 
-    // Media-inside-install is computed unconditionally (best effort
-    // when --media was not passed: a missing/symlinked media dir must
-    // not block a config-only destroy, but an existing media tree
-    // inside the install must always show up in the plan/prompt).
+    // Unconditional: missing/symlinked media must not block config-only
+    // destroy, existing in-install media must show in plan/prompt.
     let mut media_inside_install = false;
     if let Some(install) = &install_canon {
         if let Ok(Some(media_canon)) = canonical_dir(&app.cfg.media_directory, "media directory")
@@ -171,8 +141,7 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
     if media {
         let media_dir = &app.cfg.media_directory;
         let Some(media_canon) = canonical_dir(media_dir, "media directory")? else {
-            // Missing media dir: nothing to delete, say so in the plan
-            // output rather than failing the whole destroy.
+            // Missing media: note in plan, don't fail destroy.
             return Ok(DestroyPlan {
                 targets,
                 media_inside_install,
@@ -189,9 +158,7 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
                     app.install_dir.display()
                 ));
             }
-            // media == install or media inside install: --media was
-            // the explicit acknowledgement; deleting the install
-            // target deletes the media with it, no separate target.
+            // --media acknowledged; install target deletes media with it.
             media_inside_install = media_canon.starts_with(install);
         }
         if !media_inside_install {
@@ -213,7 +180,6 @@ pub fn validate(app: &App, media: bool) -> Result<DestroyPlan, String> {
     })
 }
 
-/// Sibling trash path for the rename-then-delete step.
 fn trash_path(path: &Path) -> Result<PathBuf, String> {
     let parent = path
         .parent()
@@ -234,10 +200,8 @@ fn trash_path(path: &Path) -> Result<PathBuf, String> {
     Err(format!("cannot find a free trash name next to {}", path.display()))
 }
 
-/// Rename a validated target aside and re-verify it is still the same
-/// real directory. On any mismatch the rename is undone (or the link
-/// itself removed) and an error returned — never delete through a
-/// swapped symlink.
+/// Rename aside + re-verify same real dir; mismatch undoes rename.
+/// Never delete through swapped symlink.
 fn rename_aside(target: &DestroyTarget) -> Result<PathBuf, String> {
     let trash = trash_path(&target.path)?;
     fs::rename(&target.path, &trash).map_err(|e| {
@@ -255,9 +219,7 @@ fn rename_aside(target: &DestroyTarget) -> Result<PathBuf, String> {
         })
         .unwrap_or(false);
     if !verified {
-        // Whatever we moved is not the validated directory (symlink
-        // swap race). Put it back if the original name is free;
-        // otherwise remove only the link itself, never its target.
+        // Swap race: put back if name free, else remove link only.
         if fs::symlink_metadata(&target.path).is_err() {
             let _ = fs::rename(&trash, &target.path);
         } else if fs::symlink_metadata(&trash)
@@ -274,12 +236,9 @@ fn rename_aside(target: &DestroyTarget) -> Result<PathBuf, String> {
     Ok(trash)
 }
 
-/// Plain `destroy` must never silently delete media that happens to
-/// live inside the install tree: `--media` (with its typed
-/// confirmation) is the explicit acknowledgement. Checked in
-/// `execute`, not `validate`, because the dashboard reuses
-/// `validate` purely as an ownership guard for an operation that
-/// keeps media.
+/// Plain destroy must not silently delete in-install media; `--media`
+/// is acknowledgement. In `execute`, not `validate`: dashboard reuses
+/// validate as ownership guard for media-keeping operation.
 fn ensure_media_acknowledged(plan: &DestroyPlan) -> Result<(), String> {
     if plan.media_inside_install && !plan.media_requested {
         return Err(
@@ -293,22 +252,15 @@ fn ensure_media_acknowledged(plan: &DestroyPlan) -> Result<(), String> {
     Ok(())
 }
 
-/// `stack::destroy_containers` reclassifies a missing compose file
-/// as success. That is only acceptable when no compose file existed
-/// before teardown; if one existed and teardown still claims it was
-/// missing, the project containers were NOT removed and deleting
-/// files would strand them on deleted mounts.
+/// Missing-compose-as-success only acceptable if none existed before;
+/// else containers not removed, deleting strands them on deleted mounts.
 fn teardown_missed_compose(compose_existed: bool, summary: &str) -> bool {
     compose_existed && summary.contains("No compose file")
 }
 
 
-/// Resolve `path` for overlap checks: canonical when it exists
-/// (symlinks followed — a media symlink into `config/` is still
-/// media inside `config/`), otherwise the nearest existing
-/// ancestor canonicalized plus the remaining components, so a
-/// not-yet-created media dir under a symlinked parent still
-/// compares against the real deletion target.
+/// Overlap resolution: canonical if exists (symlink into config/ is
+/// still inside), else canonical nearest ancestor + tail.
 fn resolved_for_overlap(path: &Path) -> PathBuf {
     if let Ok(canon) = path.canonicalize() {
         return canon;
@@ -348,14 +300,8 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
-/// Dashboard destroy promises media is never deleted. That promise
-/// is false when the media tree overlaps a directory about to be
-/// deleted (`install/config`, `install/data`, or one service's
-/// slice of them) in either direction: media inside the deletion
-/// target is deleted with it, and a deletion target inside the
-/// media tree deletes part of the media tree. Refuse before
-/// anything is touched; the CLI `--media` destroy (typed
-/// confirmation) or moving the media directory are the ways out.
+/// Dashboard destroy promises media never deleted: refuse any overlap
+/// either direction with deletion dirs. Ways out: CLI `--media`, move media.
 pub(crate) fn ensure_media_outside_deletion(
     app: &App,
     deletion_dirs: &[PathBuf],
@@ -377,10 +323,8 @@ pub(crate) fn ensure_media_outside_deletion(
     Ok(())
 }
 
-/// Pre-flight for a directory dashboard destroy will delete:
-/// missing is fine (nothing stored), a real directory is fine, a
-/// symlink or non-directory is a refusal BEFORE containers are
-/// touched — never a silent skip dressed up as "deleted".
+/// Missing/real dir fine; symlink/non-dir refused before containers
+/// touched — never silent skip as "deleted".
 pub(crate) fn ensure_deletable_dir(path: &Path, label: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -398,10 +342,8 @@ pub(crate) fn ensure_deletable_dir(path: &Path, label: &str) -> Result<(), Strin
     }
 }
 
-/// Delete one validated directory with the same rename-aside +
-/// dev/ino re-verification as CLI destroy targets. `Ok(false)` =
-/// it did not exist. Symlink/file targets are errors, never
-/// followed and never reported as deleted.
+/// Rename-aside + dev/ino verified delete. `Ok(false)`=absent;
+/// symlink/file is error, never followed/reported deleted.
 pub(crate) fn delete_dir_validated(path: &Path, label: &'static str) -> Result<bool, String> {
     let Some(canon) = canonical_dir(path, label)? else {
         return Ok(false);
@@ -426,18 +368,10 @@ pub(crate) fn delete_dir_validated(path: &Path, label: &'static str) -> Result<b
     Ok(true)
 }
 
-/// Verified container teardown shared by CLI destroy and dashboard
-/// destroy: `compose down --volumes`, then proof no managed
-/// container of this install remains. A missing compose file is
-/// NOT proof — containers outlive a deleted/renamed compose file,
-/// and `destroy_containers` alone reclassifies that as success,
-/// which is how dashboard destroy deleted bind-mounted config/data
-/// under running containers. The label query (`list_containers`)
-/// does not need the compose file, so remaining containers refuse
-/// the destroy. Podman unreachable also refuses, except a missing
-/// podman binary with no compose file (config-only install: no
-/// podman, no containers it could be hiding behind a broken
-/// runtime). Callers delete files only on `Ok`.
+/// `compose down --volumes` + proof no managed container remains.
+/// Missing compose is NOT proof (containers outlive it; label query
+/// needs no compose). Podman unreachable refuses, except missing binary
+/// + no compose (config-only). Delete files only on `Ok`.
 pub(crate) fn verified_destroy_containers(app: &App) -> Result<String, String> {
     let compose_existed = app.compose_path().is_file();
     let mut summary = crate::stack::destroy_containers(app)?;
@@ -476,14 +410,9 @@ pub(crate) fn verified_destroy_containers(app: &App) -> Result<String, String> {
     }
 }
 
-/// Per-service destroy guard: after disabling, prove no managed
-/// container for `service` remains before its config/data dirs are
-/// deleted — removing a survivor by verified ID first (the
-/// compose file no longer names a just-disabled service, so
-/// `compose rm` cannot be the proof, and its discarded error was
-/// how data was deleted under a running container). A missing
-/// podman binary is the only tolerated unverifiable case, and it
-/// is reported, not silent.
+/// Prove service container gone before deleting its dirs, removing
+/// survivor by verified ID (compose no longer names disabled service).
+/// Missing podman binary only tolerated unverifiable case, reported.
 pub(crate) fn ensure_service_container_gone(
     app: &App,
     service: &str,
@@ -546,11 +475,8 @@ pub(crate) fn ensure_service_container_gone(
     }
 }
 
-/// Execute a validated plan. The caller has already confirmed with
-/// the user. Order: media guard → dashboard/autostart teardown →
-/// container destroy (compose file still in place) → verify no
-/// project containers remain → rename aside → delete. Any failure
-/// before the rename step leaves every file untouched.
+/// Execute confirmed plan (order in module docs); failure before
+/// rename leaves files untouched.
 pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
     ensure_media_acknowledged(plan)?;
     let mut out = String::new();
@@ -560,11 +486,7 @@ pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
         out.push('\n');
     }
 
-    // Containers FIRST, while podman-compose.yml is still where
-    // `compose down` looks for it, and verified gone before any
-    // file is renamed or deleted (see verified_destroy_containers:
-    // a missing compose file with containers still running is a
-    // refusal, not success).
+    // Containers first, verified gone before rename/delete.
     let summary = verified_destroy_containers(app).map_err(|e| {
         format!(
             "{e}\ndestroy aborted; nothing was deleted \
@@ -576,11 +498,8 @@ pub fn execute(app: &App, plan: &DestroyPlan) -> Result<String, String> {
         out.push('\n');
     }
 
-    // Rename everything aside, then delete: the validated trees are
-    // unreachable by their original names during deletion, and the
-    // dev/ino re-verification in rename_aside defeats symlink swaps.
-    // Containers are already gone, so nothing can recreate/write
-    // into the trees mid-destroy.
+    // Rename all aside, then delete: unreachable by original names,
+    // dev/ino check defeats swaps, containers gone so no recreation.
     let mut renamed: Vec<(&DestroyTarget, PathBuf)> = Vec::new();
     for target in &plan.targets {
         match rename_aside(target) {
@@ -673,9 +592,7 @@ mod tests {
         let install = root.join("nyams");
         fs::create_dir_all(&install).unwrap();
         fs::write(install.join("podman-compose.yml"), "services: {}\n").unwrap();
-        // media == install: plain destroy must refuse (media would
-        // go with it unacknowledged); --media is the explicit
-        // acknowledgement and folds into the single install target.
+        // media==install: plain refuses; --media folds into one target.
         let a = app(install.clone(), install);
         let plan = validate(&a, false).unwrap();
         assert!(plan.media_inside_install, "computed even without --media");
@@ -700,15 +617,13 @@ mod tests {
         fs::write(install.join(".nyams-install"), "").unwrap();
         let a = app(install.clone(), root.join("media"));
         assert!(validate(&a, true).unwrap_err().contains("inside it"));
-        // Media inside install: one target, deleted together.
         let media = install.join("media");
         fs::create_dir_all(&media).unwrap();
         let a = app(install, media);
         let plan = validate(&a, true).unwrap();
         assert_eq!(plan.targets.len(), 1);
         assert!(plan.media_inside_install);
-        // Plain destroy: plan still flags it (prompt shows it) and
-        // execute's guard refuses before anything is touched.
+        // Plan flags it; execute guard refuses untouched.
         let plan = validate(&a, false).unwrap();
         assert!(plan.media_inside_install);
         assert!(!plan.media_requested);
@@ -738,8 +653,7 @@ mod tests {
         assert!(validate(&a, false).unwrap_err().contains("symlink"));
         assert!(real.join(".env").exists(), "target untouched");
 
-        // rename_aside on a validated dir, then a swapped symlink at
-        // the original path must not be followed by a second rename.
+        // Swapped symlink at original path must not be followed.
         let a = app(real.clone(), root.join("media"));
         let plan = validate(&a, false).unwrap();
         let trash = rename_aside(&plan.targets[0]).unwrap();
@@ -748,8 +662,7 @@ mod tests {
         fs::remove_dir_all(&trash).unwrap();
     }
 
-    /// Fake podman: legacy-project ps (project=nyams) is always
-    /// empty; other ps/rm behaviour is the caller's shell snippet.
+    /// Fake podman; legacy ps empty, rest caller's snippet.
     fn fake_podman(a: &mut App, dir: &Path, ps_body: &str, rm_body: &str) {
         let script = dir.join("podman");
         let body = format!(
@@ -772,8 +685,7 @@ mod tests {
 
     #[test]
     fn dashboard_media_overlap_refused_both_directions() {
-        // S1-2: "media files are never deleted" must hold when the
-        // media tree lives under install/config or install/data.
+        // Media-never-deleted holds under config/data too.
         let root = tmp("media-overlap");
         let install = root.join("nyams");
         for d in ["config/sonarr", "data", "media"] {
@@ -794,18 +706,15 @@ mod tests {
                 media.display()
             );
         }
-        // Media elsewhere in the install, or outside it: kept, allowed.
         for media in [install.join("media"), root.join("elsewhere")] {
             let a = app(install.clone(), media);
             assert!(ensure_media_outside_deletion(&a, &whole).is_ok());
         }
-        // Symlinked media into config/ is still media in config/.
         let link = root.join("media-link");
         std::os::unix::fs::symlink(install.join("config"), &link).unwrap();
         let a = app(install.clone(), link);
         assert!(ensure_media_outside_deletion(&a, &whole).is_err());
-        // Per-service slice: media under config/sonarr refuses that
-        // service's destroy; install/media does not.
+        // Media under config/sonarr refuses that service only.
         let slice = vec![install.join("config/sonarr"), install.join("data/sonarr")];
         let a = app(install.clone(), install.join("config/sonarr/media"));
         assert!(ensure_media_outside_deletion(&a, &slice).is_err());
@@ -822,7 +731,6 @@ mod tests {
         assert!(delete_dir_validated(&real, "stack data directory").unwrap());
         assert!(!real.exists());
         assert!(!delete_dir_validated(&real, "stack data directory").unwrap());
-        // Symlink: refused, target untouched (never a silent skip).
         let target = root.join("elsewhere");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("keep"), "x").unwrap();
@@ -831,7 +739,6 @@ mod tests {
         assert!(ensure_deletable_dir(&link, "stack data directory").is_err());
         assert!(delete_dir_validated(&link, "stack data directory").is_err());
         assert!(target.join("keep").exists());
-        // Plain file where a data dir is expected: refused.
         let file = root.join("afile");
         fs::write(&file, "x").unwrap();
         assert!(ensure_deletable_dir(&file, "stack data directory").is_err());
@@ -840,8 +747,7 @@ mod tests {
 
     #[test]
     fn verified_teardown_missing_compose_running_container_refuses() {
-        // S1-2 repro: compose file deleted, container still running.
-        // Missing compose must not read as "no containers to remove".
+        // Compose deleted, container running: not "nothing to remove".
         let root = tmp("verified-teardown");
         let install = root.join("nyams");
         fs::create_dir_all(install.join("config/sonarr")).unwrap();
@@ -859,16 +765,13 @@ mod tests {
         assert!(err.contains("still present"), "{err}");
         assert!(install.join("config/sonarr").exists(), "nothing deleted");
 
-        // No containers remain: teardown verifies clean.
         fs::write(root.join("ps.json"), "[]").unwrap();
         assert!(verified_destroy_containers(&a).is_ok());
 
-        // Podman unreachable (not merely absent): unverifiable = refuse.
         fake_podman(&mut a, &root, "echo boom >&2; exit 125", "exit 125");
         assert!(verified_destroy_containers(&a).is_err());
 
-        // No podman binary + no compose: config-only install, allowed
-        // with the unverifiable case named in the summary.
+        // No podman+no compose: allowed, unverifiable named.
         a.podman = nyams_podman::Podman::for_install(install)
             .with_binary("/nonexistent/podman-nyams-test");
         let summary = verified_destroy_containers(&a).unwrap();
@@ -877,9 +780,7 @@ mod tests {
 
     #[test]
     fn service_container_gone_is_proven_not_assumed() {
-        // S1-2 per-service: a surviving container is removed by
-        // verified ID and re-checked; removal failure or an
-        // unverifiable runtime refuses the data deletion.
+        // Survivor removed by verified ID; failure/unverifiable refuses.
         let root = tmp("service-gone");
         let install = root.join("nyams");
         fs::create_dir_all(&install).unwrap();
@@ -899,7 +800,6 @@ mod tests {
         assert_eq!(ensure_service_container_gone(&a, "sonarr").unwrap(), "");
         assert!(flag.exists(), "survivor removed by verified ID");
 
-        // rm fails and the container is still there: refuse.
         let _ = fs::remove_file(&flag);
         fake_podman(
             &mut a,
@@ -911,12 +811,10 @@ mod tests {
         assert!(err.contains("still present"), "{err}");
         assert!(err.contains("not"), "{err}");
 
-        // Runtime unreachable: cannot verify = refuse, never assume.
         fake_podman(&mut a, &root, "echo boom >&2; exit 125", "exit 125");
         let err = ensure_service_container_gone(&a, "sonarr").unwrap_err();
         assert!(err.contains("cannot verify"), "{err}");
 
-        // No podman binary: tolerated only with a loud warning note.
         a.podman = nyams_podman::Podman::for_install(install)
             .with_binary("/nonexistent/podman-nyams-test");
         let note = ensure_service_container_gone(&a, "sonarr").unwrap();

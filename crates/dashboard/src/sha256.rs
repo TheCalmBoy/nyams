@@ -1,7 +1,5 @@
-//! Minimal SHA-256 (FIPS 180-4), std-only. Used for password digest
-//! compare, session-id-at-rest hashing and credential fingerprinting.
-//! Verified against NIST vectors in tests. If the main binary takes a
-//! `sha2` dep for other reasons, delete this file and use that.
+//! Minimal SHA-256 (FIPS 180-4), std-only: password digest compare,
+//! session-id-at-rest hashing, credential fingerprinting. Delete if a `sha2` dep arrives.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

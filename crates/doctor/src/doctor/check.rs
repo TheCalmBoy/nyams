@@ -15,7 +15,6 @@ impl Status {
             Status::Skip => "SKIP",
         }
     }
-    /// FAIL/WARN first within a section.
     pub fn rank(self) -> u8 {
         match self {
             Status::Fail => 0,
@@ -47,8 +46,7 @@ impl Section {
     }
 }
 
-/// One doctor row. FAIL/WARN rows must carry a fix (design principle 1);
-/// constructors enforce it by signature.
+/// FAIL/WARN rows must carry a fix; constructors enforce it by signature.
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub id: String,

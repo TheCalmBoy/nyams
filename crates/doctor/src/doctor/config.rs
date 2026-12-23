@@ -2,29 +2,19 @@ use super::{Ctx, Outcome, Section};
 
 const S: Section = Section::Config;
 
-/// Every known `.env` key, from the config crate's schema table (the
-/// single source that also drives parse/render) plus its extra known
-/// keys (`NYAMS_ADMIN_USERNAME`, `NYAMS_DASHBOARD_AUTOSTART`, and the
-/// legacy derived `QBITTORRENT_LOCAL_ENABLED`). Doctor
-/// used to keep a hand-copied list here; it went stale and flagged
-/// legitimate legacy/external keys as typos. Never reintroduce a
-/// local copy.
+/// Every known `.env` key, from the config schema (single source)
+/// plus its extra known keys. Never reintroduce a hand-copied list:
+/// it went stale and flagged legitimate keys as typos.
 pub fn known_keys() -> Vec<&'static str> {
     let mut keys = nyams_config::Config::KNOWN_KEYS.to_vec();
     keys.extend_from_slice(nyams_config::EXTRA_KNOWN_KEYS);
     keys
 }
 
-/// Parse .env text -> (map, duplicate keys), using the config
-/// crate's parser — the exact grammar config load uses. Doctor used
-/// to keep its own trim-and-unquote parser here; it diverged on
-/// special-character passwords (double-quoted `$$`/`\"`/`\\` escapes
-/// were left in the value, single-quoted literals and inline
-/// comments were mangled), so doctor logged in with a different
-/// password than the stack and reported auth failure on a correct
-/// setup. Never reintroduce a local parser: one grammar, one place.
-/// Malformed lines are dropped from the map (as config load rejects
-/// them) and reported by [`env_lint`] as `env.parse`.
+/// Parse .env with the config crate's parser — the exact grammar
+/// config load uses. A local parser diverged on special-character
+/// passwords, so doctor logged in differently from the stack. Never
+/// reintroduce one. Malformed lines are reported by [`env_lint`].
 pub fn parse_env(raw: &str) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
     let outcome = nyams_config::parse_env(raw, ".env");
     let map = outcome
@@ -35,9 +25,8 @@ pub fn parse_env(raw: &str) -> (std::collections::BTreeMap<String, String>, Vec<
     (map, outcome.duplicate_keys)
 }
 
-/// `.env:LINE` or `.env:LINE:KEY` prefix of a config parse error,
-/// with the message dropped: parse messages can echo trailing value
-/// text, and doctor output must never carry a secret fragment.
+/// Location prefix of a parse error, message dropped: messages can
+/// echo value text, and doctor output must never carry a secret.
 fn parse_error_location(error: &str) -> String {
     let mut parts = error.splitn(4, ':');
     let source = parts.next().unwrap_or(".env");
@@ -58,6 +47,243 @@ fn parse_error_location(error: &str) -> String {
     }
 }
 
+/// Effective LAN services: empty/unset = media+seerr default,
+/// `none` = loopback-only, else explicit. Mirrors the stack parser.
+pub fn lan_services(ctx: &Ctx) -> std::collections::BTreeSet<String> {
+    let names: Vec<String> = ctx.get("LAN_SERVICES").unwrap_or("")
+        .split(',').map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return ["jellyfin","ferrofin","emby","plex","silo","seerr"].iter().map(|s| (*s).to_string()).collect();
+    }
+    if names == ["none"] { return std::collections::BTreeSet::default(); }
+    names.into_iter().collect()
+}
+
+pub fn lan_bind(ctx: &Ctx) -> Vec<Outcome> {
+    const KNOWN: &[&str] = &["jellyfin","ferrofin","emby","plex","silo","seerr","sonarr","radarr",
+        "lidarr","bazarr","prowlarr","qbittorrent","sabnzbd","flaresolverr","none"];
+    let raw: Vec<String> = ctx.get("LAN_SERVICES").unwrap_or("")
+        .split(',').map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty()).collect();
+    if raw.iter().any(|n| !KNOWN.contains(&n.as_str()))
+        || (raw.len() > 1 && raw.iter().any(|n| n == "none")) {
+        // Never echo the raw value (secret in wrong field).
+        return vec![Outcome::fail("bind.lan", S,
+            "LAN_SERVICES is invalid; stack start will fail".to_string(),
+            "use comma-separated service names, or none for loopback-only")];
+    }
+    let lan = lan_services(ctx);
+    let dash_host = ctx.get("NYAMS_DASHBOARD_HOST").unwrap_or("127.0.0.1");
+    let dash_port = ctx.get("NYAMS_DASHBOARD_PORT").unwrap_or("8765");
+    let dash = if matches!(dash_host, "127.0.0.1"|"::1"|"localhost") {
+        format!("dashboard loopback {dash_host}:{dash_port}")
+    } else {
+        format!("dashboard LAN {dash_host}:{dash_port} (plaintext HTTP)")
+    };
+    if lan.is_empty() {
+        return vec![Outcome::pass("bind.lan", S,
+            format!("all services loopback-only (LAN_SERVICES=none); {dash}"))];
+    }
+    let list: Vec<&str> = lan.iter().map(String::as_str).collect();
+    vec![Outcome::pass("bind.lan", S, format!(
+        "LAN (0.0.0.0, plaintext HTTP): {}; loopback: admin UIs not listed; {dash}",
+        list.join(", ")))]
+}
+
+
+/// Enabled media servers, mirroring config precedence on raw env:
+/// `MEDIA_SERVERS_ENABLED`, else `ENABLED_SERVICES`, else legacy
+/// `MEDIA_SERVICE` (default jellyfin).
+fn enabled_media_servers(ctx: &Ctx) -> Vec<String> {
+    const MEDIA: &[&str] = &["jellyfin", "ferrofin", "emby", "plex", "silo"];
+    let parse_list = |raw: &str| -> Vec<String> {
+        raw.split(',')
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty() && n != "none")
+            .collect()
+    };
+    if let Some(raw) = ctx.get("MEDIA_SERVERS_ENABLED") {
+        return parse_list(raw)
+            .into_iter()
+            .filter(|n| MEDIA.contains(&n.as_str()))
+            .collect();
+    }
+    if let Some(raw) = ctx.get("ENABLED_SERVICES") {
+        return parse_list(raw)
+            .into_iter()
+            .filter(|n| MEDIA.contains(&n.as_str()))
+            .collect();
+    }
+    vec![
+        ctx.get("MEDIA_SERVICE")
+            .unwrap_or("jellyfin")
+            .trim()
+            .to_ascii_lowercase(),
+    ]
+}
+
+/// One service's compose block, or "" when absent. Per-service,
+/// never global-contains: one media server's VAAPI wiring must not
+/// mask another's missing wiring.
+fn compose_service_block<'a>(yaml: &'a str, service: &str) -> &'a str {
+    let header = format!("  {service}:\n");
+    let Some(start) = yaml
+        .find(&format!("\n{header}"))
+        .map(|i| i + 1)
+        .or_else(|| yaml.starts_with(&header).then_some(0))
+    else {
+        return "";
+    };
+    let rest = &yaml[start + header.len()..];
+    let mut end = rest.len();
+    let mut offset = 0;
+    for line in rest.lines() {
+        if !line.is_empty() && !line.starts_with("    ") {
+            end = offset;
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    &rest[..end]
+}
+
+/// Ferrofin rows when enabled: password seeding (never passwordless),
+/// plugin/unauth-stream notes, one-way migration, adoption state.
+pub fn ferrofin(ctx: &Ctx) -> Vec<Outcome> {
+    if !enabled_media_servers(ctx).iter().any(|m| m == "ferrofin") {
+        return vec![Outcome::skip("media.ferrofin", S, "Ferrofin not selected")];
+    }
+    let mut out = Vec::new();
+    match ctx.get("FERROFIN_ADMIN_PASSWORD").map(str::trim) {
+        None | Some("") => out.push(Outcome::warn(
+            "media.ferrofin", S,
+            "FERROFIN_ADMIN_PASSWORD empty; nyams start generates and seeds it (fresh Ferrofin would otherwise start passwordless-admin)",
+            "run nyams start",
+        )),
+        Some(_) => out.push(Outcome::pass(
+            "media.ferrofin", S,
+            "Ferrofin admin password seeded from FERROFIN_ADMIN_PASSWORD (fresh DB); adopted Jellyfin accounts keep their passwords",
+        )),
+    }
+    out.push(Outcome::warn(
+        "media.ferrofin", S,
+        "Ferrofin does not run Jellyfin .NET plugins (AniDB/AniSearch/Trakt/Bookshelf/Moonbase unsupported); stream/subtitle URLs answer without auth on the LAN (tested v1.6.1) — never port-forward",
+        "keep Ferrofin LAN-only; disable Ferrofin (or switch MEDIA_SERVICE back to jellyfin) to roll back (Jellyfin data untouched)",
+    ));
+    out.push(Outcome::warn(
+        "media.ferrofin", S,
+        "Ferrofin runs ghcr.io/mangoleaf/ferrofin:latest (floating, like Jellyfin) and its database migrations are one-way; nyams update backs up the config/ferrofin database subset to backups/ferrofin-pre-update-* before pulling/recreating it",
+        "downgrading Ferrofin later requires restoring that pre-upgrade backup; do not just pin an older image against a migrated database",
+    ));
+    // Same downgrade hazard compose render warns about, for a saved .env.
+    if let Some(overrides) = ctx.get("NYAMS_IMAGE_OVERRIDES") {
+        for entry in overrides.split(',') {
+            if let Some((service, image)) = entry.trim().split_once('=') {
+                let (service, image) = (service.trim(), image.trim());
+                if service == "ferrofin" && image != "ghcr.io/mangoleaf/ferrofin:latest" {
+                    out.push(Outcome::warn(
+                        "media.ferrofin", S,
+                        format!(
+                            "NYAMS_IMAGE_OVERRIDES pins ferrofin={image} instead of :latest; Ferrofin database migrations are one-way, so running an older Ferrofin against a migrated database can fail or corrupt it (downgrade)"
+                        ),
+                        "only downgrade with the backups/ferrofin-pre-update-* database backup restored, or remove the pin to float on :latest again",
+                    ));
+                }
+            }
+        }
+    }
+    let dst = ctx.install_dir.join("config").join("ferrofin");
+    let adopted = dst.join("data").join("jellyfin.db").is_file();
+    let fresh = dst.join("ferrofin.db").is_file();
+    let jellyfin_db = ctx.install_dir.join("config").join("jellyfin").join("data").join("jellyfin.db").is_file();
+    out.push(Outcome::pass(
+        "media.ferrofin", S,
+        if adopted {
+            "Ferrofin data: adopted Jellyfin database copy in config/ferrofin (original preserved for rollback)".to_string()
+        } else if fresh {
+            "Ferrofin data: fresh database in config/ferrofin".to_string()
+        } else if jellyfin_db {
+            "Ferrofin data: Jellyfin database present, adoption copy happens on nyams start before first Ferrofin boot".to_string()
+        } else {
+            "Ferrofin data: fresh install on nyams start".to_string()
+        },
+    ));
+    out
+}
+
+/// VAAPI passthrough for Jellyfin/Ferrofin: `MEDIA_VAAPI` vs compose
+/// (`/dev/dri` + render/video `group_add`, per service block) and host
+/// `/dev/dri`. Neither enabled = SKIP.
+pub fn vaapi(ctx: &Ctx) -> Vec<Outcome> {
+    let targets: Vec<String> = enabled_media_servers(ctx)
+        .into_iter()
+        .filter(|m| matches!(m.as_str(), "jellyfin" | "ferrofin"))
+        .collect();
+    if targets.is_empty() {
+        return vec![Outcome::skip("media.vaapi", S, "VAAPI passthrough applies to Jellyfin/Ferrofin only")];
+    }
+    let mode = ctx.get("MEDIA_VAAPI").unwrap_or("auto").trim().to_ascii_lowercase();
+    let mode = match mode.as_str() {
+        "auto" => "auto",
+        "on" | "true" | "yes" | "1" => "on",
+        "off" | "false" | "no" | "0" => "off",
+        other => {
+            return vec![Outcome::fail(
+                "media.vaapi", S,
+                format!("MEDIA_VAAPI={other:?} is invalid; config load will reject it"),
+                "set MEDIA_VAAPI to auto, on or off in .env",
+            )];
+        }
+    };
+    let dri_on_host = std::path::Path::new("/dev/dri").exists();
+    targets
+        .iter()
+        .map(|media| {
+            let block = compose_service_block(&ctx.compose_raw, media);
+            let dri_in_compose = block.contains("/dev/dri:/dev/dri");
+            let groups_in_compose = block.contains("group_add");
+            match (mode, dri_in_compose) {
+                ("off", false) => Outcome::pass(
+                    "media.vaapi", S,
+                    format!("VAAPI passthrough off (MEDIA_VAAPI=off); {media} transcodes on CPU"),
+                ),
+                ("off", true) => Outcome::warn(
+                    "media.vaapi", S,
+                    format!("MEDIA_VAAPI=off but the generated compose still passes /dev/dri through to {media} (stale compose file)"),
+                    "run nyams start to regenerate the compose file",
+                ),
+                (_, true) if groups_in_compose => Outcome::pass(
+                    "media.vaapi", S,
+                    format!(
+                        "VAAPI passthrough wired for {media}: /dev/dri device + render/video groups (MEDIA_VAAPI={mode}); enable VAAPI hardware acceleration in {media} settings to use it"
+                    ),
+                ),
+                (_, true) => Outcome::warn(
+                    "media.vaapi", S,
+                    format!("/dev/dri is passed to {media} but render/video group_add is missing; the container user may not open the render node"),
+                    "run nyams start to regenerate the compose file",
+                ),
+                ("on", false) => Outcome::warn(
+                    "media.vaapi", S,
+                    format!("MEDIA_VAAPI=on but the generated compose has no /dev/dri device for {media} (stale compose file)"),
+                    "run nyams start to regenerate the compose file; if the host has no /dev/dri, container start will fail — use MEDIA_VAAPI=auto or off there",
+                ),
+                // auto+absent: correct without a render node, stale with one.
+                (_, false) if dri_on_host => Outcome::warn(
+                    "media.vaapi", S,
+                    format!("host has /dev/dri and MEDIA_VAAPI=auto, but the generated compose does not pass it to {media} (stale compose file)"),
+                    "run nyams start to regenerate the compose file",
+                ),
+                (_, false) => Outcome::pass(
+                    "media.vaapi", S,
+                    format!("VAAPI passthrough auto: no /dev/dri on this host, none passed to {media} (CPU transcode)"),
+                ),
+            }
+        })
+        .collect()
+}
+
 pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
     let mut out = Vec::new();
     if ctx.env_raw.is_empty() {
@@ -68,11 +294,8 @@ pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
             "run nyams install to create configuration",
         )];
     }
-    // Same parser as config load: a line config load would reject
-    // (unterminated quote, `${...}` interpolation, control chars)
-    // is a doctor FAIL with its location, not silently dropped —
-    // a dropped password line otherwise surfaces as a bogus
-    // "credentials not configured / login failed" downstream.
+    // A line config load rejects is a FAIL with location, not silently
+    // dropped (a dropped password reads as bogus auth failure).
     let parsed = nyams_config::parse_env(&ctx.env_raw, ".env");
     if !parsed.errors.is_empty() {
         let locations: Vec<String> = parsed
@@ -102,9 +325,7 @@ pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
             "remove the duplicate line from ~/.config/nyams/.env",
         ));
     }
-    // Exact schema membership only: suffix heuristics (_ENABLED,
-    // _API_KEY) masked real typos and are unnecessary now that the
-    // list comes from the schema itself.
+    // Exact schema membership only: suffix heuristics masked real typos.
     let unknown: Vec<&str> = ctx
         .env
         .keys()
@@ -145,7 +366,7 @@ pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
         use std::os::unix::fs::PermissionsExt;
         let path = ctx.install_dir.join(".env");
         if let Ok(md) = std::fs::metadata(&path) {
-            // metadata follows symlinks: target mode checked too (audit #23).
+            // metadata follows symlinks: target mode checked too.
             if md.permissions().mode() & 0o077 != 0 {
                 out.push(Outcome::warn(
                     "env.mode",
@@ -162,10 +383,10 @@ pub fn env_lint(ctx: &Ctx) -> Vec<Outcome> {
     out
 }
 
-/// Compose drift, text-scan tolerant of malformed YAML: every finding
-/// is a mismatch, never mere presence (no permanent WARNs). Seerr gets
-/// no host-net exemption.
+/// Compose drift (malformed-YAML-tolerant scan): findings are
+/// mismatches, never mere presence — no permanent WARNs.
 pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
+    let lan = lan_services(ctx);
     let mut out = Vec::new();
     let raw = &ctx.compose_raw;
     if raw.is_empty() {
@@ -178,11 +399,8 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
     }
     let mut current_service = String::new();
     let mut published: Vec<Published> = Vec::new();
-    // Port findings are scanned ONLY inside a `ports:` section. A bare
-    // quoted digit anywhere else is not a port — every generated
-    // healthcheck has `curl --max-time "5"` as a list item, which the
-    // old whole-file scan reported as a loopback bypass on every
-    // correct install.
+    // Scan ports ONLY inside `ports:` — healthcheck `"5"` list items
+    // elsewhere were reported as loopback bypasses on correct installs.
     let mut in_ports = false;
     let mut ports_indent = 0usize;
     for line in raw.lines() {
@@ -191,7 +409,6 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
             continue;
         }
         let indent = line.len() - line.trim_start_matches(' ').len();
-        // Service headers: two-space indent "name:" under services:
         if line.starts_with("  ") && !line.starts_with("    ") && t.ends_with(':') {
             current_service = t.trim_end_matches(':').to_string();
             in_ports = false;
@@ -209,10 +426,9 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
             if rest.is_empty() || rest.starts_with('[') {
                 in_ports = true;
                 ports_indent = indent;
-                // Inline form: ports: ["8080", "127.0.0.1:9000:9000"]
                 if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
                     for item in inner.split(',') {
-                        check_port_item(item.trim(), &current_service, &mut out, &mut published);
+                        check_port_item(item.trim(), &current_service, &lan, &mut out, &mut published);
                     }
                     in_ports = false;
                 }
@@ -221,24 +437,22 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
         }
         if in_ports {
             let is_item = t == "-" || t.starts_with("- ");
-            // A sibling/parent key ends the section; list items may
-            // sit at the same indent as the `ports:` key itself.
+            // Sibling/parent key ends the section; items may share its indent.
             if !is_item && indent <= ports_indent {
                 in_ports = false;
             } else if is_item {
                 check_port_item(
                     t.strip_prefix("- ").unwrap_or("").trim(),
                     &current_service,
+                    &lan,
                     &mut out,
                     &mut published,
                 );
             }
         }
     }
-    // Collision = same host port AND same protocol on overlapping
-    // host IPs. qBittorrent 6881/tcp + 6881/udp is correct, not a
-    // collision; 127.0.0.1:9000 + 192.168.1.5:9000 can coexist, but a
-    // wildcard bind overlaps every specific bind of that port/proto.
+    // Collision = same port+protocol on overlapping IPs (6881 tcp+udp
+    // is correct; wildcard overlaps every specific bind).
     for (i, a) in published.iter().enumerate() {
         for b in &published[i + 1..] {
             if a.port == b.port && a.proto == b.proto && ips_overlap(&a.host_ip, &b.host_ip) {
@@ -254,8 +468,7 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
             }
         }
     }
-    // Legacy Watchtower (enabled, no explicit opt-in marker) warns;
-    // a deliberate opt-in does not — no permanent WARNs.
+    // Legacy Watchtower warns; deliberate opt-in does not.
     if ctx.enabled("WATCHTOWER_ENABLED", false) && !ctx.enabled("WATCHTOWER_OPT_IN", false) {
         out.push(Outcome::warn(
             "compose.watchtower",
@@ -266,14 +479,12 @@ pub fn compose_drift(ctx: &Ctx) -> Vec<Outcome> {
         ));
     }
     if out.is_empty() {
-        out.push(Outcome::pass("compose.drift", S, "bridge networking, loopback ports, no collisions"));
+        out.push(Outcome::pass("compose.drift", S, "bridge networking, port binds match LAN_SERVICES intent, no collisions"));
     }
     out
 }
 
-/// One `ports:` list item: bare-port loopback bypass, 0.0.0.0 LAN
-/// bind, and published-host-port collection for collision detection.
-/// Only ever called for items inside a `ports:` section.
+/// Published host port, collected for collision detection.
 struct Published {
     host_ip: String, // "" = wildcard
     port: String,
@@ -289,6 +500,7 @@ fn ips_overlap(a: &str, b: &str) -> bool {
 fn check_port_item(
     item: &str,
     service: &str,
+    lan: &std::collections::BTreeSet<String>,
     out: &mut Vec<Outcome>,
     published: &mut Vec<Published>,
 ) {
@@ -296,20 +508,43 @@ fn check_port_item(
     if spec.is_empty() {
         return;
     }
-    if spec.contains("0.0.0.0:") {
+    // VPN tenants publish via gluetun: judge by tenant owner
+    // (LAN_SERVICES names the tenant, never gluetun).
+    let host_port = spec.rsplit(':').nth(1).unwrap_or("");
+    let owner = if service == "gluetun" {
+        match host_port {
+            "8081" | "6881" => "qbittorrent",
+            "9696" => "prowlarr",
+            "8080" => "sabnzbd",
+            _ => service,
+        }
+    } else {
+        service
+    };
+    let via = if owner == service { "" } else { " (via gluetun)" };
+    if spec.contains("0.0.0.0:") && !lan.contains(owner)
+        && !(owner == "qbittorrent" && spec.contains(":6881:"))
+    {
         out.push(Outcome::warn(
             "compose.lanport",
             S,
-            format!("{service} publishes on 0.0.0.0 (LAN): {spec}"),
-            "bind 127.0.0.1 unless LAN access is deliberate",
+            format!("{owner}{via} publishes on 0.0.0.0 (LAN) but is not in LAN_SERVICES: {spec}"),
+            "nyams start regenerates compose from LAN_SERVICES intent",
         ));
     }
-    // Protocol suffix: "127.0.0.1:6881:6881/udp" vs ".../tcp" differ.
+    if spec.starts_with("127.0.0.1:") && lan.contains(owner) {
+        out.push(Outcome::warn(
+            "compose.lanport",
+            S,
+            format!("{owner}{via} is LAN in LAN_SERVICES but compose binds loopback: {spec} (LAN devices cannot reach it)"),
+            "nyams start regenerates compose and recreates the container on 0.0.0.0",
+        ));
+    }
     let (spec, proto) = match spec.rsplit_once('/') {
         Some((rest, p @ ("tcp" | "udp" | "sctp"))) => (rest, p),
         _ => (spec, "tcp"),
     };
-    // Custom-service loopback bypass: bare "8080" (or 8080/tcp), no host_ip.
+    // Bare port = 0.0.0.0 loopback bypass.
     if !spec.is_empty() && spec.chars().all(|c| c.is_ascii_digit()) {
         out.push(Outcome::warn(
             "compose.loopback_bypass",
@@ -320,8 +555,7 @@ fn check_port_item(
         return; // random host port: nothing deterministic to collide
     }
     // [ip]:host:container | ip:host:container | host:container.
-    // A host-port range (8000-8010) is recorded as-is: identical
-    // ranges collide, partial overlaps are not modelled.
+    // Ranges recorded as-is; partial overlaps not modelled.
     let (host_ip, host_port) = if let Some(rest) = spec.strip_prefix('[') {
         match rest.split_once("]:") {
             Some((ip, tail)) => {
@@ -350,10 +584,8 @@ fn check_port_item(
     }
 }
 
-/// Downloads and media on same filesystem = hardlink imports work.
 pub fn hardlink_paths(ctx: &Ctx) -> Vec<Outcome> {
-    // Only a host-visible downloads path can be compared: the local
-    // path for external qBit, never the remote machine's path.
+    // Only a host-visible downloads path is comparable, never the remote path.
     let dl_owned = ctx.get("QBITTORRENT_EXTERNAL_REMOTE_PATH").map(str::to_string);
     let dl_ref = match ctx.get("QBITTORRENT_EXTERNAL_LOCAL_PATH") {
         Some(p) if !p.trim().is_empty() => Some(p),
@@ -386,4 +618,73 @@ pub fn hardlink_paths(ctx: &Ctx) -> Vec<Outcome> {
         let _ = (media, dl);
         vec![Outcome::skip("paths.hardlink", S, "unix only")]
     }
+}
+
+/// Per-service proxy: assignments resolve, each used proxy TCP-reachable
+/// from host (original host, not container rewrite). Redacted only.
+pub fn proxy(ctx: &Ctx) -> Vec<Outcome> {
+    let raw_p = ctx.get("PROXIES").unwrap_or("");
+    let raw_a = ctx.get("SERVICE_PROXIES").unwrap_or("");
+    if raw_p.trim().is_empty() && raw_a.trim().is_empty() {
+        return vec![Outcome::pass("proxy", S, "no per-service proxy assigned (direct)")];
+    }
+    let resolved = match nyams_config::resolve_service_proxies(raw_p, raw_a) {
+        Ok(r) => r,
+        Err(e) => return vec![Outcome::fail("proxy", S, format!("proxy config invalid: {e}"), "fix PROXIES/SERVICE_PROXIES in Settings")],
+    };
+    if resolved.is_empty() {
+        return vec![Outcome::pass("proxy", S, "proxies defined, none assigned (direct)")];
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut parts = Vec::new();
+    let mut failed = Vec::new();
+    for (svc, proxy) in &resolved {
+        parts.push(format!("{svc} via {} ({})", proxy.name, proxy.redacted()));
+        if seen.insert(proxy.name.clone()) {
+            let addr = format!("{}:{}", proxy.host, proxy.port);
+            let ok = std::net::ToSocketAddrs::to_socket_addrs(&addr.as_str())
+                .ok().and_then(|mut a| a.next())
+                .is_some_and(|sa| std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(2)).is_ok());
+            if !ok { failed.push(format!("{} ({}) unreachable", proxy.name, proxy.redacted())); }
+        }
+    }
+    if failed.is_empty() {
+        vec![Outcome::pass("proxy", S, format!("{}; local/LAN bypass on", parts.join(", ")))]
+    } else {
+        vec![Outcome::fail("proxy", S, format!("{}; assigned: {}", failed.join(", "), parts.join(", ")), "start the proxy or fix PROXIES; assigned services cannot reach the internet until then")]
+    }
+}
+
+/// Arr alternatives: primary valid, HolyArrs metadata, Scryer ack.
+pub fn arr_alternatives(ctx: &Ctx) -> Vec<Outcome> {
+    let primary = ctx.get("PRIMARY_ARR_STACK").unwrap_or("arr").trim().to_ascii_lowercase();
+    let enabled = |k: &str| ctx.enabled(k, false);
+    let mut out = Vec::new();
+    let primary_ok = match primary.as_str() {
+        "arr" => true,
+        "holyarrs" => enabled("HOLYARRS_ENABLED"),
+        "unarr" => enabled("UNARR_ENABLED"),
+        "scryer" => enabled("SCRYER_ENABLED"),
+        _ => false,
+    };
+    out.push(if primary_ok {
+        Outcome::pass("arr.primary", S, format!("primary Arr stack: {primary}"))
+    } else {
+        Outcome::fail("arr.primary", S, format!("PRIMARY_ARR_STACK={primary} but that stack is not enabled"),
+            "enable it in Settings or set PRIMARY_ARR_STACK=arr")
+    });
+    if enabled("HOLYARRS_ENABLED") {
+        let mode = ctx.get("HOLYARRS_METADATA_MODE").unwrap_or("own");
+        let token = ctx.get("HOLYARRS_TMDB_TOKEN").unwrap_or("").trim();
+        out.push(match (mode, token.is_empty()) {
+            ("own", false) => Outcome::pass("holyarrs.metadata", S, "HolyArrs own-metadata with TMDB token"),
+            ("own", true) => Outcome::fail("holyarrs.metadata", S, "HolyArrs own-metadata without TMDB token: adding titles will fail", "set HOLYARRS_TMDB_TOKEN in Settings"),
+            ("full", _) => Outcome::warn("holyarrs.metadata", S, "HolyArrs hosted metadata: lookups go to author server", "own mode + TMDB token avoids hosted dependency"),
+            _ => Outcome::fail("holyarrs.metadata", S, "HOLYARRS_METADATA_MODE invalid", "use own or full"),
+        });
+    }
+    if enabled("SCRYER_ENABLED") && !ctx.enabled("SCRYER_SMG_ACK", false) {
+        out.push(Outcome::warn("scryer.smg", S, "Scryer hosted metadata not acknowledged (no own-key mode)", "acknowledge in Settings"));
+    }
+    out
 }

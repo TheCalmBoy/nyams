@@ -1,42 +1,26 @@
-//! `nyams check-vpn`: is the Gluetun tunnel actually up?
+//! `nyams check-vpn`: is the Gluetun tunnel actually up? The probe
+//! runs **inside gluetun's netns only** (`wget` against its control
+//! server on `127.0.0.1:8000`). Nothing goes to third-party IP-echo
+//! services and the host's public IP is never fetched — the old
+//! Python check exfiltrated both IPs to echo services. The IP shown
+//! is the tunnel egress IP as Gluetun reports it.
 //!
-//! The probe runs **inside gluetun's network namespace only**: it execs
-//! `wget` in the gluetun container against Gluetun's own control
-//! server on `127.0.0.1:8000` (`/v1/vpn/status`, `/v1/publicip/ip`).
-//! Nothing is sent to third-party IP-echo services and the host's
-//! public IP is never fetched or compared — the old Python check sent
-//! both IPs to five echo services plus ipinfo, which is exactly the
-//! kind of exfiltration a VPN check should not do. The public IP shown
-//! is the tunnel's egress IP as Gluetun itself reports it.
-//!
-//! Verdicts (always the first word of the returned string, so CLI and
-//! doctor can key off it):
-//! - `PASS` — control server says the tunnel is running and reports a
-//!   public egress IP.
-//! - `FAIL` — control server explicitly reports the tunnel stopped /
-//!   in error. Dependents in the netns should be killswitched, but
-//!   the VPN the user asked for is not up.
-//! - `UNKNOWN` — cannot tell: VPN off in config, gluetun container
-//!   absent/not running (killswitch state, not proof of a leak),
-//!   control server unreachable or unauthenticated, unparseable reply.
-//!   UNKNOWN is never dressed up as PASS.
-//!
-//! `Err` is reserved for "podman itself is unavailable", where there
-//! is no verdict to give at all.
+//! Verdict is the first word of the returned string: `PASS` (running
+//! with egress IP reported), `FAIL` (explicitly stopped/error),
+//! `UNKNOWN` (cannot tell — never dressed up as PASS). `Err` only
+//! when podman itself is unavailable.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::App;
 
-/// Gluetun control server, loopback inside its own netns. Never
-/// published on the host (see the VPN design doc).
+/// Gluetun control server: loopback in its netns, never host-published.
 const STATUS_URL: &str = "http://127.0.0.1:8000/v1/vpn/status";
 const PUBLIC_IP_URL: &str = "http://127.0.0.1:8000/v1/publicip/ip";
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Exec a fixed `wget` inside the gluetun container. The argv is
-/// hard-coded here — never user input.
+/// Exec fixed `wget` in gluetun; argv is hard-coded, never user input.
 fn wget_in_gluetun(app: &App, container: &str, url: &str) -> Result<String, String> {
     let out = app
         .podman
@@ -56,8 +40,7 @@ fn wget_in_gluetun(app: &App, container: &str, url: &str) -> Result<String, Stri
     Ok(out.stdout.trim().to_owned())
 }
 
-/// Extract a field from a JSON object reply, tolerating the field-name
-/// drift across Gluetun versions (`public_ip` vs `ip`, etc.).
+/// Extract a JSON field, tolerating Gluetun field-name drift.
 fn json_field(text: &str, keys: &[&str]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object()?;
@@ -67,8 +50,6 @@ fn json_field(text: &str, keys: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// A syntactically valid IP from the publicip reply: JSON field if
-/// present, else the whole body if it is a bare IP.
 fn parse_public_ip(text: &str) -> Option<IpAddr> {
     if let Some(ip) = json_field(text, &["public_ip", "ip", "address"]) {
         if let Ok(ip) = ip.parse::<IpAddr>() {
@@ -78,15 +59,31 @@ fn parse_public_ip(text: &str) -> Option<IpAddr> {
     text.trim().parse::<IpAddr>().ok()
 }
 
-/// Exit-code verdict: only PASS is success. FAIL and UNKNOWN are
-/// both nonzero (help promises "exit 0 only if masked").
+/// Tunnel status, exact-match only: substring matching PASSed a
+/// stopped tunnel ("not running" contains "running"). Unknown
+/// vocabulary is `Unknown`, never proof the VPN is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelStatus {
+    Up,
+    Down,
+    Unknown,
+}
+
+fn classify_tunnel_status(status: &str) -> TunnelStatus {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "running" | "up" => TunnelStatus::Up,
+        "stopped" | "stop" | "error" | "failed" | "failure" | "down" => TunnelStatus::Down,
+        _ => TunnelStatus::Unknown,
+    }
+}
+
+/// Only PASS exits 0 (help: "exit 0 only if masked").
 pub fn verdict_ok(text: &str) -> bool {
     text.trim_start().starts_with("PASS")
 }
 
-/// SABnzbd routing warning, appended to every verdict: a PASS for
-/// qBittorrent must never imply Usenet traffic is masked when
-/// SABnzbd runs outside the tunnel.
+/// Appended to every verdict: a qBittorrent PASS must never imply
+/// SABnzbd/Usenet traffic is masked when it runs outside the tunnel.
 fn sabnzbd_warning(app: &App) -> Option<String> {
     let cfg = &app.cfg;
     if cfg.use_sabnzbd_vpn && !cfg.use_vpn {
@@ -171,23 +168,22 @@ fn check_vpn_inner(app: &App) -> Result<String, String> {
     };
     let status = json_field(&status_text, &["status", "vpn_status", "state"])
         .unwrap_or_else(|| status_text.trim().to_ascii_lowercase());
-    let status_lc = status.to_ascii_lowercase();
+    let tunnel = classify_tunnel_status(&status);
 
-    if status_lc.contains("stop") || status_lc.contains("error") || status_lc.contains("fail") {
+    if tunnel == TunnelStatus::Down {
         return Ok(format!(
             "FAIL: gluetun control server reports the tunnel is \"{status}\". \
              The VPN is not up; dependents in its network namespace should be \
              killswitched, not leaking. Check `nyams logs gluetun`."
         ));
     }
-    if !status_lc.contains("running") && !status_lc.contains("up") {
+    if tunnel != TunnelStatus::Up {
         return Ok(format!(
             "UNKNOWN: gluetun control server reported an unrecognised tunnel \
              status \"{status}\" — not treating that as proof the VPN is up."
         ));
     }
 
-    // Tunnel claims to be up: require a reported egress IP before PASS.
     let ip_text = match wget_in_gluetun(app, &gluetun.name, PUBLIC_IP_URL) {
         Ok(t) => t,
         Err(e) => {
@@ -270,7 +266,6 @@ mod tests {
         let warning = sabnzbd_warning(&app).expect("leak warning");
         assert!(warning.contains("NOT routed"), "{warning}");
         assert!(warning.contains("USE_SABNZBD_VPN=true"), "{warning}");
-        // Routed: no warning. Disabled: no warning.
         let mut app2 = App {
             cfg: app.cfg.clone(),
             install_dir: dir.clone(),
@@ -282,6 +277,27 @@ mod tests {
         app2.cfg.use_sabnzbd_vpn = false;
         app2.cfg.sabnzbd_enabled = false;
         assert!(sabnzbd_warning(&app2).is_none());
+    }
+
+    #[test]
+    fn tunnel_status_exact_match_only() {
+        for up in ["running", "up", " Running ", "UP"] {
+            assert_eq!(classify_tunnel_status(up), TunnelStatus::Up, "{up:?}");
+        }
+        for down in ["stopped", "stop", "error", "failed", "down"] {
+            assert_eq!(classify_tunnel_status(down), TunnelStatus::Down, "{down:?}");
+        }
+        // Substring traps: none of these may read as up (or down).
+        for unknown in [
+            "not running", "setup", "group", "startup", "running-ish",
+            "stopping", "errored", "", "unknown", "{\"status\":\"running\"}",
+        ] {
+            assert_eq!(
+                classify_tunnel_status(unknown),
+                TunnelStatus::Unknown,
+                "{unknown:?}"
+            );
+        }
     }
 
     #[test]

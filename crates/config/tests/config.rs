@@ -39,8 +39,8 @@ fn defaults_match_python() {
 
 #[test]
 fn legacy_user_shape_loads() {
-    // Shape of the user's live install: host-net era, external qBit,
-    // watchtower on, short password, legacy username present.
+    // User's live-install shape: host-net era, external qBit,
+    // watchtower on, short password, legacy username.
     let cfg = parse(
         "PUID=1000\n\
          MEDIA_DIRECTORY=\"/mnt/disk1/pedram/Entertainment\"\n\
@@ -68,7 +68,6 @@ fn legacy_user_shape_loads() {
         cfg.warnings
     );
     assert!(cfg.warnings.iter().any(|w| w.contains("shorter than 12")));
-    // validate() runs twice on load path: warning exactly once.
     assert_eq!(
         cfg.warnings.iter().filter(|w| w.contains("shorter than 12")).count(),
         1,
@@ -100,7 +99,6 @@ fn url_userinfo_rejected_without_echoing_secret() {
             "{key} error echoed the secret: {err}"
         );
     }
-    // User-only userinfo is still userinfo.
     assert!(parse_err("SONARR_EXTERNAL_URL=http://admin@127.0.0.1:8989\n").contains("userinfo"));
     // `@` in the path is not userinfo; plain URLs still load.
     let cfg = parse("SONARR_EXTERNAL_URL=http://127.0.0.1:8989/@sonarr\n");
@@ -140,18 +138,14 @@ fn port_range() {
 
 #[test]
 fn quoting_rules() {
-    // Double-quoted $$ unescapes (compose compat); single-quoted is literal.
     let cfg = parse("NYAMS_ADMIN_PASSWORD=\"pa$$word\"\n");
     assert_eq!(cfg.admin_password, "pa$word");
     let cfg = parse("NYAMS_ADMIN_PASSWORD='pa$$word'\n");
     assert_eq!(cfg.admin_password, "pa$$word");
-    // ${} rejected everywhere, no interpolation.
     assert!(parse_err("NYAMS_ADMIN_PASSWORD=\"a${HOME}b\"\n").contains("interpolation"));
-    // Inline comment only after whitespace; # inside quotes kept.
     let cfg = parse("TZ=Asia/Tehran # home\nVPN_USER=\"a#b\"\n");
     assert_eq!(cfg.tz, "Asia/Tehran");
     assert_eq!(cfg.vpn_user, "a#b");
-    // export prefix, spaces around =, value containing =.
     let cfg = parse("export CUSTOM_SERVICES_DISABLED = a=b,c\n");
     assert_eq!(cfg.custom_services_disabled, "a=b,c");
 }
@@ -203,7 +197,6 @@ fn render_round_trips() {
     assert_eq!(cfg.media_directory, again.media_directory);
     assert_eq!(cfg.session_ttl_hours(), 48);
     assert_eq!(again.unknown.len(), 1);
-    // Deterministic: rendering twice is byte-identical.
     assert_eq!(rendered, again.render().unwrap());
 }
 
@@ -257,7 +250,6 @@ fn save_atomic_0600_and_noop_when_unchanged() {
     }
     let loaded = Config::load(&path).unwrap();
     assert!(loaded.seerr_enabled);
-    // Symlinked target refused.
     #[cfg(unix)]
     {
         let link = dir.join("link.env");
@@ -280,8 +272,7 @@ fn missing_file_is_defaults_corrupt_file_is_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// All 23 legacy/external keys doctor used to flag as unknown: they
-// parse, map to fields, and are known — no unknown-key noise.
+// Legacy/external keys doctor used to flag unknown: parse + known.
 #[test]
 fn legacy_23_keys_parse_and_map() {
     let cfg = parse(
@@ -344,7 +335,6 @@ fn legacy_23_keys_parse_and_map() {
     assert_eq!(cfg.vpn_type, "wireguard");
     assert_eq!(cfg.vpn_user, "vpn-user");
     assert_eq!(cfg.vpn_port_forwarding_provider, "airvpn");
-    // Round-trip keeps them all known.
     let again = parse(&cfg.render().unwrap());
     assert!(again.unknown.is_empty(), "{:?}", again.unknown);
 }
@@ -368,8 +358,7 @@ fn all_external_modes_parse() {
     assert!(cfg.unknown.is_empty());
 }
 
-// NYAMS_DASHBOARD_AUTOSTART is known (autostart module owns it via
-// unknown) — preserved, but never an "unknown key" warning.
+// NYAMS_DASHBOARD_AUTOSTART: preserved, never "unknown key".
 #[test]
 fn dashboard_autostart_is_known_not_unknown() {
     assert!(nyams_config::is_known_key("NYAMS_DASHBOARD_AUTOSTART"));
@@ -386,16 +375,13 @@ fn dashboard_autostart_is_known_not_unknown() {
 
 #[test]
 fn watchtower_legacy_migrates_off_opt_in_stays() {
-    // Legacy true, no marker: off + note.
     let cfg = parse("WATCHTOWER_ENABLED=true\n");
     assert!(!cfg.watchtower_enabled);
     assert!(cfg.warnings.iter().any(|w| w.contains("migrated to false")));
     assert!(cfg.render().unwrap().contains("WATCHTOWER_ENABLED=\"false\""));
-    // Deliberate opt-in: stays on, no migration note.
     let cfg = parse("WATCHTOWER_ENABLED=true\nWATCHTOWER_OPT_IN=true\n");
     assert!(cfg.watchtower_enabled && cfg.watchtower_opt_in);
     assert!(!cfg.warnings.iter().any(|w| w.contains("migrated")));
-    // Marker alone does not enable.
     let cfg = parse("WATCHTOWER_OPT_IN=true\n");
     assert!(!cfg.watchtower_enabled && cfg.watchtower_opt_in);
     // Enabling in memory after load (dashboard toggle) stamps the
@@ -406,7 +392,6 @@ fn watchtower_legacy_migrates_off_opt_in_stays() {
     let rendered = cfg.render().unwrap();
     assert!(rendered.contains("WATCHTOWER_OPT_IN=\"true\""), "{rendered}");
     assert!(parse(&rendered).watchtower_enabled);
-    // Helper is idempotent for stack code calling it on start.
     let mut cfg = Config::defaults(&ctx());
     cfg.watchtower_enabled = true;
     assert!(cfg.migrate_legacy_watchtower());
@@ -435,7 +420,6 @@ fn detect_custom_layout_series_movies_downloads() {
             "/data/downloads".to_string()
         )
     );
-    // Config method uses MEDIA_DIRECTORY.
     let cfg = parse(&format!("MEDIA_DIRECTORY={}\n", dir.display()));
     assert_eq!(cfg.detected_layout(), Some(layout));
     let _ = std::fs::remove_dir_all(&dir);
@@ -455,7 +439,6 @@ fn detect_custom_layout_series_movies_downloads() {
     assert_eq!(layout.music, "music");
     let _ = std::fs::remove_dir_all(&dir);
 
-    // One half alone, TRaSH tree, and missing dir are not custom.
     let dir = std::env::temp_dir().join(format!("nyams-layout-test3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("Series")).unwrap();
@@ -489,6 +472,10 @@ fn case_insensitive_enums_and_emby() {
     assert_eq!(cfg.vpn_type, "wireguard");
     let cfg = parse("MEDIA_SERVICE=Jellyfin\n");
     assert_eq!(cfg.media_service, "jellyfin");
+    let cfg = parse("MEDIA_SERVICE=Ferrofin\n");
+    assert_eq!(cfg.media_service, "ferrofin");
+    assert!(cfg.warnings.iter().any(|w| w.contains("AniDB")), "{:?}", cfg.warnings);
+    assert!(cfg.warnings.iter().any(|w| w.contains("without authentication")), "{:?}", cfg.warnings);
 }
 
 #[test]
@@ -500,9 +487,8 @@ fn export_tab_and_escaped_dollar() {
 
 #[test]
 fn env_override_not_persisted_on_save() {
-    // Simulate apply_env's record: runtime value is the env value,
-    // render must write the file value back; an explicit change
-    // after load does persist.
+    // apply_env record: render writes file value back, not runtime;
+    // explicit post-load change persists.
     let mut cfg = parse("NYAMS_DASHBOARD_HOST=\"127.0.0.1\"\n");
     cfg.dashboard_host = "0.0.0.0".to_string();
     cfg.env_overrides.push((
@@ -523,20 +509,17 @@ fn load_refuses_fifo_oversized_and_dangling_symlink() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // FIFO: must refuse immediately, never block on read.
     let fifo = dir.join("fifo.env");
     let ok = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success();
     assert!(ok);
     let err = Config::load(&fifo).unwrap_err().to_string();
     assert!(err.contains("not a regular file"), "{err}");
 
-    // Oversized: cap enforced before reading/parsing.
     let big = dir.join("big.env");
     std::fs::write(&big, "PUID=1000\n".repeat(200_000)).unwrap();
     let err = Config::load(&big).unwrap_err().to_string();
     assert!(err.contains("exceeds"), "{err}");
 
-    // Dangling symlink: broken install, not silent defaults.
     let dangling = dir.join("dangling.env");
     std::os::unix::fs::symlink(dir.join("absent-target"), &dangling).unwrap();
     assert!(Config::load(&dangling).is_err());
@@ -544,16 +527,13 @@ fn load_refuses_fifo_oversized_and_dangling_symlink() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Legacy derived QBITTORRENT_LOCAL_ENABLED (Python wrote it into .env
-// for compose interpolation): known, never an "unknown key", and it
-// must not clobber the authoritative MODE/ENABLED — `false` in a
-// legacy .env usually means external qBittorrent, not disabled.
+// Legacy derived QBITTORRENT_LOCAL_ENABLED: known, and must not
+// clobber MODE/ENABLED (`false` usually means external, not disabled).
 #[test]
 fn legacy_qbittorrent_local_enabled_not_unknown() {
     assert!(nyams_config::is_known_key("QBITTORRENT_LOCAL_ENABLED"));
     assert!(nyams_config::EXTRA_KNOWN_KEYS.contains(&"QBITTORRENT_LOCAL_ENABLED"));
 
-    // External qBit shape: derived false must not disable it.
     let cfg = parse(
         "QBITTORRENT_MODE=external\nQBITTORRENT_ENABLED=true\n\
          QBITTORRENT_LOCAL_ENABLED=false\n",
@@ -571,16 +551,13 @@ fn legacy_qbittorrent_local_enabled_not_unknown() {
         "migration noted: {:?}",
         cfg.warnings
     );
-    // Dropped on render: next save migrates it out of .env, and the
-    // rendered file re-parses clean with mode/enabled intact.
+    // Dropped on render; re-parse keeps mode/enabled intact.
     let rendered = cfg.render().unwrap();
     assert!(!rendered.contains("QBITTORRENT_LOCAL_ENABLED"), "{rendered}");
     let again = parse(&rendered);
     assert_eq!(again.qbittorrent_mode, Mode::External);
     assert!(again.qbittorrent_enabled && again.unknown.is_empty());
 
-    // Stale true must not override an external mode either, in any
-    // line order.
     let cfg = parse("QBITTORRENT_LOCAL_ENABLED=true\nQBITTORRENT_MODE=external\n");
     assert_eq!(cfg.qbittorrent_mode, Mode::External);
     assert!(cfg.unknown.is_empty());
@@ -596,20 +573,17 @@ fn legacy_qbittorrent_local_enabled_not_unknown() {
     }
 }
 
-// ONE canonical qBittorrent password: QBITTORRENT_PASSWORD in both
-// modes. QBITTORRENT_EXTERNAL_PASSWORD is a legacy alias — adopted
-// only when the canonical field is empty/absent, dropped on render
-// either way, canonical wins when both are set and differ. Real
-// installs carry both keys with the identical value.
+// One canonical QBITTORRENT_PASSWORD; EXTERNAL_PASSWORD is a legacy
+// alias adopted only when canonical is empty, dropped on render,
+// canonical wins when both differ. Real installs carry both.
 #[test]
 fn qbittorrent_password_canonical_unifies_legacy_alias() {
     assert!(nyams_config::is_known_key("QBITTORRENT_EXTERNAL_PASSWORD"));
     assert!(!Config::known_keys().contains(&"QBITTORRENT_EXTERNAL_PASSWORD"));
     assert!(Config::known_keys().contains(&"QBITTORRENT_PASSWORD"));
 
-    // Duplicate, identical (the user's .env shape, external mode):
-    // canonical kept, alias dropped on render, migration flagged so
-    // start/save persists the dedupe.
+    // Duplicate identical (user's .env): alias dropped, migration
+    // flagged so start/save persists the dedupe.
     let cfg = parse(
         "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_USERNAME=pedi\n\
          QBITTORRENT_EXTERNAL_PASSWORD=same-secret-1\n\
@@ -681,13 +655,11 @@ fn qbittorrent_password_canonical_unifies_legacy_alias() {
     let cfg = parse("QBITTORRENT_PASSWORD=\nQBITTORRENT_EXTERNAL_PASSWORD=legacy-only-secret\n");
     assert_eq!(cfg.qbittorrent_password, "legacy-only-secret");
 
-    // Legacy empty, canonical set: canonical untouched, alias dropped.
     let cfg = parse("QBITTORRENT_EXTERNAL_PASSWORD=\nQBITTORRENT_PASSWORD=canonical-secret\n");
     assert_eq!(cfg.qbittorrent_password, "canonical-secret");
     assert!(cfg.legacy_qbittorrent_password_present);
     assert!(!cfg.render().unwrap().contains("QBITTORRENT_EXTERNAL_PASSWORD"));
 
-    // No legacy key: no flag, no migration warning.
     let cfg = parse("QBITTORRENT_PASSWORD=canonical-secret\n");
     assert!(!cfg.legacy_qbittorrent_password_present);
     assert!(
@@ -697,14 +669,489 @@ fn qbittorrent_password_canonical_unifies_legacy_alias() {
     );
 }
 
-// Doctor reuses this parser and reads duplicates structurally
-// instead of re-parsing warning text or keeping its own grammar.
+// Doctor reuses this parser (duplicates read structurally).
 #[test]
 fn parse_env_duplicate_keys_structured() {
     let outcome = nyams_config::parse_env("A=1\nB=2\nA=3\nA=4\n", ".env");
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert_eq!(outcome.duplicate_keys, vec!["A".to_string(), "A".to_string()]);
-    // Last wins in the entries, as before.
     let a = outcome.entries.iter().find(|e| e.key == "A").unwrap();
     assert_eq!(a.value, "4");
+}
+
+// Service registry + XOR lift. Registry literals pinned identically
+// in crates/compose/tests/compose.rs so copies cannot drift.
+
+use nyams_config::MediaServer;
+
+#[test]
+fn media_registry_table_pinned() {
+    let table: Vec<(&str, &str, u16, u16, &str, bool)> = nyams_config::MEDIA_SERVER_REGISTRY
+        .iter()
+        .map(|s| {
+            (
+                s.name,
+                s.label,
+                s.canonical_host_port,
+                s.container_port,
+                s.port_key,
+                s.lan_by_default,
+            )
+        })
+        .collect();
+    assert_eq!(
+        table,
+        vec![
+            ("jellyfin", "Jellyfin", 8096, 8096, "JELLYFIN_PORT", true),
+            ("ferrofin", "Ferrofin", 8096, 8096, "FERROFIN_PORT", true),
+            ("emby", "Emby", 8096, 8096, "EMBY_PORT", true),
+            ("plex", "Plex", 32400, 32400, "PLEX_PORT", true),
+            ("silo", "Silo", 8090, 8080, "SILO_PORT", true),
+        ]
+    );
+    assert_eq!(nyams_config::MEDIA_PORT_CLUSTER_BASE, 8096);
+    for key in [
+        "MEDIA_SERVERS_ENABLED",
+        "PRIMARY_MEDIA_SERVER",
+        "JELLYFIN_PORT",
+        "FERROFIN_PORT",
+        "EMBY_PORT",
+        "PLEX_PORT",
+        "SILO_PORT",
+    ] {
+        assert!(Config::KNOWN_KEYS.contains(&key), "{key} not in schema");
+        assert!(nyams_config::is_known_key(key), "{key} not known");
+    }
+    assert_eq!(
+        nyams_config::lan_opt_in_services(),
+        vec![
+            "jellyfin", "ferrofin", "emby", "plex", "silo", "seerr", "sonarr", "radarr",
+            "lidarr", "bazarr", "prowlarr", "qbittorrent", "sabnzbd", "flaresolverr", "holyarrs", "unarr", "scryer",
+        ]
+    );
+}
+
+#[test]
+fn legacy_media_service_migrates_to_single_set_canonical_port() {
+    // Every legacy single selection: one-element set, itself
+    // primary, seeded with its canonical port (silo 8090, plex
+    // 32400 — not the 8096 cluster), MEDIA_SERVICE mirrors primary.
+    for (name, server, port) in [
+        ("jellyfin", MediaServer::Jellyfin, 8096),
+        ("ferrofin", MediaServer::Ferrofin, 8096),
+        ("emby", MediaServer::Emby, 8096),
+        ("plex", MediaServer::Plex, 32400),
+        ("silo", MediaServer::Silo, 8090),
+    ] {
+        let cfg = parse(&format!("MEDIA_SERVICE={name}\n"));
+        assert_eq!(cfg.effective_enabled_media_servers(), vec![server], "{name}");
+        assert_eq!(cfg.local_media_servers(), vec![server], "{name}");
+        assert_eq!(cfg.effective_primary_media_server(), Some(server), "{name}");
+        assert_eq!(cfg.media_server_port(server), Some(port), "{name}");
+        assert_eq!(cfg.media_service, name, "{name}");
+        assert!(cfg.unknown.is_empty(), "{name}: {:?}", cfg.unknown);
+        let rendered = cfg.render().unwrap();
+        assert!(
+            rendered.contains(&format!("MEDIA_SERVERS_ENABLED=\"{name}\"")),
+            "{name}: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("PRIMARY_MEDIA_SERVER=\"{name}\"")),
+            "{name}: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{}=\"{port}\"", server.spec().port_key)),
+            "{name}: {rendered}"
+        );
+        let again = parse(&rendered);
+        assert_eq!(again.effective_enabled_media_servers(), vec![server]);
+        assert_eq!(again.media_server_port(server), Some(port));
+        assert_eq!(rendered, again.render().unwrap(), "{name} render stable");
+    }
+    let cfg = parse("");
+    assert_eq!(cfg.effective_enabled_media_servers(), vec![MediaServer::Jellyfin]);
+    assert_eq!(cfg.jellyfin_port, Some(8096));
+    let cfg = Config::defaults(&ctx());
+    assert_eq!(cfg.media_servers_enabled, Some(vec![MediaServer::Jellyfin]));
+    assert_eq!(cfg.primary_media_server, Some(MediaServer::Jellyfin));
+    assert_eq!(cfg.jellyfin_port, Some(8096));
+}
+
+#[test]
+fn multiple_media_servers_concurrent_cluster_ports() {
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin,silo\nPRIMARY_MEDIA_SERVER=jellyfin\n",
+    );
+    assert_eq!(
+        cfg.effective_enabled_media_servers(),
+        vec![MediaServer::Jellyfin, MediaServer::Ferrofin, MediaServer::Silo]
+    );
+    assert_eq!(cfg.effective_primary_media_server(), Some(MediaServer::Jellyfin));
+    assert_eq!(cfg.media_service, "jellyfin", "legacy mirror = primary");
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8097));
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8098));
+    let rendered = cfg.render().unwrap();
+    for key in ["JELLYFIN_PORT=\"8096\"", "FERROFIN_PORT=\"8097\"", "SILO_PORT=\"8098\""] {
+        assert!(rendered.contains(key), "{key} in {rendered}");
+    }
+    let again = parse(&rendered);
+    assert_eq!(again.effective_media_server_ports().unwrap(), cfg.effective_media_server_ports().unwrap());
+    // List order does not change allocation (primary first, then
+    // registry order).
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=silo,ferrofin,jellyfin\nPRIMARY_MEDIA_SERVER=jellyfin\n",
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8097));
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8098));
+    let cfg = parse("MEDIA_SERVERS_ENABLED=Jellyfin, Ferrofin\n");
+    assert_eq!(cfg.effective_primary_media_server(), Some(MediaServer::Jellyfin));
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8097));
+}
+
+#[test]
+fn primary_keeps_canonical_plex_keeps_32400() {
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin,silo\nPRIMARY_MEDIA_SERVER=ferrofin\n",
+    );
+    assert_eq!(cfg.media_service, "ferrofin");
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8096));
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8097));
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8098));
+    // Primary Silo keeps its legacy 8090 bookmark; the 8096-family
+    // clusters from 8096.
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=silo,jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=silo\n",
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8090));
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8097));
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin,emby,plex,silo\nPRIMARY_MEDIA_SERVER=jellyfin\n",
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8097));
+    assert_eq!(cfg.media_server_port(MediaServer::Emby), Some(8098));
+    assert_eq!(cfg.media_server_port(MediaServer::Plex), Some(32400));
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8099));
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=plex,jellyfin\nPRIMARY_MEDIA_SERVER=plex\n",
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Plex), Some(32400));
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+}
+
+#[test]
+fn persisted_ports_never_move_and_reserve_while_disabled() {
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\nFERROFIN_PORT=19097\n",
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(19097));
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+    // Disabled server keeps its reservation: rendered, not handed
+    // to a newly enabled server, restored on re-enable.
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin\nFERROFIN_PORT=8097\n");
+    assert_eq!(cfg.ferrofin_port, Some(8097));
+    assert!(cfg.render().unwrap().contains("FERROFIN_PORT=\"8097\""));
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,silo\nPRIMARY_MEDIA_SERVER=jellyfin\nFERROFIN_PORT=8097\n",
+    );
+    assert_eq!(
+        cfg.media_server_port(MediaServer::Silo),
+        Some(8098),
+        "8097 is ferrofin's reservation even while disabled"
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8097));
+    // Duplicate persisted ports are an error naming both keys,
+    // even when one server is disabled.
+    let err = parse_err(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nJELLYFIN_PORT=8096\nFERROFIN_PORT=8096\n",
+    );
+    assert!(err.contains("JELLYFIN_PORT") && err.contains("FERROFIN_PORT"), "{err}");
+    let err = parse_err(
+        "MEDIA_SERVERS_ENABLED=jellyfin\nJELLYFIN_PORT=8096\nSILO_PORT=8096\n",
+    );
+    assert!(err.contains("SILO_PORT"), "{err}");
+    // A disabled server's reservation can push a not-yet-allocated
+    // primary off its canonical port rather than stealing it.
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin\nSILO_PORT=8096\n");
+    assert_eq!(cfg.jellyfin_port, Some(8097));
+    assert_eq!(cfg.silo_port, Some(8096));
+    assert!(parse_err("FERROFIN_PORT=0\n").contains("random port"));
+    assert!(parse_err("SILO_PORT=banana\n").contains("integer"));
+    let cfg = parse("MEDIA_SERVICE=silo\nSILO_PORT=\n");
+    assert_eq!(cfg.silo_port, Some(8090));
+}
+
+#[test]
+fn allocator_skips_reserved_dashboard_and_local_services() {
+    let cfg = parse(
+        "NYAMS_DASHBOARD_PORT=8096\nMEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\n",
+    );
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8097));
+    assert_eq!(cfg.media_server_port(MediaServer::Ferrofin), Some(8098));
+    let cfg = parse("NYAMS_DASHBOARD_PORT=8090\nMEDIA_SERVICE=silo\n");
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8091));
+    // Explicit persisted port colliding with the dashboard is kept
+    // (never silently moved) but warned about.
+    let cfg = parse(
+        "NYAMS_DASHBOARD_PORT=8096\nMEDIA_SERVERS_ENABLED=jellyfin\nJELLYFIN_PORT=8096\n",
+    );
+    assert_eq!(cfg.jellyfin_port, Some(8096));
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("collides with NYAMS_DASHBOARD_PORT")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+#[test]
+fn enabled_set_and_primary_validation() {
+    let err = parse_err("MEDIA_SERVERS_ENABLED=jellyfin\nPRIMARY_MEDIA_SERVER=silo\n");
+    assert!(err.contains(".env:2:PRIMARY_MEDIA_SERVER"), "{err}");
+    assert!(err.contains("not in MEDIA_SERVERS_ENABLED"), "{err}");
+    assert!(parse_err("MEDIA_SERVERS_ENABLED=jellyfin,jellyfin\n").contains("more than once"));
+    assert!(parse_err("MEDIA_SERVERS_ENABLED=jellyfin,,silo\n").contains("empty entry"));
+    assert!(parse_err("MEDIA_SERVERS_ENABLED=none,jellyfin\n").contains("cannot be combined"));
+    assert!(parse_err("MEDIA_SERVERS_ENABLED=banana\n").contains("unknown media server"));
+    assert!(parse_err("PRIMARY_MEDIA_SERVER=banana\n").contains("banana"));
+    // Enabled set only: first listed is primary, unless an explicit
+    // legacy MEDIA_SERVICE in the set says otherwise.
+    let cfg = parse("MEDIA_SERVERS_ENABLED=ferrofin,jellyfin\n");
+    assert_eq!(cfg.effective_primary_media_server(), Some(MediaServer::Ferrofin));
+    assert_eq!(cfg.media_service, "ferrofin");
+    let cfg = parse("MEDIA_SERVICE=silo\nMEDIA_SERVERS_ENABLED=jellyfin,silo\n");
+    assert_eq!(cfg.effective_primary_media_server(), Some(MediaServer::Silo));
+    assert_eq!(cfg.media_server_port(MediaServer::Silo), Some(8090));
+    assert_eq!(cfg.media_server_port(MediaServer::Jellyfin), Some(8096));
+    let cfg = parse("MEDIA_SERVICE=jellyfin\nPRIMARY_MEDIA_SERVER=ferrofin\n");
+    assert_eq!(cfg.effective_enabled_media_servers(), vec![MediaServer::Ferrofin]);
+    assert_eq!(cfg.media_service, "ferrofin");
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("supersedes MEDIA_SERVICE")),
+        "{:?}",
+        cfg.warnings
+    );
+    let cfg = parse(
+        "MEDIA_SERVICE=jellyfin\nMEDIA_SERVERS_ENABLED=jellyfin,silo\nPRIMARY_MEDIA_SERVER=silo\n",
+    );
+    assert_eq!(cfg.effective_primary_media_server(), Some(MediaServer::Silo));
+    assert_eq!(cfg.media_service, "silo");
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("superseded by PRIMARY_MEDIA_SERVER")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+#[test]
+fn empty_enabled_set_is_no_media_server() {
+    for raw in ["MEDIA_SERVERS_ENABLED=\n", "MEDIA_SERVERS_ENABLED=none\n"] {
+        let cfg = parse(raw);
+        assert!(cfg.effective_enabled_media_servers().is_empty(), "{raw}");
+        assert!(cfg.local_media_servers().is_empty(), "{raw}");
+        assert_eq!(cfg.effective_primary_media_server(), None, "{raw}");
+        assert!(!cfg.media_server_enabled, "rollback-safe: {raw}");
+        let again = parse(&cfg.render().unwrap());
+        assert!(again.effective_enabled_media_servers().is_empty(), "{raw}");
+        assert!(!again.media_server_enabled, "{raw}");
+    }
+    assert!(parse_err("MEDIA_SERVERS_ENABLED=none\nPRIMARY_MEDIA_SERVER=jellyfin\n")
+        .contains("not in MEDIA_SERVERS_ENABLED"));
+    let cfg = parse("MEDIA_SERVER_ENABLED=true\nMEDIA_SERVERS_ENABLED=none\n");
+    assert!(!cfg.media_server_enabled);
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("forced off")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+#[test]
+fn global_toggle_and_external_mode_gate_local_set() {
+    // Dormant (global toggle off): set is remembered, nothing
+    // media runs locally.
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\nMEDIA_SERVER_ENABLED=false\n",
+    );
+    assert_eq!(cfg.effective_enabled_media_servers().len(), 2);
+    assert!(cfg.local_media_servers().is_empty());
+    // External mode is primary-only: secondary still runs locally.
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\nMEDIA_SERVER_MODE=external\nMEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:8096\n",
+    );
+    assert_eq!(cfg.effective_enabled_media_servers().len(), 2);
+    assert_eq!(cfg.local_media_servers(), vec![MediaServer::Ferrofin]);
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("MEDIA_SERVER_MODE=external")
+            && w.contains("primary media server only")
+            && w.contains("still run locally")),
+        "{:?}",
+        cfg.warnings
+    );
+    // External primary is whichever server is primary, not the
+    // first enabled: ferrofin primary => jellyfin runs locally.
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=ferrofin\nMEDIA_SERVER_MODE=external\nMEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:8096\n",
+    );
+    assert_eq!(cfg.local_media_servers(), vec![MediaServer::Jellyfin]);
+    // A lone external primary runs nothing locally (legacy
+    // MEDIA_SERVICE spelling included), and dormant beats
+    // external: still nothing local, set remembered.
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin\nMEDIA_SERVER_MODE=external\nMEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:8096\n",
+    );
+    assert!(cfg.local_media_servers().is_empty());
+    let cfg = parse(
+        "MEDIA_SERVICE=plex\nMEDIA_SERVER_MODE=external\nMEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:32400\n",
+    );
+    assert!(cfg.local_media_servers().is_empty());
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\nMEDIA_SERVER_ENABLED=false\nMEDIA_SERVER_MODE=external\nMEDIA_SERVER_EXTERNAL_URL=http://127.0.0.1:8096\n",
+    );
+    assert_eq!(cfg.effective_enabled_media_servers().len(), 2);
+    assert!(cfg.local_media_servers().is_empty());
+    // Ferrofin warnings fire when it is enabled at all, not only
+    // as primary/legacy selection.
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\n",
+    );
+    assert!(cfg.warnings.iter().any(|w| w.contains("AniDB")), "{:?}", cfg.warnings);
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("without authentication")),
+        "{:?}",
+        cfg.warnings
+    );
+    assert!(
+        cfg.warnings
+            .iter()
+            .any(|w| w.contains("ferrofin:latest") && w.contains("one-way")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+#[test]
+fn lan_defaults_follow_enabled_set() {
+    // Unset LAN_SERVICES: every enabled media server, plus Seerr
+    // only when enabled. Admin UIs never default to LAN.
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin,ferrofin,silo\n");
+    let lan = cfg.effective_lan_services().unwrap();
+    assert_eq!(
+        lan,
+        ["ferrofin", "jellyfin", "silo"].iter().map(|s| s.to_string()).collect()
+    );
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin,ferrofin,silo\nSEERR_ENABLED=true\n");
+    assert!(cfg.effective_lan_services().unwrap().contains("seerr"));
+    let cfg = parse("MEDIA_SERVICE=silo\n");
+    assert_eq!(
+        cfg.effective_lan_services().unwrap(),
+        ["silo"].iter().map(|s| s.to_string()).collect()
+    );
+    // Explicit none = loopback-only; explicit list verbatim,
+    // including a disabled media server (applies on re-enable).
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nLAN_SERVICES=none\n");
+    assert!(cfg.effective_lan_services().unwrap().is_empty());
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin\nLAN_SERVICES=ferrofin,sonarr\n");
+    assert_eq!(
+        cfg.effective_lan_services().unwrap(),
+        ["ferrofin", "sonarr"].iter().map(|s| s.to_string()).collect()
+    );
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("admin UI")),
+        "sonarr LAN warning: {:?}",
+        cfg.warnings
+    );
+    let err = parse_err("LAN_SERVICES=jellyfin,nope\n");
+    assert!(err.contains(".env:1:LAN_SERVICES") && err.contains("nope"), "{err}");
+    assert!(parse_err("LAN_SERVICES=none,jellyfin\n").contains("cannot be combined"));
+}
+
+#[test]
+fn set_media_servers_atomic_toggle_path() {
+    let mut cfg = parse("MEDIA_SERVICE=jellyfin\n");
+    // Enable Ferrofin+Silo alongside: cluster ports allocated and
+    // persisted, primary and legacy mirror unchanged.
+    cfg.set_media_servers(
+        vec![MediaServer::Jellyfin, MediaServer::Ferrofin, MediaServer::Silo],
+        Some(MediaServer::Jellyfin),
+    )
+    .unwrap();
+    assert_eq!(cfg.ferrofin_port, Some(8097));
+    assert_eq!(cfg.silo_port, Some(8098));
+    assert_eq!(cfg.media_service, "jellyfin");
+    cfg.set_media_servers(
+        vec![MediaServer::Jellyfin, MediaServer::Ferrofin, MediaServer::Silo],
+        Some(MediaServer::Silo),
+    )
+    .unwrap();
+    assert_eq!(cfg.media_service, "silo");
+    assert_eq!(cfg.jellyfin_port, Some(8096));
+    assert_eq!(cfg.silo_port, Some(8098), "persisted port survives primary switch");
+    cfg.set_media_servers(vec![MediaServer::Silo], None).unwrap();
+    assert_eq!(cfg.effective_primary_media_server(), Some(MediaServer::Silo));
+    assert_eq!(cfg.ferrofin_port, Some(8097));
+    assert_eq!(cfg.jellyfin_port, Some(8096));
+    assert!(cfg
+        .set_media_servers(vec![MediaServer::Jellyfin], Some(MediaServer::Silo))
+        .is_err());
+    assert!(cfg
+        .set_media_servers(vec![MediaServer::Jellyfin, MediaServer::Jellyfin], None)
+        .is_err());
+    cfg.set_media_servers(vec![], None).unwrap();
+    assert!(!cfg.media_server_enabled);
+    assert!(cfg.effective_enabled_media_servers().is_empty());
+    let mut cfg = parse("MEDIA_SERVICE=plex\n");
+    assert!(!cfg.migrate_media_servers().unwrap(), "already migrated at parse");
+}
+
+#[test]
+fn media_vaapi_auto_on_off() {
+    // Default auto: /dev/dri passthrough only when the host has one
+    // (resolved by the caller, never in pure compose render).
+    let cfg = parse("");
+    assert_eq!(cfg.media_vaapi, "auto");
+    assert!(Config::KNOWN_KEYS.contains(&"MEDIA_VAAPI"));
+    for (raw, want) in [
+        ("MEDIA_VAAPI=auto\n", "auto"),
+        ("MEDIA_VAAPI=ON\n", "on"),
+        ("MEDIA_VAAPI=true\n", "on"),
+        ("MEDIA_VAAPI=yes\n", "on"),
+        ("MEDIA_VAAPI=1\n", "on"),
+        ("MEDIA_VAAPI=Off\n", "off"),
+        ("MEDIA_VAAPI=false\n", "off"),
+        ("MEDIA_VAAPI=0\n", "off"),
+    ] {
+        assert_eq!(parse(raw).media_vaapi, want, "{raw}");
+    }
+    let cfg = parse("MEDIA_VAAPI=on\n");
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("MEDIA_VAAPI=\"on\""), "{rendered}");
+    assert_eq!(parse(&rendered).media_vaapi, "on");
+    let err = parse_err("MEDIA_VAAPI=banana\n");
+    assert!(err.contains("MEDIA_VAAPI"), "{err}");
+    // Forced on with neither Jellyfin nor Ferrofin enabled warns
+    // (it would silently do nothing); with one enabled it does not.
+    let cfg = parse("MEDIA_SERVERS_ENABLED=plex\nMEDIA_VAAPI=on\n");
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("MEDIA_VAAPI=on")),
+        "{:?}",
+        cfg.warnings
+    );
+    let cfg = parse("MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nMEDIA_VAAPI=on\n");
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("MEDIA_VAAPI=on but")),
+        "{:?}",
+        cfg.warnings
+    );
+    let cfg = parse("MEDIA_SERVICE=ferrofin\nMEDIA_VAAPI=on\n");
+    assert_eq!(cfg.media_vaapi, "on");
+    assert!(
+        cfg.warnings
+            .iter()
+            .any(|w| w.contains("ferrofin:latest") && w.contains("one-way")),
+        "{:?}",
+        cfg.warnings
+    );
 }

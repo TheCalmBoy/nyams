@@ -3,12 +3,18 @@ name = "nyams-doctor"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.74"
-description = "Nyams Rust doctor: std-only health checks, real API probes, fix per row"
+description = "Nyams Rust doctor: health checks, real API probes, fix per row"
 license = "MIT"
 
 [dependencies]
 # Single source for known .env keys (schema table); zero-dep itself.
 nyams-config = { path = "../config" }
+# Single source for Arr/qBittorrent HTTP transport (ureq, proxy
+# bypassed, redirects refused), JSON (serde_json re-export), and
+# host/login/version classification. Doctor keeps only its outcome
+# wording and diagnosis logic; it hand-rolls no HTTP/JSON/classify
+# copy that could drift from reconcile's.
+nyams-arr = { path = "../arr" }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -19,5 +25,8 @@ unnested_or_patterns = "allow"
 
 [dev-dependencies]
 # Tests construct/compare against the config crate directly
-# (env parser equivalence, qBittorrent.conf hints).
+# (env parser equivalence, qBittorrent.conf hints) and against
+# nyams-arr's shared classification (doctor outcomes must name
+# the same cases reconcile does).
 nyams-config = { path = "../config" }
+nyams-arr = { path = "../arr" }

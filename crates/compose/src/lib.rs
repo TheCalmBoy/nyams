@@ -1,31 +1,21 @@
-//! Nyams compose generation (Rust rewrite, squad B).
+//! Compose generation: pure `render(&Config) -> Result<Rendered, Error>`.
+//! Host facts (paths, uid, rootless) arrive in `Config`; no podman, clock,
+//! or process-env reads. The one fs touch canonicalizes existing custom-
+//! volume bind sources, so a symlink cannot smuggle a secret mount past
+//! the lexical allowlist. Validation runs before any byte is produced.
 //!
-//! Pure function: `render(&Config) -> Result<Rendered, Error>`.
-//! No podman, no clock, no process-env reads — every host fact
-//! (paths, uid, rootless) arrives in `Config`, so golden tests catch
-//! host leakage. The one fs touch is custom-service volume
-//! validation canonicalizing existing bind sources, so a symlink
-//! inside the media/install tree cannot smuggle a secret mount past
-//! the lexical allowlist (S1-6). Validation runs before any byte is
-//! produced; on error the caller writes nothing.
-//!
-//! Fixes vs the Python template+dict-mutation base (design:
-//! nyams-rust-compose-trash-design.md):
-//! - explicit `networks.nyams`, service-name DNS; no pasta extra_hosts,
-//!   no Seerr `network_mode: host` exemption (bridge + loopback default)
-//! - identical `${MEDIA_DIRECTORY}:/data` in every media container
-//!   (Silo was `/mnt/media`, external qBit added `/external-downloads`)
-//! - qBit torrent port 6881 tcp+udp published (was missing: no peers)
-//! - recyclarr 7982 dead port removed; unpackerr webserver unpublished
-//! - healthcheck on every service; gluetun health-gated depends_on
-//! - custom-service ports require loopback host_ip in every form
-//!   (dict-without-host_ip / bare string bound 0.0.0.0 in Python)
-//! - port collisions validated incl. dashboard port, before write
-//! - labels: `nyams.install-id` everywhere (destroy/remove safety),
-//!   watchtower label scoped, never gluetun/watchtower/custom
-//! - `stop_grace_period: 30s` on every service: Jellyfin/Arr flush
-//!   databases on SIGTERM and the 10s compose default SIGKILLs them
-//!   mid-write
+//! Invariants: explicit `networks.nyams` with service-name DNS; loopback
+//! binds unless a service is named in `LAN_SERVICES` (custom services are
+//! always loopback); identical `${MEDIA_DIRECTORY}:/data` in every media
+//! container; healthchecks everywhere, gluetun tenants health-gated;
+//! `nyams.install-id` labels everywhere; `stop_grace_period: 30s` so
+//! Jellyfin/Arr flush databases before SIGKILL. Media servers are an
+//! enabled set with one primary: concurrent servers get allocated host
+//! ports, container ports never move, a lone legacy server renders
+//! byte-identical. Ferrofin floats on `:latest` like Jellyfin; its
+//! one-way DB migrations are guarded by `nyams update`'s pre-upgrade
+//! backup, and an image-override pin warns. Jellyfin/Ferrofin share
+//! VAAPI `/dev/dri` wiring when the caller resolved `MEDIA_VAAPI`.
 
 pub mod yaml;
 
@@ -34,7 +24,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use yaml::Yaml;
 
-// ---------------------------------------------------------------- types
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -43,13 +32,206 @@ pub enum Mode {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MediaService {
     Jellyfin,
+    Ferrofin,
     Emby,
     Plex,
     Silo,
     None,
+}
+
+/// Mirrors nyams-config's `MEDIA_SERVER_REGISTRY` (no shared dep between
+/// zero-dependency crates); both crates' tests pin the identical table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaServerSpec {
+    pub service: MediaService,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub canonical_host_port: u16,
+    /// Port inside the container; never moves when host ports are
+    /// allocated around a concurrent server.
+    pub container_port: u16,
+    pub port_key: &'static str,
+    pub lan_by_default: bool,
+}
+
+pub const MEDIA_SERVER_REGISTRY: &[MediaServerSpec] = &[
+    MediaServerSpec { service: MediaService::Jellyfin, name: "jellyfin", label: "Jellyfin", canonical_host_port: 8096, container_port: 8096, port_key: "JELLYFIN_PORT", lan_by_default: true },
+    MediaServerSpec { service: MediaService::Ferrofin, name: "ferrofin", label: "Ferrofin", canonical_host_port: 8096, container_port: 8096, port_key: "FERROFIN_PORT", lan_by_default: true },
+    MediaServerSpec { service: MediaService::Emby, name: "emby", label: "Emby", canonical_host_port: 8096, container_port: 8096, port_key: "EMBY_PORT", lan_by_default: true },
+    // 32400 is the ecosystem-standard Plex port; never clustered.
+    MediaServerSpec { service: MediaService::Plex, name: "plex", label: "Plex", canonical_host_port: 32400, container_port: 32400, port_key: "PLEX_PORT", lan_by_default: true },
+    // Lone Silo publishes 8090 (8080 is SABnzbd's); it listens on
+    // 8080 inside the container.
+    MediaServerSpec { service: MediaService::Silo, name: "silo", label: "Silo", canonical_host_port: 8090, container_port: 8080, port_key: "SILO_PORT", lan_by_default: true },
+];
+
+/// Cluster base for additional media servers' host ports.
+pub const MEDIA_PORT_CLUSTER_BASE: u16 = 8096;
+
+pub const KNOWN_SERVICES: &[&str] = &[
+    "jellyfin","ferrofin","emby","plex","silo","seerr","sonarr","radarr","lidarr","bazarr",
+    "prowlarr","qbittorrent","sabnzbd","flaresolverr","unpackerr","recyclarr","watchtower","holyarrs","unarr","scryer",
+    "gluetun","holyarrs","unarr","scryer",
+];
+/// Local/LAN bypass injected with every per-service proxy (mirror of
+/// nyams-config NO_PROXY; zero-dep crates, tests pin equality by value).
+pub const NO_PROXY: &str = "localhost,127.0.0.1,::1,host.containers.internal,host.docker.internal,.local,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,jellyfin,ferrofin,emby,plex,silo,seerr,sonarr,radarr,lidarr,bazarr,prowlarr,qbittorrent,sabnzbd,flaresolverr,unpackerr,recyclarr,holyarrs,unarr,scryer,gluetun";
+
+pub const LAN_OPT_IN_SERVICES: &[&str] = &[
+    "jellyfin", "ferrofin", "emby", "plex", "silo", "seerr", "sonarr", "radarr", "lidarr",
+    "bazarr", "prowlarr", "qbittorrent", "sabnzbd", "flaresolverr", "holyarrs", "unarr", "scryer",
+];
+
+impl MediaService {
+    pub const ALL: [MediaService; 5] = [
+        MediaService::Jellyfin,
+        MediaService::Ferrofin,
+        MediaService::Emby,
+        MediaService::Plex,
+        MediaService::Silo,
+    ];
+
+    pub fn spec(self) -> Option<&'static MediaServerSpec> {
+        MEDIA_SERVER_REGISTRY.iter().find(|s| s.service == self)
+    }
+    pub fn name(self) -> Option<&'static str> {
+        self.spec().map(|s| s.name)
+    }
+    pub fn from_name(name: &str) -> Option<MediaService> {
+        let name = name.trim().to_ascii_lowercase();
+        MEDIA_SERVER_REGISTRY
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.service)
+    }
+    pub fn canonical_host_port(self) -> Option<u16> {
+        self.spec().map(|s| s.canonical_host_port)
+    }
+    pub fn container_port(self) -> Option<u16> {
+        self.spec().map(|s| s.container_port)
+    }
+}
+
+/// Default LAN set when `LAN_SERVICES` is unset/empty: enabled media
+/// servers plus Seerr. `render` takes the LAN set explicitly (loopback
+/// unless named), so callers resolve the default here / in nyams-config.
+pub fn default_lan_services(
+    enabled_media: &[MediaService],
+    seerr_enabled: bool,
+) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = enabled_media
+        .iter()
+        .filter_map(|s| s.spec())
+        .filter(|s| s.lan_by_default)
+        .map(|s| s.name.to_string())
+        .collect();
+    if seerr_enabled {
+        out.insert("seerr".to_string());
+    }
+    out
+}
+
+/// Allocate media host ports (same rules as nyams-config; tests pin both):
+/// persisted ports never move; primary/lone server keeps its canonical
+/// port when free, Plex keeps 32400, others cluster from 8096 skipping
+/// `reserved`. Order: primary first, then registry order.
+pub fn allocate_media_ports(
+    enabled: &[MediaService],
+    primary: Option<MediaService>,
+    explicit: &BTreeMap<MediaService, u16>,
+    reserved: &BTreeSet<u16>,
+) -> Result<BTreeMap<MediaService, u16>, Error> {
+    let mut seen = BTreeSet::new();
+    for server in enabled {
+        if server.spec().is_none() {
+            return err("MediaService::None cannot be in the enabled media-server set");
+        }
+        if !seen.insert(*server) {
+            return err(format!(
+                "media server {:?} is enabled more than once",
+                server.name().unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(p) = primary {
+        if !enabled.contains(&p) {
+            return err(format!(
+                "primary media server {:?} is not in the enabled media servers ({})",
+                p.name().unwrap_or_default(),
+                enabled
+                    .iter()
+                    .filter_map(|s| s.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    let mut explicit_owner: BTreeMap<u16, MediaService> = BTreeMap::new();
+    for (server, port) in explicit {
+        let Some(spec) = server.spec() else {
+            return err("persisted port for MediaService::None is invalid");
+        };
+        if *port == 0 {
+            return err(format!(
+                "{}=0 would pick a random port; set an explicit port 1-65535",
+                spec.port_key
+            ));
+        }
+        if let Some(other) = explicit_owner.insert(*port, *server) {
+            return err(format!(
+                "{} and {} both persist host port {port}; persisted media-server ports must be unique",
+                other.spec().map(|s| s.port_key).unwrap_or_default(),
+                spec.port_key
+            ));
+        }
+    }
+    let primary = primary.or_else(|| enabled.first().copied());
+    let mut order: Vec<MediaService> = Vec::with_capacity(enabled.len());
+    if let Some(p) = primary {
+        order.push(p);
+    }
+    for server in MediaService::ALL {
+        if enabled.contains(&server) && Some(server) != primary {
+            order.push(server);
+        }
+    }
+    let mut used: BTreeSet<u16> = reserved.clone();
+    for server in enabled {
+        if let Some(port) = explicit.get(server) {
+            used.insert(*port);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for server in order {
+        if let Some(port) = explicit.get(&server) {
+            out.insert(server, *port);
+            continue;
+        }
+        let spec = server.spec().expect("enabled servers are real");
+        let start = if Some(server) == primary
+            || enabled.len() == 1
+            || server == MediaService::Plex
+        {
+            spec.canonical_host_port
+        } else {
+            MEDIA_PORT_CLUSTER_BASE
+        };
+        let mut port = start;
+        while used.contains(&port) {
+            port = port.checked_add(1).ok_or_else(|| {
+                Error(format!(
+                    "no free host port at or above {start} for {}",
+                    spec.name
+                ))
+            })?;
+        }
+        used.insert(port);
+        out.insert(server, port);
+    }
+    Ok(out)
 }
 
 /// TRaSH layout or the user's existing tree, mapped under /data.
@@ -66,7 +248,6 @@ pub enum Layout {
 }
 
 impl Layout {
-    /// Container paths: (tv root, movies root, music root, torrent save root)
     pub fn paths(&self) -> (String, String, String, String) {
         match self {
             Layout::Trash => (
@@ -141,18 +322,25 @@ pub struct Config {
     pub media_directory: String,
     pub install_directory: String,
     pub install_id: String,
-    /// Compose project name. `nyams` for the default install (bare
-    /// container names, network `nyams` — no migration); a suffixed
-    /// `nyams-<hash>` for other installs, which also prefixes
-    /// container names and renames the network so installs cannot
-    /// collide. Derived by nyams-podman, never user input.
+    /// `nyams` for the default install (bare names, no migration);
+    /// `nyams-<hash>` otherwise, prefixing container/network names so
+    /// installs cannot collide. Derived by nyams-podman, never user input.
     pub project_name: String,
     pub puid: u32,
     pub pgid: u32,
     pub tz: String,
     /// Rootless podman: PUID/PGID rewritten to 0 all-or-none.
     pub rootless: bool,
+    /// Legacy single selection, used only when `media_services` is `None`.
     pub media_service: MediaService,
+    /// Enabled set. `None` = legacy `media_service`; `Some(vec![])` = none.
+    pub media_services: Option<Vec<MediaService>>,
+    /// Primary (Seerr/reconcile wiring, legacy mirror); must be enabled.
+    /// `None` = legacy selection, else first enabled.
+    pub primary_media_service: Option<MediaService>,
+    /// Persisted allocated host ports, incl. disabled servers' reservations.
+    /// Missing entries are allocated at render; present ones never move.
+    pub media_server_ports: BTreeMap<MediaService, u16>,
     pub sonarr: Mode,
     pub radarr: Mode,
     pub lidarr: Mode,
@@ -162,6 +350,12 @@ pub struct Config {
     pub sabnzbd: Mode,
     pub flaresolverr: Mode,
     pub seerr: bool,
+    pub holyarrs: bool,
+    pub unarr: bool,
+    pub scryer: bool,
+    pub holyarrs_port: u16,
+    pub scryer_port: u16,
+    pub holyarrs_metadata_mode: String,
     pub unpackerr: bool,
     pub recyclarr: bool,
     pub watchtower: bool,
@@ -170,15 +364,26 @@ pub struct Config {
     pub use_sabnzbd_vpn: bool,
     pub vpn_has_credentials: bool,
     pub layout: Layout,
-    /// Services explicitly opted into LAN publishing (0.0.0.0).
     pub lan_services: BTreeSet<String>,
     pub dashboard_port: u16,
-    /// Raw `NYAMS_IMAGE_OVERRIDES` value; parsed+validated here.
     pub image_overrides: String,
     pub custom_services: Vec<CustomService>,
     pub disabled_custom_services: BTreeSet<String>,
-    /// External qBit save path on host, if external mode.
     pub external_qbit_save_path: Option<String>,
+    /// VAAPI passthrough, already resolved by the caller from
+    /// `MEDIA_VAAPI` against the host's `/dev/dri` — render is pure and
+    /// must never stat the host, so `auto` without `/dev/dri` arrives
+    /// as `false` and the compose stays startable there.
+    pub vaapi_passthrough: bool,
+    /// `group_add` for the render node when VAAPI is on. Prefer host
+    /// numeric GIDs: a group *name* is looked up in the container image
+    /// (a slim image may lack `render`), a numeric GID always works.
+    pub vaapi_group_add: Vec<String>,
+    /// Per-service proxy container URL (loopback already rewritten to
+    /// host gateway by caller). Injected as HTTP(S)_PROXY/ALL_PROXY +
+    /// NO_PROXY local bypass. May carry credentials: compose file is
+    /// written 0600 when any proxy is assigned.
+    pub service_proxies: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -193,6 +398,9 @@ impl Default for Config {
             tz: "Europe/Berlin".into(),
             rootless: true,
             media_service: MediaService::Jellyfin,
+            media_services: None,
+            primary_media_service: None,
+            media_server_ports: BTreeMap::new(),
             sonarr: Mode::Local,
             radarr: Mode::Local,
             lidarr: Mode::Local,
@@ -202,6 +410,12 @@ impl Default for Config {
             sabnzbd: Mode::Disabled,
             flaresolverr: Mode::Local,
             seerr: false,
+            holyarrs: false,
+            unarr: false,
+            scryer: false,
+            holyarrs_port: 6262,
+            scryer_port: 8181,
+            holyarrs_metadata_mode: "own".into(),
             unpackerr: false,
             recyclarr: false,
             watchtower: false,
@@ -216,7 +430,87 @@ impl Default for Config {
             custom_services: Vec::new(),
             disabled_custom_services: BTreeSet::new(),
             external_qbit_save_path: None,
+            vaapi_passthrough: false,
+            vaapi_group_add: vec!["render".into(), "video".into()],
+            service_proxies: BTreeMap::new(),
         }
+    }
+}
+
+impl Config {
+    pub fn enabled_media_servers(&self) -> Vec<MediaService> {
+        match &self.media_services {
+            Some(set) => set.clone(),
+            None => match self.media_service {
+                MediaService::None => Vec::new(),
+                server => vec![server],
+            },
+        }
+    }
+
+    pub fn effective_primary_media_server(&self) -> Option<MediaService> {
+        let set = self.enabled_media_servers();
+        if let Some(primary) = self.primary_media_service {
+            if set.contains(&primary) {
+                return Some(primary);
+            }
+        }
+        if self.media_services.is_none() && set.len() == 1 {
+            return set.first().copied();
+        }
+        set.first().copied()
+    }
+
+    /// Ports the allocator must not hand out (dashboard, custom, enabled
+    /// local non-media, disabled media servers' persisted ports).
+    fn reserved_ports(&self) -> BTreeSet<u16> {
+        let mut reserved = BTreeSet::from([self.dashboard_port]);
+        for (mode, port) in [
+            (self.sonarr, 8989),
+            (self.radarr, 7878),
+            (self.lidarr, 8686),
+            (self.bazarr, 6767),
+            (self.prowlarr, 9696),
+            (self.qbittorrent, 8081),
+            (self.sabnzbd, 8080),
+            (self.flaresolverr, 8191),
+        ] {
+            if mode == Mode::Local {
+                reserved.insert(port);
+            }
+        }
+        if self.qbittorrent == Mode::Local {
+            reserved.insert(6881); // torrent peer port, tcp+udp
+        }
+        if self.seerr {
+            reserved.insert(5055);
+        }
+        for custom in &self.custom_services {
+            if self.disabled_custom_services.contains(&custom.name) {
+                continue;
+            }
+            for port in &custom.ports {
+                reserved.insert(port.host);
+            }
+        }
+        let enabled = self.enabled_media_servers();
+        for (server, port) in &self.media_server_ports {
+            if !enabled.contains(server) {
+                reserved.insert(*port);
+            }
+        }
+        reserved
+    }
+
+    pub fn allocated_media_server_ports(
+        &self,
+    ) -> Result<BTreeMap<MediaService, u16>, Error> {
+        allocate_media_ports(
+            &self.enabled_media_servers(),
+            self.effective_primary_media_server(),
+            &self.media_server_ports,
+            &self.reserved_ports(),
+        )
     }
 }
 
@@ -227,10 +521,12 @@ pub struct DesiredState {
     pub movies_root: String,
     pub music_root: String,
     pub torrent_save_root: String,
-    /// qBit/SAB category -> save path.
     pub categories: BTreeMap<String, String>,
     pub services: Vec<String>,
     pub lan_exposed: Vec<String>,
+    pub media_servers: Vec<String>,
+    pub primary_media_server: Option<String>,
+    pub media_server_ports: BTreeMap<String, u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,7 +550,6 @@ fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error(msg.into()))
 }
 
-// ------------------------------------------------------------ validation
 
 fn valid_container_name(name: &str) -> bool {
     // Also blocks flag injection: "--all" must never reach podman argv.
@@ -284,7 +579,6 @@ fn valid_image_ref(image: &str) -> bool {
             return false;
         }
     }
-    // Split tag: colon after last '/'.
     let (repo, tag) = match name_tag.rfind(':') {
         Some(i) if !name_tag[i..].contains('/') => (&name_tag[..i], Some(&name_tag[i + 1..])),
         _ => (name_tag, None),
@@ -298,7 +592,6 @@ fn valid_image_ref(image: &str) -> bool {
             return false;
         }
     }
-    // Repo: host[:port]/path... at least one '/', lowercase components.
     let mut parts = repo.split('/');
     let host = parts.next().unwrap_or("");
     let host_name = host.split(':').next().unwrap_or("");
@@ -370,6 +663,40 @@ fn validate_config(cfg: &Config) -> Result<(), Error> {
             cfg.install_directory
         ));
     }
+    // Media/install overlap: every media container mounts
+    // MEDIA_DIRECTORY at /data, so media == install (or media an
+    // ancestor of install, e.g. media=$HOME) hands /data/.env —
+    // every API key and the admin password — to every container.
+    // Reject lexically-normalized and canonicalized spellings
+    // (../, //, trailing slash, symlinked ancestor) alike. The
+    // reverse (media inside install) does not mount .env and
+    // stays allowed.
+    {
+        fn normalized(path: &str) -> PathBuf {
+            let mut out = PathBuf::from("/");
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => { out.pop(); }
+                    _ => out.push(part),
+                }
+            }
+            out
+        }
+        let media_lex = normalized(&cfg.media_directory);
+        let install_lex = normalized(&cfg.install_directory);
+        let media_canon = canonical_nearest(&media_lex);
+        let install_canon = canonical_nearest(&install_lex);
+        if install_lex.starts_with(&media_lex) || install_canon.starts_with(&media_canon) {
+            return err(format!(
+                "MEDIA_DIRECTORY {:?} contains INSTALL_DIRECTORY {:?}: media containers \
+                 mount MEDIA_DIRECTORY at /data, which would expose the install \
+                 directory's .env secrets inside every container; choose a media \
+                 directory outside the install directory",
+                cfg.media_directory, cfg.install_directory
+            ));
+        }
+    }
     if cfg.puid == 0 || cfg.pgid == 0 {
         return err(format!(
             "PUID/PGID must not be 0 (root), got {}/{}",
@@ -412,6 +739,48 @@ fn validate_config(cfg: &Config) -> Result<(), Error> {
             }
         }
     }
+    {
+        let enabled = cfg.enabled_media_servers();
+        let mut seen = BTreeSet::new();
+        for server in &enabled {
+            if server.spec().is_none() {
+                return err(
+                    "MediaService::None cannot be in the enabled media-server set;                      use an empty set for no media server",
+                );
+            }
+            if !seen.insert(*server) {
+                return err(format!(
+                    "media server {:?} is enabled more than once",
+                    server.name().unwrap_or_default()
+                ));
+            }
+        }
+        if let Some(primary) = cfg.primary_media_service {
+            if !enabled.contains(&primary) {
+                return err(format!(
+                    "primary media server {:?} is not in the enabled media servers ({})",
+                    primary.name().unwrap_or_default(),
+                    enabled
+                        .iter()
+                        .filter_map(|s| s.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        // Persisted-port shape (uniqueness is the allocator's job).
+        for (server, port) in &cfg.media_server_ports {
+            let Some(spec) = server.spec() else {
+                return err("persisted port for MediaService::None is invalid");
+            };
+            if *port == 0 {
+                return err(format!(
+                    "{}=0 would pick a random port; set an explicit port 1-65535",
+                    spec.port_key
+                ));
+            }
+        }
+    }
     if cfg.use_vpn && !cfg.vpn_has_credentials {
         return err("USE_VPN is on but no VPN credentials are configured");
     }
@@ -424,7 +793,6 @@ fn validate_config(cfg: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-// --------------------------------------------------------------- catalog
 
 struct Service {
     image: String,
@@ -432,6 +800,9 @@ struct Service {
     volumes: Vec<String>,
     ports: Vec<PortSpec>,
     healthcheck_url: Option<String>,
+    /// Full healthcheck test argv override for images without curl
+    /// (Ferrofin: bash /dev/tcp HTTP probe). Wins over healthcheck_url.
+    healthcheck_cmd: Option<Vec<String>>,
     depends_on_healthy: Vec<String>,
     network_mode: Option<String>,
     /// Extra DNS names on the nyams bridge (gluetun carries its netns
@@ -439,6 +810,7 @@ struct Service {
     network_aliases: Vec<String>,
     cap_add: Vec<String>,
     devices: Vec<String>,
+    group_add: Vec<String>,
     user: Option<String>,
     media_mount: bool,
 }
@@ -451,11 +823,13 @@ impl Service {
             volumes: Vec::new(),
             ports: Vec::new(),
             healthcheck_url: None,
+            healthcheck_cmd: None,
             depends_on_healthy: Vec::new(),
             network_mode: None,
             network_aliases: Vec::new(),
             cap_add: Vec::new(),
             devices: Vec::new(),
+            group_add: Vec::new(),
             user: None,
             media_mount: false,
         }
@@ -466,7 +840,21 @@ impl Service {
         }
         self
     }
-    fn linuxserver(mut self, cfg: &Config, name: &str, port: u16, health_path: &str) -> Self {
+    fn linuxserver(self, cfg: &Config, name: &str, port: u16, health_path: &str) -> Self {
+        self.linuxserver_host_port(cfg, name, port, port, health_path)
+    }
+    /// As `linuxserver`, but the published host port may differ
+    /// from the container port (concurrent media servers: only the
+    /// host side moves; the healthcheck stays on the container
+    /// port, inside the container's netns).
+    fn linuxserver_host_port(
+        mut self,
+        cfg: &Config,
+        name: &str,
+        host_port: u16,
+        container_port: u16,
+        health_path: &str,
+    ) -> Self {
         let (puid, pgid) = ids(cfg);
         self.environment.insert("PUID".into(), puid);
         self.environment.insert("PGID".into(), pgid);
@@ -476,8 +864,14 @@ impl Service {
         self.media_mount = true;
         self.volumes
             .push(format!("${{INSTALL_DIRECTORY}}/config/{name}:/config"));
-        self.ports.push(PortSpec::loopback(port));
-        self.healthcheck_url = Some(format!("http://127.0.0.1:{port}{health_path}"));
+        self.ports.push(PortSpec {
+            host_ip: Some("127.0.0.1".into()),
+            host: host_port,
+            container: container_port,
+            udp: false,
+        });
+        self.healthcheck_url =
+            Some(format!("http://127.0.0.1:{container_port}{health_path}"));
         self
     }
 }
@@ -490,51 +884,99 @@ fn ids(cfg: &Config) -> (String, String) {
     }
 }
 
-// NYAMS_ADMIN_PASSWORD is the dashboard credential and is deliberately
-// never injected into any container's environment: a compromised media
-// container / `podman inspect` must not yield control of the whole stack.
-// First-run provisioning (nyams crate `provision`) pre-seeds each local
-// service's own config file (Servarr config.xml ApiKey, qBittorrent.conf
-// PBKDF2 hash of the distinct QBITTORRENT_PASSWORD) before first start,
-// so no init scripts are mounted and no service needs the dashboard
-// password. API keys are likewise never injected into any
-// container's environment — not even a service's own, and never
-// another service's (Prowlarr/Bazarr used to receive the Arr keys):
-// provisioning seeds each key into that service's own config file
-// (Servarr config.xml, Bazarr config.yaml incl. its Sonarr/Radarr
-// wiring) and reconcile registers Prowlarr applications over the
-// API, so no container reads a key from its environment. An env
-// copy would only widen exposure (`podman inspect`, a compromised
-// container, child-process env) for zero function. Secrets that
-// stay in env are the ones the image itself consumes (Silo
-// SECRET_KEY, gluetun VPN credentials).
+// Secrets are never injected into any container's environment — not the
+// dashboard password, not API keys (not even a service's own). First-run
+// provisioning seeds each key/password into that service's own config
+// file and reconcile wires Prowlarr over the API, so an env copy would
+// only widen exposure (`podman inspect`, a compromised container,
+// child-process env) for zero function. Env keeps only what the image
+// itself consumes (Silo SECRET_KEY, gluetun VPN credentials).
 
-fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, Service> {
-    let mut s: BTreeMap<String, Service> = BTreeMap::new();
+/// VAAPI wiring, identical for Jellyfin and Ferrofin (switching or
+/// running both must not silently lose the iGPU). Only when the caller
+/// resolved `MEDIA_VAAPI` on — never unconditional, a missing `/dev/dri`
+/// would fail container start. Emby/Plex/Silo are deliberately not wired.
+fn apply_vaapi(cfg: &Config, svc: &mut Service) {
+    if cfg.vaapi_passthrough {
+        svc.devices.push("/dev/dri:/dev/dri".into());
+        svc.group_add.extend(cfg.vaapi_group_add.iter().cloned());
+    }
+}
+
+/// Ferrofin floats on `:latest` like Jellyfin. Its DB migrations are
+/// one-way, so the safety net is `nyams update`'s pre-upgrade backup,
+/// not a pin; a user pin via `NYAMS_IMAGE_OVERRIDES` warns in `render`.
+pub const FERROFIN_IMAGE: &str = "ghcr.io/mangoleaf/ferrofin:latest";
+
+/// One media server at its allocated host port. Concurrency moves only
+/// the published host port, so a lone server renders as before.
+fn build_media_service(
+    cfg: &Config,
+    server: MediaService,
+    host_port: u16,
+    user: &str,
+) -> Service {
     let (puid, pgid) = ids(cfg);
-    let user = format!("{puid}:{pgid}");
-
-    // Media server: exactly one (XOR by construction of the enum).
-    match cfg.media_service {
+    match server {
         MediaService::Jellyfin => {
-            let svc = Service::new("lscr.io/linuxserver/jellyfin:latest")
+            let mut svc = Service::new("lscr.io/linuxserver/jellyfin:latest")
                 .env(&[("VERSION", "docker")])
-                .linuxserver(cfg, "jellyfin", 8096, "/health");
-            s.insert("jellyfin".into(), svc);
+                .linuxserver_host_port(cfg, "jellyfin", host_port, 8096, "/health");
+            apply_vaapi(cfg, &mut svc);
+            svc
         }
-        MediaService::Emby => {
-            let svc = Service::new("lscr.io/linuxserver/emby:latest")
-                .env(&[("VERSION", "docker")])
-                .linuxserver(cfg, "emby", 8096, "/");
-            s.insert("emby".into(), svc);
+        MediaService::Ferrofin => {
+            // Official GHCR image, floating :latest like Jellyfin;
+            // one-way DB migrations are guarded by `nyams update`'s
+            // backup (see update.rs). Not linuxserver: no PUID/PGID
+            // handling, runs as uid 1000, so compose `user:` carries
+            // PUID:PGID (rootless 0:0 maps to the host user). State at
+            // /config, media stays /data so adopted Jellyfin library
+            // paths remain valid. Admin password seeded from the distinct
+            // FERROFIN_ADMIN_PASSWORD (fresh DB only, never the dashboard
+            // password). No curl/wget: healthcheck is a bash /dev/tcp probe
+            // (explicit `bash` — the slim image's sh is dash, no /dev/tcp).
+            // FERROFIN_PORT here is the container port (8096 always); the
+            // persisted .env FERROFIN_PORT is the host port, not interpolated.
+            let mut svc = Service::new(FERROFIN_IMAGE).env(&[
+                ("TZ", "${TZ}"),
+                ("FERROFIN_DATA_DIR", "/config"),
+                ("FERROFIN_PORT", "8096"),
+                ("FERROFIN_ADMIN_USER", "admin"),
+                ("FERROFIN_ADMIN_PASSWORD", "${FERROFIN_ADMIN_PASSWORD}"),
+                ("FERROFIN_LOG_FORMAT", "text"),
+            ]);
+            svc.user = Some(user.to_string());
+            svc.volumes.push("/etc/localtime:/etc/localtime:ro".into());
+            svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
+            svc.media_mount = true;
+            svc.volumes
+                .push("${INSTALL_DIRECTORY}/config/ferrofin:/config".into());
+            svc.ports.push(PortSpec {
+                host_ip: Some("127.0.0.1".into()),
+                host: host_port,
+                container: 8096,
+                udp: false,
+            });
+            apply_vaapi(cfg, &mut svc);
+            svc.healthcheck_cmd = Some(vec![
+                "CMD".into(),
+                "bash".into(),
+                "-c".into(),
+                "exec 3<>/dev/tcp/127.0.0.1/8096 && printf 'GET /health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200'".into(),
+            ]);
+            svc
         }
+        MediaService::Emby => Service::new("lscr.io/linuxserver/emby:latest")
+            .env(&[("VERSION", "docker")])
+            .linuxserver_host_port(cfg, "emby", host_port, 8096, "/"),
         MediaService::Plex => {
             let mut svc = Service::new("lscr.io/linuxserver/plex:latest")
                 .env(&[("VERSION", "docker")])
-                .linuxserver(cfg, "plex", 32400, "/identity");
+                .linuxserver_host_port(cfg, "plex", host_port, 32400, "/identity");
             svc.volumes
                 .push("${INSTALL_DIRECTORY}/transcode/plex:/transcode".into());
-            s.insert("plex".into(), svc);
+            svc
         }
         MediaService::Silo => {
             let mut svc = Service::new("ghcr.io/silo-server/silo-server:latest").env(&[
@@ -549,27 +991,44 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
             ]);
             svc.volumes
                 .push("${INSTALL_DIRECTORY}/config/silo:/config".into());
-            // Was /mnt/media:ro — broke /data identity. Now identical.
             svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
             svc.media_mount = true;
             svc.ports.push(PortSpec {
                 host_ip: Some("127.0.0.1".into()),
-                host: 8090,
+                host: host_port,
                 container: 8080,
                 udp: false,
             });
             svc.healthcheck_url = Some("http://127.0.0.1:8080/".into());
-            s.insert("silo".into(), svc);
+            svc
         }
-        MediaService::None => {}
+        MediaService::None => unreachable!("None is never in the enabled set"),
+    }
+}
+
+fn build_services(
+    cfg: &Config,
+    media_ports: &BTreeMap<MediaService, u16>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, Service> {
+    let mut s: BTreeMap<String, Service> = BTreeMap::new();
+    let (puid, pgid) = ids(cfg);
+    let user = format!("{puid}:{pgid}");
+
+    for server in cfg.enabled_media_servers() {
+        let name = server.name().expect("enabled servers are real");
+        let host_port = media_ports[&server];
+        s.insert(
+            name.to_string(),
+            build_media_service(cfg, server, host_port, &user),
+        );
     }
 
     if cfg.qbittorrent == Mode::Local {
         let mut svc = Service::new("lscr.io/linuxserver/qbittorrent:latest")
             .env(&[("WEBUI_PORT", "8081")])
             .linuxserver(cfg, "qbittorrent", 8081, "/");
-        // Torrent peer port: LAN-facing by necessity, doctor notes it.
-        // Python never published it — no incoming peers.
+        // Torrent peer port: LAN-facing by necessity; doctor notes it.
         svc.ports.push(PortSpec {
             host_ip: Some("0.0.0.0".into()),
             host: 6881,
@@ -608,8 +1067,6 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
     }
 
     if cfg.prowlarr == Mode::Local {
-        // Bridge network + service DNS. Python's pasta:--map-host-loopback
-        // hack and stale extra_hosts are deleted.
         let mut svc = Service::new("lscr.io/linuxserver/prowlarr:latest")
             .linuxserver(cfg, "prowlarr", 9696, "/ping");
         svc.volumes.retain(|v| !v.ends_with(":/data"));
@@ -622,8 +1079,7 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         s.insert("bazarr".into(), svc);
     }
     if cfg.flaresolverr == Mode::Local {
-        // Python silently deleted flaresolverr when prowlarr was external.
-        // Kept: enabled means enabled; reconcile decides who uses it.
+        // Enabled means enabled; reconcile decides who uses it.
         let mut svc = Service::new("ghcr.io/flaresolverr/flaresolverr:latest").env(&[
             ("LOG_LEVEL", "info"),
             ("TZ", "${TZ}"),
@@ -635,7 +1091,6 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         s.insert("flaresolverr".into(), svc);
     }
     if cfg.seerr {
-        // Bridge + loopback; host-net exemption deleted. LAN via opt-in.
         let mut svc = Service::new("ghcr.io/seerr-team/seerr:latest")
             .env(&[("TZ", "${TZ}"), ("PORT", "5055")]);
         svc.user = Some(user.clone());
@@ -644,6 +1099,56 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         svc.ports.push(PortSpec::loopback(5055));
         svc.healthcheck_url = Some("http://127.0.0.1:5055/".into());
         s.insert("seerr".into(), svc);
+    }
+    if cfg.holyarrs {
+        // Own-metadata locked by default; secrets via files provisioned
+        // under config/holyarrs/secrets, never env values.
+        let mut svc = Service::new("docker.io/holyarrs/holyarrs:latest").env(&[
+            ("TZ", "${TZ}"), ("PUID", &puid), ("PGID", &pgid), ("UMASK", "002"),
+            ("HOLYARRS_METADATA_MODE", &cfg.holyarrs_metadata_mode),
+            ("HOLYARRS_OWNER_NAME", "admin"),
+            ("HOLYARRS_OWNER_PASSWORD_FILE", "/config/secrets/owner-password"),
+            ("HOLYARRS_API_KEY_FILE", "/config/secrets/api-key"),
+            ("FILE__HOLYARRS_TMDB_KEY", "/config/secrets/tmdb-token"),
+            ("HOLYARRS_UPDATES", "off"), ("HOLYARRS_UPDATE_CHECK", "off"),
+            ("HOLYARRS_IP_CHECK", "off"),
+        ]);
+        svc.volumes.push("${INSTALL_DIRECTORY}/config/holyarrs:/config".into());
+        svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
+        svc.media_mount = true;
+        svc.ports.push(PortSpec { host_ip: Some("127.0.0.1".into()), host: cfg.holyarrs_port, container: 6262, udp: false });
+        svc.healthcheck_cmd = Some(vec!["CMD".into(), "/holyarrs".into(), "-healthcheck".into()]);
+        s.insert("holyarrs".into(), svc);
+    }
+    if cfg.unarr {
+        // Trial ports canonical+10000 so originals keep theirs side-by-side.
+        let mut svc = Service::new("ghcr.io/unarr-hq/unarr:latest").env(&[
+            ("TZ", "${TZ}"), ("UNARR_PERSONALITIES", "sonarr,radarr,prowlarr,lidarr"),
+        ]);
+        svc.user = Some(user.clone());
+        svc.volumes.push("${INSTALL_DIRECTORY}/config/unarr:/config".into());
+        svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
+        svc.media_mount = true;
+        for (host, container) in [(18989,8989),(17878,7878),(19696,9696),(18686,8686)] {
+            svc.ports.push(PortSpec { host_ip: Some("127.0.0.1".into()), host, container, udp: false });
+        }
+        svc.healthcheck_cmd = Some(vec!["CMD".into(), "unarrd".into(), "healthcheck".into()]);
+        s.insert("unarr".into(), svc);
+    }
+    if cfg.scryer {
+        let mut svc = Service::new("ghcr.io/scryer-media/scryer:latest").env(&[
+            ("TZ", "${TZ}"), ("PUID", &puid), ("PGID", &pgid), ("UMASK", "002"),
+            ("SCRYER_ADMIN_USERNAME", "admin"),
+            ("SCRYER_ADMIN_PASSWORD_FILE", "/config/secrets/admin-password"),
+            ("SCRYER_AUTH_ENABLED", "true"), ("SCRYER_BIND", "0.0.0.0:8080"),
+            ("SCRYER_MCP_ENABLED", "false"),
+        ]);
+        svc.volumes.push("${INSTALL_DIRECTORY}/config/scryer:/config".into());
+        svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
+        svc.media_mount = true;
+        svc.ports.push(PortSpec { host_ip: Some("127.0.0.1".into()), host: cfg.scryer_port, container: 8080, udp: false });
+        svc.healthcheck_url = Some("http://127.0.0.1:8080/health".into());
+        s.insert("scryer".into(), svc);
     }
     if cfg.unpackerr {
         let mut svc = Service::new("golift/unpackerr:latest").env(&[
@@ -665,7 +1170,7 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         svc.user = Some(user.clone());
         svc.volumes
             .push("${INSTALL_DIRECTORY}/config/recyclarr:/config".into());
-        // No ports: 7982 was dead (nothing listens there).
+        // No ports: nothing listens on recyclarr's old 7982.
         s.insert("recyclarr".into(), svc);
     }
     if cfg.watchtower {
@@ -693,7 +1198,6 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         gluetun.healthcheck_url = Some("http://127.0.0.1:9999/".into());
         s.insert("gluetun".into(), gluetun);
 
-        // Move published ports of netns tenants onto gluetun, health-gate.
         let mut tenants = vec!["qbittorrent"];
         if cfg.use_prowlarr_vpn {
             tenants.push("prowlarr");
@@ -705,18 +1209,23 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
         let mut aliases: Vec<String> = Vec::new();
         for name in tenants {
             if let Some(svc) = s.get_mut(name) {
+                // LAN opt-in names the tenant, but its ports publish from
+                // gluetun: carry the bind decision on the moved ports, or
+                // LAN_SERVICES=<tenant> under VPN silently renders loopback
+                // while lan_exposed claims exposure. host_ip is the truth.
+                let tenant_lan = cfg.lan_services.contains(name);
+                for port in &mut svc.ports {
+                    if tenant_lan {
+                        port.host_ip = Some("0.0.0.0".into());
+                    }
+                }
                 moved.append(&mut svc.ports);
                 svc.network_mode = Some("service:gluetun".into());
                 svc.depends_on_healthy.push("gluetun".into());
-                // Tenants leave the bridge (they share gluetun's
-                // netns), so their service names would stop resolving
-                // for bridge peers (Sonarr -> qbittorrent/prowlarr).
-                // Gluetun IS on the bridge and the tenants listen in
-                // its netns, so registering each tenant name as a
-                // gluetun network alias makes `qbittorrent:8081` /
-                // `prowlarr:9696` resolve to the right netns:port.
-                // Tenants resolving bridge peers (prowlarr -> sonarr)
-                // use the bridge DNS server in gluetun's netns.
+                // Tenants share gluetun's netns and leave the bridge, so
+                // their names would stop resolving for bridge peers.
+                // Registering each tenant name as a gluetun network alias
+                // makes `qbittorrent:8081` etc. resolve to the right netns.
                 aliases.push(name.to_string());
             } else {
                 warnings.push(format!(
@@ -737,11 +1246,10 @@ fn build_services(cfg: &Config, warnings: &mut Vec<String>) -> BTreeMap<String, 
 }
 
 
-/// `.env` keys whose values are secrets. A custom service may not
-/// interpolate any of them (or any other nyams key except the harmless
-/// TZ/PUID/PGID) into its environment, image, or volumes: compose
-/// interpolation reads the project `.env`, so `${SONARR_API_KEY}` in a
-/// custom service would hand that credential to an arbitrary image.
+/// `.env` secret keys. A custom service may not interpolate any nyams
+/// key except TZ/PUID/PGID: compose interpolation reads the project
+/// `.env`, so `${SONARR_API_KEY}` would hand that credential to an
+/// arbitrary image.
 const CUSTOM_SECRET_KEYS: &[&str] = &[
     "NYAMS_ADMIN_PASSWORD",
     "QBITTORRENT_PASSWORD",
@@ -757,6 +1265,7 @@ const CUSTOM_SECRET_KEYS: &[&str] = &[
     "SABNZBD_API_KEY",
     "RECYCLARR_API_KEY",
     "SILO_SECRET_KEY",
+    "FERROFIN_ADMIN_PASSWORD",
     "VPN_PASSWORD",
     "WIREGUARD_PRIVATE_KEY",
     "EXTERNAL_PROWLARR_API_KEY",
@@ -767,8 +1276,7 @@ const CUSTOM_SECRET_KEYS: &[&str] = &[
 ];
 
 /// Interpolation variables a custom service may use in environment
-/// values (mirrors the Python allowlist). Volume sources additionally
-/// allow the two directory roots, handled in `validate_custom_volume`.
+/// values. Volume sources additionally allow the two directory roots.
 const CUSTOM_ALLOWED_INTERPOLATION: &[&str] = &["TZ", "PUID", "PGID"];
 
 /// Every `$VAR` / `${VAR...}` reference in `value` with its byte
@@ -816,6 +1324,19 @@ fn interpolation_refs(value: &str) -> Vec<String> {
 fn validate_custom_environment(cfg: &Config, custom: &CustomService) -> Result<(), Error> {
     let _ = cfg;
     for (key, value) in &custom.environment {
+        // Keys are emitted as raw YAML map keys: an unvalidated key can
+        // inject arbitrary compose keys (e.g. `privileged: true`),
+        // bypassing the custom-service allowlist. Identifiers only.
+        let valid_key = !key.is_empty()
+            && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_key {
+            return err(format!(
+                "custom service {:?}: environment key {key:?} is invalid; keys must \
+                 match [A-Za-z_][A-Za-z0-9_]*",
+                custom.name
+            ));
+        }
         if CUSTOM_SECRET_KEYS.contains(&key.as_str()) {
             return err(format!(
                 "custom service {:?}: environment {key:?} would inject a nyams \\
@@ -844,24 +1365,19 @@ fn validate_custom_environment(cfg: &Config, custom: &CustomService) -> Result<(
     Ok(())
 }
 
-/// Path components of an install-/media-relative rest with empty
-/// and `.` dropped (`..` is rejected by the caller before this is
-/// trusted), so `//config`, `./config` and `config/./sonarr` cannot
-/// spell their way past the secret-mount denylist.
+/// Path components with empty/`.` dropped (`..` rejected by the caller),
+/// so `//config`, `./config` etc. cannot spell past the denylist.
 fn volume_components(rest: &str) -> Vec<&str> {
     rest.split('/')
         .filter(|c| !c.is_empty() && *c != ".")
         .collect()
 }
 
-/// Why an install-relative volume source is denied, if it is: the
-/// install root and everything secret-bearing in it — other
-/// services' `config/`/`data/` (Arr API keys, databases; a service
-/// may mount only its own `config/<name>` / `data/<name>`),
-/// `backups/`/`tmp_backup/` (archives contain `.env`), `.env*`
-/// (incl. `.env.pre-rust`), and nyams' own state/compose files.
-/// Mirrors `check_install_rest` in nyams' `custom_services` loader;
-/// both layers enforce it so direct `render` callers are covered.
+/// Why an install-relative volume source is denied, if it is: the install
+/// root, other services' `config/`/`data/` (own `config/<name>` /
+/// `data/<name>` allowed), `backups/`/`tmp_backup/` (archives contain
+/// `.env`), `.env*`, and nyams' state/compose files. Mirrors the loader
+/// in nyams' `custom_services`; both layers enforce it.
 fn install_rest_denied(service: &str, rest: &[&str]) -> Option<String> {
     let Some(first) = rest.first() else {
         return Some("mounts the whole install directory (contains .env secrets)".into());
@@ -873,7 +1389,7 @@ fn install_rest_denied(service: &str, rest: &[&str]) -> Option<String> {
             // render) must not claim that built-in's config/data
             // as its "own" directory.
             const BUILTIN_DIRS: &[&str] = &[
-                "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr",
+                "jellyfin", "ferrofin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr",
                 "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr", "seerr",
                 "unpackerr", "recyclarr", "watchtower", "gluetun",
             ];
@@ -917,14 +1433,12 @@ fn install_rest_denied(service: &str, rest: &[&str]) -> Option<String> {
     None
 }
 
-/// Canonical form of `path`, resolving symlinks in the nearest
-/// existing ancestor when the tail does not exist yet (a volume
-/// source dir is often created by the container on first start).
-/// A dangling symlink ancestor is resolved through its target too:
-/// canonicalize fails on it, but a bind mount would still follow it
-/// (and create the target), so treating it as a plain in-tree name
-/// would let `install/mine -> /etc/…` escape. Depth-capped so a
-/// symlink loop fails closed as an out-of-root path, not a hang.
+/// Canonical form, resolving symlinks in the nearest existing ancestor
+/// when the tail does not exist yet. A dangling symlink ancestor is
+/// resolved through its target too: canonicalize fails on it, but a bind
+/// mount would follow it (and create the target), so treating it as a
+/// plain in-tree name would let `install/mine -> /etc/…` escape.
+/// Depth-capped: a symlink loop fails closed, not a hang.
 fn canonical_nearest(path: &Path) -> PathBuf {
     fn inner(path: &Path, depth: u32) -> PathBuf {
         if depth > 40 {
@@ -969,12 +1483,10 @@ fn canonical_nearest(path: &Path) -> PathBuf {
     inner(path, 0)
 }
 
-/// On-disk half of volume validation: the canonicalized source
-/// must stay under its canonicalized root (symlink escape), and
-/// wherever it came from — media root inside/above the install,
-/// literal path, own-name symlink — a source resolving into the
-/// install tree must pass the secret-mount denylist on its
-/// resolved rest (e.g. `config/<own>` symlinked to `../backups`).
+/// On-disk volume check: the canonicalized source must stay under its
+/// canonicalized root, and any source resolving into the install tree
+/// must pass the secret-mount denylist on its resolved rest (e.g.
+/// `config/<own>` symlinked to `../backups`).
 fn check_resolved_volume(
     cfg: &Config,
     custom: &CustomService,
@@ -1018,14 +1530,10 @@ fn check_resolved_volume(
     Ok(())
 }
 
-/// Custom-service volumes are an allowlist, not a denylist: a named
-/// volume, or a bind under MEDIA_DIRECTORY / INSTALL_DIRECTORY —
-/// never the install root, its `.env*`, `backups/`, or another
-/// service's `config/`/`data/` (see `install_rest_denied`), and
-/// never through a symlink out of the tree or back into those
-/// secret areas (see `check_resolved_volume`). `/:/host`, the
-/// podman/docker socket, `/etc`, `$HOME`, … are rejected by
-/// construction because they are under neither root.
+/// Custom volumes are an allowlist: a named volume, or a bind under
+/// MEDIA_DIRECTORY / INSTALL_DIRECTORY outside the secret areas, never
+/// through a symlink out of the tree or back into them. `/:/host`, the
+/// podman socket, `/etc`, `$HOME` are rejected by construction.
 fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) -> Result<(), Error> {
     let reject = |why: &str| {
         err(format!(
@@ -1033,9 +1541,8 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
             custom.name
         ))
     };
-    // source:target[:mode]; target must be absolute. Splitting on ':'
-    // is safe here because Windows paths / IPv6 do not occur in volume
-    // specs we accept, and any extra ':' lands in the mode check.
+    // source:target[:mode]; target absolute. Splitting on ':' is safe:
+    // no Windows paths/IPv6 in accepted specs, extra ':' hits mode check.
     let mut parts: Vec<&str> = volume.split(':').collect();
     if matches!(
         parts.last(),
@@ -1058,11 +1565,9 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
     if lower.contains("podman.sock") || lower.contains("docker.sock") {
         return reject("mounts the container-runtime socket (host control)");
     }
-    // Compose interpolates the WHOLE volume string: the only legal
-    // reference is the media/install root at position 0. A secret in
-    // the target (`mine-data:/${SONARR_API_KEY}`) or suffix would
-    // land in the mount path, visible in /proc/mounts and inspect.
-    // Checked before the named-volume return for exactly that case.
+    // Compose interpolates the WHOLE volume string: only the root at
+    // position 0 is legal. A secret in target/suffix would land in the
+    // mount path, visible in /proc/mounts and inspect.
     for (pos, var) in interpolation_refs_pos(volume) {
         let root_ok = pos == 0
             && matches!(var.as_str(), "MEDIA_DIRECTORY" | "INSTALL_DIRECTORY")
@@ -1075,7 +1580,6 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
             ));
         }
     }
-    // Named volume: no path separators, no interpolation.
     if !source.contains('/') && !source.contains('$') && !source.starts_with('.') {
         if valid_container_name(source) {
             return Ok(());
@@ -1085,7 +1589,6 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
     if source.split('/').any(|c| c == "..") {
         return reject("escapes its allowed folder with '..'");
     }
-    // ${MEDIA_DIRECTORY}/... and ${INSTALL_DIRECTORY}/... forms.
     for (var, is_install) in [("MEDIA_DIRECTORY", false), ("INSTALL_DIRECTORY", true)] {
         for prefix in [format!("${{{var}}}"), format!("${var}")] {
             if source == prefix || source.starts_with(&format!("{prefix}/")) {
@@ -1146,15 +1649,17 @@ fn validate_custom_volume(cfg: &Config, custom: &CustomService, volume: &str) ->
     reject("must be a named volume or an absolute/${MEDIA_DIRECTORY}/${INSTALL_DIRECTORY} path")
 }
 
-// ---------------------------------------------------------------- render
 
 pub fn render(cfg: &Config) -> Result<Rendered, Error> {
     validate_config(cfg)?;
+    // Allocate media host ports before building anything: a
+    // duplicate persisted port fails here, before any byte exists.
+    let media_ports = cfg.allocated_media_server_ports()?;
     let mut warnings = Vec::new();
-    let mut services = build_services(cfg, &mut warnings);
+    let mut services = build_services(cfg, &media_ports, &mut warnings);
 
-    // Custom services: validated every render, loopback host_ip required
-    // in every port form (the Python 0.0.0.0 bypass).
+    // Custom services validated every render; loopback host_ip required
+    // in every port form.
     for custom in &cfg.custom_services {
         if cfg.disabled_custom_services.contains(&custom.name) {
             continue;
@@ -1207,17 +1712,50 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
         services.insert(custom.name.clone(), svc);
     }
 
+    // Per-service proxy env. Assigned-but-absent warns (applies on
+    // re-enable); unknown name errors (typo would silently go direct).
+    for (name, url) in &cfg.service_proxies {
+        if name == "holyarrs" && services.contains_key(name) {
+            warnings.push("proxy for holyarrs ignored: HolyArrs ignores proxy env by design (SSRF guard); set per-source proxy in its UI".into());
+        } else if let Some(svc) = services.get_mut(name) {
+            for key in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"] {
+                svc.environment.insert(key.into(), url.clone());
+            }
+            for key in ["NO_PROXY","no_proxy"] {
+                svc.environment.insert(key.into(), NO_PROXY.into());
+            }
+        } else if KNOWN_SERVICES.contains(&name.as_str()) {
+            warnings.push(format!("proxy for {name} ignored: service not in generated compose (disabled or external)"));
+        } else {
+            return err(format!("proxy assignment for unknown service {name:?}"));
+        }
+    }
+
     // Image overrides: unknown service = error (typo), known-but-absent
     // = warning. Applied before validation of final port set.
     let overrides = parse_image_overrides(&cfg.image_overrides)?;
     const KNOWN: &[&str] = &[
-        "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr", "radarr",
+        "jellyfin", "ferrofin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr", "radarr",
         "lidarr", "prowlarr", "bazarr", "flaresolverr", "seerr", "unpackerr", "recyclarr",
         "watchtower", "gluetun",
     ];
     for (name, image) in &overrides {
         if let Some(svc) = services.get_mut(name) {
             svc.image = image.clone();
+            if name == "ferrofin" && image != FERROFIN_IMAGE {
+                // Any non-:latest Ferrofin override is a pin, and applying
+                // it after newer :latest code ran is a downgrade against a
+                // one-way-migrated DB. Tags/digests can't be ordered against
+                // :latest, so warn on every pin rather than guessing.
+                warnings.push(format!(
+                    "ferrofin image override {image} replaces {FERROFIN_IMAGE}: \
+                     Ferrofin database migrations are one-way, so running an older \
+                     Ferrofin against a database a newer one migrated can fail or \
+                     corrupt it (downgrade). Only pin/downgrade with the \
+                     pre-upgrade database backup from `nyams update` \
+                     (backups/ferrofin-pre-update-*) restored, or accept the risk"
+                ));
+            }
         } else if KNOWN.contains(&name.as_str())
             || cfg.custom_services.iter().any(|c| &c.name == name)
         {
@@ -1246,9 +1784,15 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
             }
         }
     }
+    // Known-but-absent is fine: an explicit LAN list may name a
+    // currently-disabled media server (it applies on re-enable).
+    // Unknown = typo.
     for name in &cfg.lan_services {
-        if !services.contains_key(name) {
-            return err(format!("LAN opt-in for unknown/absent service {name:?}"));
+        if !LAN_OPT_IN_SERVICES.contains(&name.as_str())
+            && !services.contains_key(name)
+            && !cfg.custom_services.iter().any(|c| &c.name == name)
+        {
+            return err(format!("LAN opt-in for unknown service {name:?}"));
         }
     }
 
@@ -1266,12 +1810,34 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
         }
     }
 
-    // ---- emit
     let mut root = BTreeMap::new();
     let mut svc_map = BTreeMap::new();
     let mut lan_exposed = Vec::new();
     for (name, svc) in &services {
-        let lan = cfg.lan_services.contains(name);
+        // LAN opt-in applies only to built-ins that publish ports.
+        // Custom services are loopback-only by contract — naming one in
+        // LAN_SERVICES must not flip an arbitrary image to 0.0.0.0.
+        // Ignored opt-ins warn and stay out of lan_exposed, so desired
+        // state never claims exposure that does not exist.
+        let is_custom = cfg.custom_services.iter().any(|c| &c.name == name);
+        let vpn_tenant = svc.network_mode.as_deref() == Some("service:gluetun");
+        let lan_named = cfg.lan_services.contains(name);
+        let lan = lan_named
+            && !is_custom
+            && LAN_OPT_IN_SERVICES.contains(&name.as_str())
+            && (!svc.ports.is_empty() || vpn_tenant);
+        if lan_named && !lan {
+            warnings.push(format!(
+                "LAN opt-in for {name} ignored: {}",
+                if is_custom {
+                    "custom services publish loopback-only"
+                } else if name == "gluetun" {
+                    "name the VPN tenant service (e.g. qbittorrent) instead"
+                } else {
+                    "service publishes no ports to expose"
+                }
+            ));
+        }
         if lan {
             lan_exposed.push(name.clone());
         }
@@ -1286,11 +1852,10 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
         };
         m.insert("container_name".into(), Yaml::from(container_name.as_str()));
         m.insert("image".into(), Yaml::from(svc.image.as_str()));
-        // Labels: install-id always; watchtower scoped (never gluetun,
+        // install-id always; watchtower label scoped (never gluetun,
         // watchtower itself, or custom services).
         let mut labels = BTreeMap::new();
         labels.insert("nyams.install-id".into(), Yaml::from(cfg.install_id.as_str()));
-        let is_custom = cfg.custom_services.iter().any(|c| &c.name == name);
         if cfg.watchtower && !matches!(name.as_str(), "watchtower" | "gluetun") && !is_custom {
             labels.insert(
                 "com.centurylinklabs.watchtower.enable".into(),
@@ -1323,19 +1888,20 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
                 Yaml::List(ports.into_iter().map(Yaml::from).collect()),
             );
         }
-        if let Some(url) = &svc.healthcheck_url {
+        if svc.healthcheck_cmd.is_some() || svc.healthcheck_url.is_some() {
             let mut hc = BTreeMap::new();
-            hc.insert(
-                "test".into(),
-                Yaml::List(vec![
+            let test: Vec<Yaml> = match &svc.healthcheck_cmd {
+                Some(cmd) => cmd.iter().map(|c| Yaml::from(c.as_str())).collect(),
+                None => vec![
                     Yaml::from("CMD"),
                     Yaml::from("curl"),
                     Yaml::from("-fsS"),
                     Yaml::from("--max-time"),
                     Yaml::from("5"),
-                    Yaml::from(url.as_str()),
-                ]),
-            );
+                    Yaml::from(svc.healthcheck_url.as_deref().unwrap_or_default()),
+                ],
+            };
+            hc.insert("test".into(), Yaml::List(test));
             hc.insert("interval".into(), Yaml::from("30s"));
             hc.insert("timeout".into(), Yaml::from("6s"));
             hc.insert("retries".into(), Yaml::Int(3));
@@ -1388,6 +1954,12 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
                 Yaml::List(svc.devices.iter().map(|c| Yaml::from(c.as_str())).collect()),
             );
         }
+        if !svc.group_add.is_empty() {
+            m.insert(
+                "group_add".into(),
+                Yaml::List(svc.group_add.iter().map(|c| Yaml::from(c.as_str())).collect()),
+            );
+        }
         if let Some(user) = &svc.user {
             m.insert("user".into(), Yaml::from(user.as_str()));
         }
@@ -1421,6 +1993,18 @@ pub fn render(cfg: &Config) -> Result<Rendered, Error> {
             categories,
             services: services.keys().cloned().collect(),
             lan_exposed,
+            media_servers: cfg
+                .enabled_media_servers()
+                .iter()
+                .filter_map(|s| s.name().map(str::to_string))
+                .collect(),
+            primary_media_server: cfg
+                .effective_primary_media_server()
+                .and_then(|s| s.name().map(str::to_string)),
+            media_server_ports: media_ports
+                .iter()
+                .filter_map(|(s, port)| s.name().map(|n| (n.to_string(), *port)))
+                .collect(),
         },
     })
 }

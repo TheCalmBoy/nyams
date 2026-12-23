@@ -1,62 +1,35 @@
-//! First-run provisioning: make a fresh install wire itself.
+//! First-run provisioning: make a fresh install wire itself. Runs on
+//! start/restart, configure save, and atop `reconcile_all`, before
+//! containers are (re)created where the caller controls that.
 //!
-//! Before this module, a fresh stack could not reconcile: Arr
-//! containers generated their own API keys, qBittorrent printed a
-//! random temporary password, `.env` keys defaulted empty, and
-//! reconcile assumed the qBit password was the dashboard password.
+//! - Local enabled Servarr (Sonarr/Radarr/Lidarr/Prowlarr): empty `.env`
+//!   key adopts `config/<svc>/config.xml`'s key (container file is
+//!   authoritative), else generate; absent config.xml is pre-seeded with
+//!   key + forms-auth. Existing config.xml is never overwritten; mismatch
+//!   adopts file key into `.env` with a loud note.
+//! - Bazarr/SABnzbd (local enabled): same generate/adopt; seed config
+//!   only when absent (minimal; apps fill defaults).
+//! - qBit password: legacy `QBITTORRENT_EXTERNAL_PASSWORD` alias migrated
+//!   to canonical `QBITTORRENT_PASSWORD` at load (canonical wins; alias
+//!   only if canonical empty); provision persists dedupe even if nothing
+//!   else changed. Local enabled: generate when empty, distinct from
+//!   `NYAMS_ADMIN_PASSWORD`. Absent conf pre-seeded with
+//!   `WebUI\Password_PBKDF2` (`@ByteArray(<b64 salt>:<b64 PBKDF2-HMAC-
+//!   SHA512>)`, 100k iters) so no temporary-password scrape. Existing
+//!   stored hash never touched; hashless conf gets hash inserted, applies
+//!   next recreate (running qBit may rewrite conf on shutdown: restart).
+//! - Silo (selected local): generate `SILO_SECRET_KEY` when empty.
+//! - Gates read canonical enabled set (`crate::stack::enabled_set`);
+//!   legacy `ENABLED_SERVICES` migrates into it once, before seeding,
+//!   never written again. Dropped service: not provisioned, config/secrets
+//!   untouched (disable keeps data). Local media servers provision
+//!   independently, except Jellyfin->Ferrofin adoption copy is skipped
+//!   while Jellyfin is also local-enabled (live DB copy would tear).
 //!
-//! What runs here (on `start`/`restart`, on configure save, and as a
-//! safety net at the top of `reconcile_all` — all before containers
-//! are (re)created where the caller controls that):
-//!
-//! - For every *local, enabled* Servarr app (Sonarr/Radarr/Lidarr/
-//!   Prowlarr): if the `.env` API key is empty, adopt the key already
-//!   in `config/<svc>/config.xml` when one exists (the container's
-//!   file is authoritative), otherwise generate one. If `config.xml`
-//!   does not exist yet, pre-seed it with that key + forms-auth
-//!   settings so the container's first boot uses nyams' key. An
-//!   existing `config.xml` is **never overwritten**; a mismatch
-//!   between `.env` and `config.xml` is resolved by adopting the
-//!   file's key into `.env` with a loud note (that is the key the
-//!   container actually answers to).
-//! - Bazarr / SABnzbd (local, enabled): same generate/adopt for
-//!   `BAZARR_API_KEY` / `SABNZBD_API_KEY`; seed
-//!   `config/bazarr/config/config.yaml` / `config/sabnzbd/sabnzbd.ini`
-//!   only when absent (best-effort minimal config; both apps fill in
-//!   defaults for missing fields).
-//! - qBittorrent password unification (any mode, even disabled): the
-//!   legacy `QBITTORRENT_EXTERNAL_PASSWORD` alias is migrated into the
-//!   one canonical `QBITTORRENT_PASSWORD` at config load (canonical
-//!   wins when both are set and differ; alias adopted only when the
-//!   canonical field is empty). Provision persists that dedupe to
-//!   `.env` on start/save even when nothing else changed, so the
-//!   duplicate key does not linger in the file.
-//! - qBittorrent (local, enabled): `QBITTORRENT_PASSWORD` is generated
-//!   when empty — distinct from `NYAMS_ADMIN_PASSWORD`, never the
-//!   dashboard credential. When `qBittorrent.conf` is absent it is
-//!   pre-seeded with `WebUI\Password_PBKDF2` in qBittorrent's own
-//!   format (`@ByteArray(<b64 salt>:<b64 PBKDF2-HMAC-SHA512>)`,
-//!   100k iterations, as the legacy Python init script computed it),
-//!   so first boot already has the permanent password and no
-//!   temporary-password log scrape is needed. An existing conf with
-//!   a stored hash is never touched; an existing conf *without* a
-//!   hash (qBit started once with a temporary password) gets the
-//!   hash inserted — no existing credential is overwritten — and
-//!   takes effect on the next recreate (a still-running qBit may
-//!   rewrite its conf on shutdown, so `nyams restart` after this
-//!   note is the reliable path).
-//! - Silo (selected, local): `SILO_SECRET_KEY` generated when empty
-//!   (compose previously rendered an empty secret).
-//!
-//! Generated/adopted values are persisted to `.env` (0600 via
-//! `Config::save`) and never printed. Idempotent: a second run
-//! changes nothing and reports nothing (except persistent warnings
-//! like a legacy qBit password equal to the dashboard password).
-//!
-//! Servarr `SONARR__AUTH__APIKEY`-style environment overrides are
-//! deliberately NOT used: they would silently override a key the
-//! user rotated in the app UI on every recreate. Pre-seed + adopt
-//! keeps exactly one authoritative copy per side and syncs them.
+//! Values persist to `.env` (0600), never printed. Idempotent (except
+//! persistent warnings, e.g. qBit password == dashboard password).
+//! Servarr `SONARR__AUTH__APIKEY` env overrides deliberately unused: they
+//! would override a UI-rotated key on every recreate.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -67,25 +40,35 @@ use nyams_config::Mode;
 
 use crate::App;
 
-/// Provision `app`: returns a (possibly updated) `App` whose config
-/// carries the generated/adopted secrets, plus human notes (names
-/// only, never secret values). `.env` is saved iff something changed.
+/// Returns updated `App` + notes (names only, never secrets);
+/// `.env` saved iff something changed.
 pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
     let mut cfg = app.cfg.clone();
     let mut notes: Vec<String> = Vec::new();
     let mut changed = false;
 
-    // Legacy qBittorrent password alias still in `.env` on disk:
-    // config load already resolved it into the canonical field
-    // (canonical wins / alias adopted when canonical empty), so
-    // saving here is what actually removes the duplicate key.
-    // Unconditional — external/disabled installs carry it too.
+    // Enabled set first: invalid set must not leave half-provisioned
+    // secrets; disabled service must not provision from stale booleans.
+    // Legacy key migrates here once; `changed` persists it alone.
+    if crate::stack::migrate_legacy_enabled_services(&mut cfg)? {
+        changed = true;
+        notes.push(
+            "info: Migrated legacy ENABLED_SERVICES into the canonical              MEDIA_SERVERS_ENABLED / PRIMARY_MEDIA_SERVER / *_ENABLED              keys and removed ENABLED_SERVICES from .env."
+                .to_string(),
+        );
+    }
+    let set = crate::stack::enabled_set(&cfg)?;
+    for warning in &set.warnings {
+        notes.push(format!("warning: {warning}"));
+    }
+    let local_media = set.local_media_servers(&cfg);
+
+    // Alias resolved at load; saving removes duplicate key from disk.
+    // Unconditional: external/disabled installs carry it too.
     if cfg.legacy_qbittorrent_password_present {
         changed = true;
-        // Info, not an error: unification succeeding is the expected
-        // upgrade path. The `info:` prefix also keeps CLI error
-        // rendering from labelling it `error:` when a later step in
-        // the same command fails (see app::format_error).
+        // `info:` prefix keeps later failure from labelling this `error:`
+        // (app::format_error).
         notes.push(
             "info: Unified the qBittorrent password under QBITTORRENT_PASSWORD \
              (the one canonical field, both modes) and removed the legacy \
@@ -94,7 +77,6 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
         );
     }
 
-    // Servarr apps: (service, enabled, mode, key field accessor name)
     macro_rules! servarr {
         ($svc:literal, $enabled:expr, $mode:expr, $field:ident, $env:literal, $port:literal) => {
             if $enabled && $mode == Mode::Local {
@@ -108,20 +90,20 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
             }
         };
     }
-    servarr!("sonarr", cfg.sonarr_enabled, cfg.sonarr_mode, sonarr_api_key, "SONARR_API_KEY", 8989);
-    servarr!("radarr", cfg.radarr_enabled, cfg.radarr_mode, radarr_api_key, "RADARR_API_KEY", 7878);
-    servarr!("lidarr", cfg.lidarr_enabled, cfg.lidarr_mode, lidarr_api_key, "LIDARR_API_KEY", 8686);
-    servarr!("prowlarr", cfg.prowlarr_enabled, cfg.prowlarr_mode, prowlarr_api_key, "PROWLARR_API_KEY", 9696);
+    servarr!("sonarr", set.contains("sonarr"), cfg.sonarr_mode, sonarr_api_key, "SONARR_API_KEY", 8989);
+    servarr!("radarr", set.contains("radarr"), cfg.radarr_mode, radarr_api_key, "RADARR_API_KEY", 7878);
+    servarr!("lidarr", set.contains("lidarr"), cfg.lidarr_mode, lidarr_api_key, "LIDARR_API_KEY", 8686);
+    servarr!("prowlarr", set.contains("prowlarr"), cfg.prowlarr_mode, prowlarr_api_key, "PROWLARR_API_KEY", 9696);
 
-    if cfg.bazarr_enabled && cfg.bazarr_mode == Mode::Local {
-        let (key, key_changed, mut n) = provision_bazarr(app, &cfg)?;
+    if set.contains("bazarr") && cfg.bazarr_mode == Mode::Local {
+        let (key, key_changed, mut n) = provision_bazarr(app, &cfg, &set)?;
         if key_changed {
             cfg.bazarr_api_key = key;
             changed = true;
         }
         notes.append(&mut n);
     }
-    if cfg.sabnzbd_enabled && cfg.sabnzbd_mode == Mode::Local {
+    if set.contains("sabnzbd") && cfg.sabnzbd_mode == Mode::Local {
         let (key, key_changed, mut n) = provision_sabnzbd(app, &cfg.sabnzbd_api_key)?;
         if key_changed {
             cfg.sabnzbd_api_key = key;
@@ -129,11 +111,9 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
         }
         notes.append(&mut n);
     }
-    if cfg.qbittorrent_enabled && cfg.qbittorrent_mode == Mode::Local {
-        // Persist-before-seed hook: a generated qBit password must
-        // reach .env BEFORE its hash is seeded into qBittorrent.conf.
-        // The hash is one-way; seeding first and failing the final
-        // .env save loses the plaintext and locks the user out.
+    if set.contains("qbittorrent") && cfg.qbittorrent_mode == Mode::Local {
+        // Persist before seed: hash is one-way; seeding then failing
+        // .env save loses plaintext and locks user out.
         let mut persist_cfg = cfg.clone();
         let mut persist = |password: &str| -> Result<(), String> {
             persist_cfg.qbittorrent_password = password.to_string();
@@ -154,17 +134,82 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
         }
         notes.append(&mut n);
     }
-    if cfg.media_server_enabled
-        && cfg.media_server_mode == Mode::Local
-        && cfg.media_service == "silo"
-        && cfg.silo_secret_key.trim().is_empty()
-    {
+    // Local-set membership, primary or secondary; external provisions none.
+    if local_media.contains(&"silo") && cfg.silo_secret_key.trim().is_empty() {
         cfg.silo_secret_key = nyams_config::generate_password()
             .map_err(|e| format!("cannot generate SILO_SECRET_KEY: {e}"))?;
         changed = true;
         notes.push("Generated SILO_SECRET_KEY in .env (was empty).".to_string());
     }
 
+    if local_media.contains(&"ferrofin") {
+        if cfg.ferrofin_admin_password.trim().is_empty() {
+            cfg.ferrofin_admin_password = nyams_config::generate_password()
+                .map_err(|e| format!("cannot generate FERROFIN_ADMIN_PASSWORD: {e}"))?;
+            changed = true;
+            notes.push(
+                "Generated FERROFIN_ADMIN_PASSWORD in .env (was empty): Ferrofin                  first start seeds admin with it instead of a passwordless                  admin. Fresh installs log in as admin with that value;                  adopted Jellyfin accounts keep their own passwords."
+                    .to_string(),
+            );
+        }
+        // Adoption before Ferrofin first start (existing ferrofin.db wins
+        // over later copy). Copy-only: switching back is rollback.
+        // Concurrent Jellyfin may be writing live SQLite (+wal/shm):
+        // copying tears, so skip with instructions; Ferrofin starts fresh.
+        if local_media.contains(&"jellyfin") {
+            let ferrofin_db = app
+                .install_dir
+                .join("config/ferrofin/data/jellyfin.db");
+            let ferrofin_own_db = app.install_dir.join("config/ferrofin/ferrofin.db");
+            let jellyfin_db = app.install_dir.join("config/jellyfin/data/jellyfin.db");
+            if !ferrofin_db.exists() && !ferrofin_own_db.exists() && jellyfin_db.is_file() {
+                notes.push(
+                    "warning: Jellyfin and Ferrofin are both enabled, so the \
+                     Jellyfin database was NOT copied into Ferrofin (copying \
+                     a live database can corrupt the copy). Ferrofin starts \
+                     fresh with FERROFIN_ADMIN_PASSWORD; to adopt the \
+                     Jellyfin database instead, disable Jellyfin (its data \
+                     is kept), remove config/ferrofin, and run `nyams start` \
+                     again."
+                        .to_string(),
+                );
+            }
+        } else {
+            let mut n = provision_ferrofin_adoption(app)?;
+            notes.append(&mut n);
+        }
+    }
+
+    // Arr alternatives: generated owner/admin credentials persisted
+    // before seeding secret files (first-visitor-owner window closed).
+    if set.contains("holyarrs") {
+        if cfg.holyarrs_owner_password.trim().is_empty() {
+            cfg.holyarrs_owner_password = nyams_config::generate_password()
+                .map_err(|e| format!("cannot generate HOLYARRS_OWNER_PASSWORD: {e}"))?;
+            changed = true;
+            notes.push("Generated HOLYARRS_OWNER_PASSWORD in .env: HolyArrs owner is admin with that value.".into());
+        }
+        if cfg.holyarrs_api_key.trim().is_empty() {
+            let raw = nyams_config::generate_password()
+                .map_err(|e| format!("cannot generate HOLYARRS_API_KEY: {e}"))?;
+            cfg.holyarrs_api_key = format!("hak_{}", raw.chars().filter(|c| c.is_ascii_alphanumeric()).take(43).collect::<String>());
+            changed = true;
+        }
+        if cfg.holyarrs_metadata_mode == "own" && cfg.holyarrs_tmdb_token.trim().is_empty() {
+            notes.push("warning: HolyArrs own-metadata mode without HOLYARRS_TMDB_TOKEN: adding titles will fail until a TMDB token is set in Settings (never silently hosted).".into());
+        }
+    }
+    if set.contains("scryer") {
+        if cfg.scryer_admin_password.trim().is_empty() {
+            cfg.scryer_admin_password = nyams_config::generate_password()
+                .map_err(|e| format!("cannot generate SCRYER_ADMIN_PASSWORD: {e}"))?;
+            changed = true;
+            notes.push("Generated SCRYER_ADMIN_PASSWORD in .env: Scryer admin first login uses it (upstream may force change).".into());
+        }
+        if !cfg.scryer_smg_ack {
+            notes.push("warning: Scryer sends lookups to its hosted metadata gateway (no own-key mode); acknowledge in Settings.".into());
+        }
+    }
     if changed {
         let _ = fs::create_dir_all(&app.install_dir);
         cfg.save(&app.env_path).map_err(|e| {
@@ -174,9 +219,19 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
                 e.to_string().trim()
             )
         })?;
-        // Persisted: the file no longer carries the legacy alias,
-        // so a second provision in this run stays silent.
         cfg.legacy_qbittorrent_password_present = false;
+    }
+    if set.contains("holyarrs") {
+        let dir = app.install_dir.join("config/holyarrs/secrets");
+        seed_if_absent(&app.install_dir, &dir.join("owner-password"), &cfg.holyarrs_owner_password)?;
+        seed_if_absent(&app.install_dir, &dir.join("api-key"), &cfg.holyarrs_api_key)?;
+        if !cfg.holyarrs_tmdb_token.trim().is_empty() {
+            seed_if_absent(&app.install_dir, &dir.join("tmdb-token"), &cfg.holyarrs_tmdb_token)?;
+        }
+    }
+    if set.contains("scryer") {
+        let dir = app.install_dir.join("config/scryer/secrets");
+        seed_if_absent(&app.install_dir, &dir.join("admin-password"), &cfg.scryer_admin_password)?;
     }
     Ok((
         App {
@@ -189,20 +244,349 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
     ))
 }
 
-/// Largest existing service config provision will read. These files
-/// live in container-writable dirs; a multi-GB replacement (or a
-/// FIFO, which would block a plain read forever) must not OOM/hang
-/// every `nyams start`.
+
+/// Jellyfin->Ferrofin adoption: only when Ferrofin selected+local, no
+/// Ferrofin DB yet, Jellyfin DB exists. Copies upstream subset (db+wal/shm,
+/// device.txt, playlists/collections/trickplay, root/default, metadata,
+/// XML config, counterpart plugin XMLs only — never .NET binaries) to
+/// same paths under `config/ferrofin`; Jellyfin tree read-only, rollback
+/// = re-enable jellyfin. Once either DB exists there, never re-copies.
+/// Atomic via staging sibling + rename publish: direct copy left a torn
+/// subset that idempotence check treated as done forever. Failure removes
+/// staging, leaves existing dst untouched, next start retries. Pre-existing
+/// non-empty dst without DB is renamed aside, never overwritten/merged.
+fn provision_ferrofin_adoption(app: &App) -> Result<Vec<String>, String> {
+    let src = app.install_dir.join("config").join("jellyfin");
+    let dst = app.install_dir.join("config").join("ferrofin");
+    if dst.join("ferrofin.db").exists() || dst.join("data").join("jellyfin.db").exists() {
+        return Ok(Vec::new());
+    }
+    let src_db = src.join("data").join("jellyfin.db");
+    if !src_db.is_file() {
+        return Ok(vec![
+            "info: Ferrofin fresh install (no Jellyfin database to adopt):              log in as admin with FERROFIN_ADMIN_PASSWORD from .env, then              add libraries under /data."
+                .to_string(),
+        ]);
+    }
+    let mut unsupported: Vec<String> = Vec::new();
+    for plugins_dir in [src.join("data").join("plugins"), src.join("plugins")] {
+        if let Ok(entries) = fs::read_dir(&plugins_dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                for known in ["AniDB", "AniSearch", "Trakt", "Bookshelf", "Moonbase"] {
+                    if name.starts_with(known) && !unsupported.iter().any(|u| u == known) {
+                        unsupported.push(known.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let parent = app.install_dir.join("config");
+    fs::create_dir_all(&parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    // Dead-pid staging = crashed partial copy: remove. Live pid: leave.
+    if let Ok(entries) = fs::read_dir(&parent) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(pid) = name
+                .strip_prefix(".ferrofin-adoption-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                if pid != std::process::id()
+                    && !Path::new(&format!("/proc/{pid}")).exists()
+                    && e.file_type().is_ok_and(|ft| ft.is_dir())
+                {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+    }
+    // Fresh staging dir, create_dir = O_EXCL: a planted symlink or
+    // leftover at the name is never written through.
+    let mut staging = None;
+    for n in 0..100 {
+        let candidate = if n == 0 {
+            parent.join(format!(".ferrofin-adoption-{}", std::process::id()))
+        } else {
+            parent.join(format!(".ferrofin-adoption-{}-{n}", std::process::id()))
+        };
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                staging = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create adoption staging {}: {e}; nothing was adopted",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    let Some(staging) = staging else {
+        return Err("cannot create a free Ferrofin adoption staging dir; \
+                    nothing was adopted"
+            .to_string());
+    };
+
+    let copied = copy_ferrofin_adoption(&src, &staging);
+    if let Err(e) = copied {
+        // All-or-nothing: next start retries from intact Jellyfin tree.
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "{e}; Ferrofin adoption aborted, nothing was copied into \
+             config/ferrofin — fix the cause and re-run nyams start"
+        ));
+    }
+    // Sync staging dirs so entries survive crash after publish rename.
+    sync_dirs(&staging);
+
+    // Existing dst never overwritten/merged: preserved aside.
+    let mut preserved: Option<std::path::PathBuf> = None;
+    match fs::symlink_metadata(&dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "cannot stat {}: {e}; Ferrofin adoption aborted, nothing was copied",
+                dst.display()
+            ));
+        }
+        Ok(md) if md.is_dir()
+            && fs::read_dir(&dst).is_ok_and(|mut d| d.next().is_none()) =>
+        {
+            if let Err(e) = fs::remove_dir(&dst) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "cannot remove empty {}: {e}; Ferrofin adoption aborted, \
+                     nothing was copied",
+                    dst.display()
+                ));
+            }
+        }
+        Ok(_) => {
+            let mut aside = None;
+            for n in 0..100 {
+                let candidate = if n == 0 {
+                    parent.join(format!(".ferrofin-pre-adoption-{}", std::process::id()))
+                } else {
+                    parent.join(format!(
+                        ".ferrofin-pre-adoption-{}-{n}",
+                        std::process::id()
+                    ))
+                };
+                if fs::symlink_metadata(&candidate).is_err() {
+                    aside = Some(candidate);
+                    break;
+                }
+            }
+            let Some(aside_path) = aside else {
+                let _ = fs::remove_dir_all(&staging);
+                return Err("cannot find a free name to preserve the existing \
+                            config/ferrofin aside; Ferrofin adoption aborted, \
+                            nothing was copied"
+                    .to_string());
+            };
+            if let Err(e) = fs::rename(&dst, &aside_path) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "cannot move existing {} aside: {e}; Ferrofin adoption \
+                     aborted, nothing was copied",
+                    dst.display()
+                ));
+            }
+            preserved = Some(aside_path);
+        }
+    }
+    if let Err(e) = fs::rename(&staging, &dst) {
+        if let Some(aside_path) = &preserved {
+            let _ = fs::rename(aside_path, &dst);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "cannot publish Ferrofin adoption into {}: {e}; nothing was adopted",
+            dst.display()
+        ));
+    }
+    if let Ok(dir) = fs::File::open(&parent) {
+        let _ = dir.sync_all();
+    }
+
+    let mut notes = vec![
+        "info: Copied Jellyfin database/config into config/ferrofin for          Ferrofin adoption (Jellyfin data untouched; re-enable jellyfin to roll back). Ferrofin adopts Jellyfin          10.11.8-10.11.11 / 12.0.0-12.4.0 databases and refuses others          loudly; accounts, passwords and watch state carry over."
+            .to_string(),
+    ];
+    if let Some(aside_path) = preserved {
+        notes.push(format!(
+            "info: The previous config/ferrofin (no database; a partial copy or \
+             pre-placed files) was preserved untouched at {} instead of being \
+             overwritten or merged into the adopted copy.",
+            aside_path.display()
+        ));
+    }
+    if !unsupported.is_empty() {
+        notes.push(format!(
+            "Ferrofin does not support your Jellyfin plugins {}: they will              not run under Ferrofin (existing metadata carries over; new              anime identification falls back to TMDB, Trakt sync stops).",
+            unsupported.join(", ")
+        ));
+    }
+    Ok(notes)
+}
+
+/// Copy subset into fresh `staging`, every file O_EXCL (planted symlink
+/// never truncated/followed). First copy wins for plugin configs.
+fn copy_ferrofin_adoption(src: &Path, staging: &Path) -> Result<(), String> {
+    fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+        if fs::symlink_metadata(to).is_ok() {
+            return Ok(()); // already copied (counterpart in both roots)
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let mut input = fs::File::open(from)
+            .map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+        let mode = input
+            .metadata()
+            .map(|m| m.mode() & 0o777)
+            .unwrap_or(0o600);
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(to)
+            .map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+        let result = std::io::copy(&mut input, &mut output)
+            .and_then(|_| output.sync_all())
+            .and_then(|_| {
+                output.set_permissions(fs::Permissions::from_mode(if mode == 0 {
+                    0o600
+                } else {
+                    mode
+                }))
+            });
+        if let Err(e) = result {
+            drop(output);
+            let _ = fs::remove_file(to);
+            return Err(format!(
+                "cannot copy {} to {}: {e}",
+                from.display(),
+                to.display()
+            ));
+        }
+        Ok(())
+    }
+    fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+        // Explicit stack, not recursion: metadata trees nest deep.
+        // Symlinks are never followed out of the Jellyfin tree,
+        // the top-level dir included.
+        match fs::symlink_metadata(from) {
+            Ok(md) if md.is_dir() => {}
+            _ => return Ok(()),
+        }
+        let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
+        while let Some((dir, dest)) = stack.pop() {
+            fs::create_dir_all(&dest)
+                .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+            for entry in fs::read_dir(&dir)
+                .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            {
+                let entry =
+                    entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                let dest = dest.join(entry.file_name());
+                if ft.is_dir() {
+                    stack.push((entry.path(), dest));
+                } else if ft.is_file() {
+                    copy_file(&entry.path(), &dest)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for name in ["jellyfin.db", "jellyfin.db-wal", "jellyfin.db-shm", "device.txt"] {
+        let from = src.join("data").join(name);
+        if from.is_file() {
+            copy_file(&from, &staging.join("data").join(name))?;
+        }
+    }
+    for dir in ["playlists", "collections", "trickplay"] {
+        copy_tree(&src.join("data").join(dir), &staging.join("data").join(dir))?;
+    }
+    copy_tree(&src.join("root").join("default"), &staging.join("root").join("default"))?;
+    copy_tree(&src.join("metadata"), &staging.join("metadata"))?;
+    // XML config: omitting network.xml drops remote/IP-filter policy.
+    // Existing-but-unreadable config dir aborts (retryable), not silent.
+    let config_dir = src.join("config");
+    if fs::symlink_metadata(&config_dir).is_ok_and(|m| m.is_dir()) {
+        let entries = fs::read_dir(&config_dir)
+            .map_err(|e| format!("cannot read {}: {e}", config_dir.display()))?;
+        for e in entries {
+            let e = e.map_err(|err| format!("cannot read {}: {err}", config_dir.display()))?;
+            let path = e.path();
+            if path.extension().is_some_and(|x| x == "xml") && path.is_file() {
+                copy_file(&path, &staging.join("config").join(e.file_name()))?;
+            }
+        }
+    }
+    const COUNTERPARTS: &[&str] = &[
+        "Jellyfin.Plugin.Tmdb.xml",
+        "Jellyfin.Plugin.Omdb.xml",
+        "Jellyfin.Plugin.MusicBrainz.xml",
+        "Jellyfin.Plugin.AudioDb.xml",
+        "Jellyfin.Plugin.StudioImages.xml",
+        "Jellyfin.Plugin.ListenBrainz.xml",
+        "LDAP-Auth.xml",
+        "IntroSkipper.xml",
+        "Jellyfin.Plugin.MergeVersions.xml",
+        "Jellyfin.Plugin.FileTransformation.xml",
+        "Jellyfin.Plugin.OpenSubtitles.xml",
+        "Jellyfin.Plugin.JavaScriptInjector.xml",
+    ];
+    for base in [src.join("plugins"), src.join("data").join("plugins")] {
+        for name in COUNTERPARTS {
+            let from = base.join("configurations").join(name);
+            if from.is_file() {
+                copy_file(&from, &staging.join("plugins").join("configurations").join(name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort fsync of dirs under `root` (publish durability).
+fn sync_dirs(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    stack.push(e.path());
+                }
+            }
+        }
+        if let Ok(f) = fs::File::open(&dir) {
+            let _ = f.sync_all();
+        }
+    }
+}
+
+/// Cap: container-writable config could be multi-GB/FIFO; must not
+/// OOM/hang every `start`.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
-/// Read an existing service config, distinguishing ABSENT from
-/// BROKEN. `Ok(None)` means genuinely not there (first boot: seed
-/// it). Anything else — unreadable/container-owned, invalid UTF-8,
-/// a directory, a symlink, a FIFO, oversize — is a loud error:
-/// treating it as absent mints a divergent secret into `.env` that
-/// the container will never use, silently breaking every reconcile
-/// (the legacy-ownership upgrade shape). Generate nothing, save
-/// nothing, name the file and the fix.
+/// ABSENT (`Ok(None)`, seed it) vs BROKEN (unreadable, bad UTF-8, dir,
+/// symlink, FIFO, oversize = loud error). Treating broken as absent mints
+/// a divergent secret container never uses; generate/save nothing.
 fn read_existing_config(path: &Path, what: &str) -> Result<Option<String>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -258,9 +642,8 @@ fn read_existing_config(path: &Path, what: &str) -> Result<Option<String>, Strin
     })
 }
 
-/// An adopted key is container-written data entering `.env`: reject
-/// values that would poison every later save (whitespace/control)
-/// or bloat it, instead of adopting verbatim.
+/// Adopted key is container-written: reject whitespace/control/bloat
+/// that would poison `.env` saves.
 fn validate_adopted_key(key: &str, what: &str, path: &Path) -> Result<(), String> {
     if key.is_empty()
         || key.len() > 512
@@ -276,12 +659,9 @@ fn validate_adopted_key(key: &str, what: &str, path: &Path) -> Result<(), String
     Ok(())
 }
 
-/// Write `content` to `path` only if it does not exist (create_new:
-/// an existing file — including one a container just created — is
-/// never overwritten). Returns true when seeded. Refuses when any
-/// component between `root` (the install dir) and `path` is a
-/// symlink: a planted `config/sonarr -> ~/Documents` must not
-/// receive seeded secrets.
+/// Seed only if absent (`create_new`, never overwrite). Refuse if any
+/// component under `root` is a symlink: planted `config/sonarr ->
+/// ~/Documents` must not receive secrets. True = seeded.
 fn seed_if_absent(root: &Path, path: &Path, content: &str) -> Result<bool, String> {
     if path.exists() || fs::symlink_metadata(path).is_ok() {
         return Ok(false);
@@ -325,7 +705,6 @@ fn seed_if_absent(root: &Path, path: &Path, content: &str) -> Result<bool, Strin
     Ok(true)
 }
 
-/// `<ApiKey>...</ApiKey>` from a Servarr config.xml, if present/non-empty.
 fn servarr_key_from_xml(xml: &str) -> Option<String> {
     let start = xml.find("<ApiKey>")? + "<ApiKey>".len();
     let end = xml[start..].find("</ApiKey>")? + start;
@@ -363,9 +742,7 @@ fn provision_servarr(
             ));
         }
         (Some(file_key), false) if *file_key != key => {
-            // The container answers to config.xml's key, not .env's.
-            // Sync .env to reality instead of failing every reconcile;
-            // never rewrite the container's file.
+            // Container answers to config.xml key: sync .env, never rewrite file.
             key = file_key.clone();
             changed = true;
             notes.push(format!(
@@ -390,11 +767,8 @@ fn provision_servarr(
         ));
     }
     if existing_xml.is_none() {
-        // First boot has not happened (or config was wiped): seed the
-        // exact file Servarr would create, with our key, so the
-        // container starts life already wired. Forms auth is enabled
-        // with no user yet — Servarr prompts to create the admin user
-        // on first web-UI visit; API access uses the key immediately.
+        // Seed file Servarr would create: forms auth, no user yet (prompted
+        // on first UI visit); API key works immediately.
         let xml = format!(
             "<Config>\n  <BindAddress>*</BindAddress>\n  <Port>{port}</Port>\n  \
              <SslPort>{}</SslPort>\n  <EnableSsl>False</EnableSsl>\n  \
@@ -424,7 +798,6 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// `apikey:` under the top-level `auth:` section of Bazarr's config.yaml.
 fn bazarr_key_from_yaml(yaml: &str) -> Option<String> {
     let mut in_auth = false;
     for line in yaml.lines() {
@@ -447,6 +820,7 @@ fn bazarr_key_from_yaml(yaml: &str) -> Option<String> {
 fn provision_bazarr(
     app: &App,
     cfg: &nyams_config::Config,
+    set: &crate::stack::EnabledSet,
 ) -> Result<(String, bool, Vec<String>), String> {
     let config_yaml = app
         .install_dir
@@ -492,14 +866,35 @@ fn provision_bazarr(
         );
     }
     if existing.is_none() {
-        // Best-effort minimal seed (legacy init script sed-ed these
-        // same fields into the generated file): auth key + Sonarr/
-        // Radarr wiring by service DNS. Bazarr fills missing defaults.
+        // Minimal seed: auth + Arr DNS wiring + primary integration
+        // (use_plex/use_jellyfin, other off; emby/silo have none, both off
+        // rather than pointing at secondary). Flags follow canonical set.
+        let endpoint = crate::stack::primary_media_endpoint(cfg, set, false)
+            .ok()
+            .flatten();
+        let (use_plex, use_jellyfin, media_section) = match endpoint.as_ref() {
+            Some(ep) if ep.service == "plex" => (
+                true,
+                false,
+                format!(
+                    "plex:\n  ip: {}\n  port: {}\n  ssl: {}\n",
+                    ep.host, ep.port, ep.ssl
+                ),
+            ),
+            Some(ep) if matches!(ep.service.as_str(), "jellyfin" | "ferrofin") => (
+                false,
+                true,
+                format!("jellyfin:\n  url: {}\n", ep.url()),
+            ),
+            _ => (false, false, String::new()),
+        };
         let yaml = format!(
-            "auth:\n  apikey: {key}\n  type: null\ngeneral:\n  use_sonarr: true\n  \
-             use_radarr: true\nsonarr:\n  ip: sonarr\n  port: 8989\n  \
+            "auth:\n  apikey: {key}\n  type: null\ngeneral:\n  use_sonarr: {}\n  \
+             use_radarr: {}\n  use_plex: {use_plex}\n  use_jellyfin: {use_jellyfin}\nsonarr:\n  ip: sonarr\n  port: 8989\n  \
              apikey: {}\n  base_url: ''\n  ssl: false\nradarr:\n  ip: radarr\n  \
-             port: 7878\n  apikey: {}\n  base_url: ''\n  ssl: false\n",
+             port: 7878\n  apikey: {}\n  base_url: ''\n  ssl: false\n{media_section}",
+            set.contains("sonarr"),
+            set.contains("radarr"),
             cfg.sonarr_api_key.trim(),
             cfg.radarr_api_key.trim(),
         );
@@ -512,7 +907,6 @@ fn provision_bazarr(
     Ok((key, changed, notes))
 }
 
-/// `api_key = ...` from SABnzbd's sabnzbd.ini ([misc] section).
 fn sabnzbd_key_from_ini(ini: &str) -> Option<String> {
     for line in ini.lines() {
         if let Some(value) = line.trim().strip_prefix("api_key") {
@@ -583,10 +977,8 @@ fn provision_sabnzbd(
     Ok((key, changed, notes))
 }
 
-/// A stored WebUI password hash: an uncommented
-/// `WebUI\Password_PBKDF2=<non-empty>` line. A commented-out line
-/// is not a stored password (substring search got this wrong and
-/// left the temporary-password state in place forever).
+/// Stored hash = uncommented non-empty `WebUI\Password_PBKDF2=` line;
+/// commented-out is not stored (substring search left temp password).
 fn qbit_has_stored_hash(conf: &str) -> bool {
     conf.lines().any(|line| {
         let line = line.trim();
@@ -613,9 +1005,7 @@ fn provision_qbittorrent(
     let mut changed = false;
 
     if password.is_empty() {
-        // Distinct from the dashboard password by construction: a
-        // fresh random value, regenerated on the (astronomically
-        // unlikely) collision with the admin password.
+        // Regenerate on collision with admin password.
         loop {
             password = nyams_config::generate_password()
                 .map_err(|e| format!("cannot generate QBITTORRENT_PASSWORD: {e}"))?;
@@ -630,8 +1020,7 @@ fn provision_qbittorrent(
         );
     } else if !cfg.admin_password.is_empty() && password == cfg.admin_password {
         if existing.is_none() {
-            // Nothing stored in qBit yet: break the credential reuse
-            // before it is baked into qBittorrent.conf.
+            // Break credential reuse before baking into conf.
             loop {
                 password = nyams_config::generate_password()
                     .map_err(|e| format!("cannot generate QBITTORRENT_PASSWORD: {e}"))?;
@@ -655,8 +1044,7 @@ fn provision_qbittorrent(
     }
 
     if changed {
-        // .env first, hash second (see caller): if this save fails,
-        // nothing is seeded and the next run retries cleanly.
+        // .env first: save failure seeds nothing, next run retries.
         persist(&password)?;
     }
     let hash = qbit_password_hash(&password)?;
@@ -677,10 +1065,8 @@ fn provision_qbittorrent(
             }
         }
         Some(conf) if !has_hash => {
-            // qBit ran once with a temporary password (nothing stored
-            // to overwrite). Insert our hash; it applies on next
-            // recreate. A running qBit rewrites its conf on shutdown
-            // and may drop this line — the note says to restart.
+            // Temporary-password state: insert hash, applies next recreate;
+            // running qBit may drop it on shutdown — note says restart.
             let mut updated = conf.clone();
             if let Some(pos) = updated.find("[Preferences]") {
                 let insert_at = pos + "[Preferences]".len();
@@ -693,13 +1079,9 @@ fn provision_qbittorrent(
                     "\n[Preferences]\nWebUI\\Password_PBKDF2=\"{hash}\"\n"
                 ));
             }
-            // Same-directory temp + rename; conf may be container-owned
-            // on rootful installs, in which case this errors loudly
-            // instead of silently leaving the temp password in place.
-            // Temp is O_EXCL 0600 with an unpredictable-enough name:
-            // a planted symlink at a predictable tmp path must not be
-            // followed/truncated. Mode never widens past 0600 (the
-            // file now holds a password hash).
+            // Same-dir temp+rename, O_EXCL 0600 unpredictable name: planted
+            // symlink never followed; mode never widens (holds hash).
+            // Container-owned conf errors loudly, not silent temp password.
             let mode = fs::metadata(&conf_path)
                 .map(|m| m.mode() & 0o600)
                 .unwrap_or(0o600);
@@ -769,8 +1151,7 @@ fn provision_qbittorrent(
             );
         }
         Some(_) => {
-            // Existing hash: never overwritten. If we just generated
-            // the .env password, it does NOT match that hash.
+            // Existing hash never overwritten; fresh .env password won't match.
             if changed {
                 notes.push(
                     "warning: qBittorrent.conf already has a WebUI password hash, so \
@@ -785,21 +1166,12 @@ fn provision_qbittorrent(
     Ok((password, changed, notes))
 }
 
-// ------------------------------------------------- qBit PBKDF2 hash
-//
-// qBittorrent stores WebUI\Password_PBKDF2 as
-// "@ByteArray(<base64 salt>:<base64 digest>)" where digest is
-// PBKDF2-HMAC-SHA512(password, salt16, 100_000, 64) — verified
-// against the legacy Python init script, which computed exactly
-// this. SHA-512 is implemented here (std has no hash functions and
-// the workspace deliberately carries no crypto dependency for one
-// password hash); it is pinned by known-answer tests below.
+// qBit PBKDF2: "@ByteArray(<b64 salt>:<b64 digest>)", digest =
+// PBKDF2-HMAC-SHA512(password, salt16, 100_000, 64). SHA-512 hand-rolled
+// (std has none; no crypto dep for one hash), pinned by known-answer tests.
 
-/// Domain-separated SHA-512 fingerprint of secret-bearing parts
-/// (login credentials, desired download-client fields), for the
-/// persisted qBit state file: equality checks without storing the
-/// secret itself. Parts are length-prefixed so boundaries can
-/// never blur (`("ab", "c")` != `("a", "bc")`).
+/// Domain-separated fingerprint for qBit state: equality without storing
+/// secret. Length-prefixed parts so boundaries cannot blur.
 pub(crate) fn secret_fingerprint(domain: &str, parts: &[&str]) -> String {
     let mut data = Vec::new();
     data.extend_from_slice(domain.as_bytes());
@@ -1051,7 +1423,6 @@ mod tests {
         }
         assert!(!cfg.qbittorrent_password.is_empty());
         assert_ne!(cfg.qbittorrent_password, cfg.admin_password);
-        // Seeded files carry the same secrets .env now holds.
         let xml = fs::read_to_string(dir.join("config/sonarr/config.xml")).unwrap();
         assert!(xml.contains(&format!("<ApiKey>{}</ApiKey>", cfg.sonarr_api_key)));
         assert!(xml.contains("<AuthenticationMethod>Forms</AuthenticationMethod>"));
@@ -1059,7 +1430,6 @@ mod tests {
             fs::read_to_string(dir.join("config/qbittorrent/qBittorrent/qBittorrent.conf"))
                 .unwrap();
         assert!(conf.contains("WebUI\\Password_PBKDF2=\"@ByteArray("), "{conf}");
-        // .env persisted, secrets not in notes.
         let env = fs::read_to_string(dir.join(".env")).unwrap();
         assert!(env.contains("SONARR_API_KEY="));
         assert!(env.contains("QBITTORRENT_PASSWORD="));
@@ -1067,7 +1437,6 @@ mod tests {
             assert!(!note.contains(&cfg.sonarr_api_key));
             assert!(!note.contains(&cfg.qbittorrent_password));
         }
-        // Idempotent: nothing changes, nothing reported, files untouched.
         let (app2, notes2) = provision(&app).unwrap();
         assert!(notes2.is_empty(), "{notes2:?}");
         assert_eq!(app2.cfg.sonarr_api_key, cfg.sonarr_api_key);
@@ -1093,7 +1462,6 @@ mod tests {
             xml,
             "existing config.xml must not be overwritten"
         );
-        // Mismatch: .env loses to config.xml, file still untouched.
         let mut app = app;
         app.cfg.sonarr_api_key = "stale-env-key".into();
         let (app, notes) = provision(&app).unwrap();
@@ -1144,9 +1512,7 @@ mod tests {
 
     #[test]
     fn legacy_qbit_password_alias_deduped_on_start() {
-        // Duplicate identical (real install) and differing: start
-        // (provision) persists exactly one canonical key, canonical
-        // wins, note carries no secret, second run is silent.
+        // Exactly one canonical key persists; second run silent.
         for (tag, legacy, canonical, want) in [
             ("dup-same", "same-secret-1", "same-secret-1", "same-secret-1"),
             ("dup-diff", "legacy-secret", "canonical-secret", "canonical-secret"),
@@ -1168,7 +1534,6 @@ mod tests {
             cfg.media_directory = dir.join("media");
             cfg.install_directory = dir.clone();
             cfg.admin_password = "admin-password-123".into();
-            // Isolate: nothing else for provision to generate/seed.
             cfg.sonarr_mode = Mode::External;
             cfg.radarr_mode = Mode::External;
             cfg.lidarr_mode = Mode::External;
@@ -1183,9 +1548,7 @@ mod tests {
                 notes.iter().any(|n| n.contains("QBITTORRENT_EXTERNAL_PASSWORD")),
                 "{tag}: {notes:?}"
             );
-            // Info-level: a later failure in the same `nyams start`
-            // must not relabel this note `error:` (app::format_error
-            // keys off the leading `info:`).
+            // `info:` prefix: later failure must not relabel as `error:`.
             assert!(
                 notes
                     .iter()
@@ -1210,9 +1573,7 @@ mod tests {
 
     #[test]
     fn broken_existing_config_is_error_not_absent() {
-        // config.xml exists but is a directory / invalid UTF-8 /
-        // symlink: provision must fail loudly and mint/save nothing,
-        // never generate a divergent key.
+        // Broken config.xml: fail loudly, mint/save nothing.
         for tag in ["dir", "utf8", "symlink"] {
             let (app, dir) = tmp_app(&format!("broken-{tag}"));
             let sonarr_dir = dir.join("config/sonarr");
@@ -1233,7 +1594,6 @@ mod tests {
                 "{tag}: no .env with a divergent generated key may be saved"
             );
         }
-        // Same for qBittorrent.conf: no generated password saved.
         let (app, dir) = tmp_app("broken-qbit");
         let conf_dir = dir.join("config/qbittorrent/qBittorrent");
         fs::create_dir_all(conf_dir.join("qBittorrent.conf")).unwrap();
@@ -1244,7 +1604,6 @@ mod tests {
 
     #[test]
     fn poison_adopted_key_and_commented_qbit_hash() {
-        // Whitespace-bearing adopted key would poison .env saves.
         let (app, dir) = tmp_app("poison-key");
         let sonarr_dir = dir.join("config/sonarr");
         fs::create_dir_all(&sonarr_dir).unwrap();
@@ -1255,7 +1614,6 @@ mod tests {
         .unwrap();
         assert!(provision(&app).err().unwrap().contains("implausible"));
 
-        // Commented-out hash is not a stored password: hash inserted.
         assert!(!qbit_has_stored_hash(
             "[Preferences]\n# WebUI\\Password_PBKDF2=\"@ByteArray(x:y)\"\n"
         ));
@@ -1301,5 +1659,255 @@ mod tests {
         assert!(app.cfg.qbittorrent_password.is_empty());
         assert!(!dir.join("config/sonarr/config.xml").exists());
         assert!(!dir.join("config/qbittorrent").exists());
+    }
+
+    #[test]
+    fn ferrofin_adoption_copy_and_password_seed() {
+        let (mut app, dir) = tmp_app("ferrofin-adopt");
+        app.cfg
+            .set_media_servers(
+                vec![nyams_config::MediaServer::Ferrofin],
+                Some(nyams_config::MediaServer::Ferrofin),
+            )
+            .unwrap();
+        let jf = dir.join("config/jellyfin");
+        for d in ["data/playlists", "root/default", "metadata", "config",
+                  "data/plugins/AniDB_13.0.0.0", "data/plugins/Trakt_33.0.0.0",
+                  "data/plugins/configurations"] {
+            fs::create_dir_all(jf.join(d)).unwrap();
+        }
+        fs::write(jf.join("data/jellyfin.db"), b"fake-db").unwrap();
+        fs::write(jf.join("data/jellyfin.db-wal"), b"wal").unwrap();
+        fs::write(jf.join("data/device.txt"), b"server-id").unwrap();
+        fs::write(jf.join("config/network.xml"), b"<Network/>").unwrap();
+        fs::write(jf.join("data/plugins/configurations/Jellyfin.Plugin.Tmdb.xml"), b"<Tmdb/>").unwrap();
+        fs::write(jf.join("data/plugins/AniDB_13.0.0.0/Jellyfin.Plugin.AniDB.dll"), b"dll").unwrap();
+        let (app, notes) = provision(&app).unwrap();
+        assert!(!app.cfg.ferrofin_admin_password.is_empty());
+        assert_ne!(app.cfg.ferrofin_admin_password, app.cfg.admin_password);
+        let ff = dir.join("config/ferrofin");
+        assert_eq!(fs::read(ff.join("data/jellyfin.db")).unwrap(), b"fake-db");
+        assert!(ff.join("data/jellyfin.db-wal").exists());
+        assert!(ff.join("data/device.txt").exists());
+        assert!(ff.join("config/network.xml").exists());
+        assert!(ff.join("plugins/configurations/Jellyfin.Plugin.Tmdb.xml").exists());
+        assert!(!ff.join("data/plugins").exists());
+        assert_eq!(fs::read(jf.join("data/jellyfin.db")).unwrap(), b"fake-db");
+        assert!(notes.iter().any(|n| n.contains("AniDB") && n.contains("Trakt")), "{notes:?}");
+        fs::write(ff.join("data/jellyfin.db"), b"ferrofin-owned").unwrap();
+        let (_app, notes2) = provision(&app).unwrap();
+        assert_eq!(fs::read(ff.join("data/jellyfin.db")).unwrap(), b"ferrofin-owned");
+        assert!(!notes2.iter().any(|n| n.contains("Copied Jellyfin")), "{notes2:?}");
+    }
+
+    #[test]
+    fn ferrofin_fresh_install_note_no_jellyfin() {
+        let (mut app, dir) = tmp_app("ferrofin-fresh");
+        app.cfg
+            .set_media_servers(
+                vec![nyams_config::MediaServer::Ferrofin],
+                Some(nyams_config::MediaServer::Ferrofin),
+            )
+            .unwrap();
+        let (app, notes) = provision(&app).unwrap();
+        assert!(!app.cfg.ferrofin_admin_password.is_empty());
+        assert!(notes.iter().any(|n| n.contains("fresh install")), "{notes:?}");
+        assert!(!dir.join("config/ferrofin/data/jellyfin.db").exists());
+    }
+
+    fn ferrofin_app(tag: &str) -> (App, std::path::PathBuf) {
+        let (mut app, dir) = tmp_app(tag);
+        app.cfg
+            .set_media_servers(
+                vec![nyams_config::MediaServer::Ferrofin],
+                Some(nyams_config::MediaServer::Ferrofin),
+            )
+            .unwrap();
+        let jf = dir.join("config/jellyfin");
+        fs::create_dir_all(jf.join("data")).unwrap();
+        fs::create_dir_all(jf.join("metadata")).unwrap();
+        fs::write(jf.join("data/jellyfin.db"), b"fake-db").unwrap();
+        fs::write(jf.join("data/jellyfin.db-wal"), b"wal").unwrap();
+        fs::write(jf.join("metadata/poster.jpg"), b"poster").unwrap();
+        (app, dir)
+    }
+
+    #[test]
+    fn ferrofin_adoption_failure_is_atomic_and_retryable() {
+        let (app, dir) = ferrofin_app("ferrofin-atomic");
+        // Deep unreadable file must not leave DB behind as "adopted".
+        let locked = dir.join("config/jellyfin/metadata/locked.jpg");
+        fs::write(&locked, b"locked").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+        // Empty dst survives failed adoption; no staging left.
+        fs::create_dir_all(dir.join("config/ferrofin")).unwrap();
+        let err = provision(&app).err().unwrap();
+        assert!(err.contains("nothing was copied"), "{err}");
+        assert!(!dir.join("config/ferrofin/data/jellyfin.db").exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.join("config"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".ferrofin-adoption-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_app, notes) = provision(&app).unwrap();
+        assert!(notes.iter().any(|n| n.contains("Copied Jellyfin")), "{notes:?}");
+        let ff = dir.join("config/ferrofin");
+        assert_eq!(fs::read(ff.join("data/jellyfin.db")).unwrap(), b"fake-db");
+        assert_eq!(fs::read(ff.join("data/jellyfin.db-wal")).unwrap(), b"wal");
+        assert_eq!(fs::read(ff.join("metadata/poster.jpg")).unwrap(), b"poster");
+        assert_eq!(fs::read(ff.join("metadata/locked.jpg")).unwrap(), b"locked");
+    }
+
+    #[test]
+    fn ferrofin_adoption_preserves_torn_existing_dir_aside() {
+        let (app, dir) = ferrofin_app("ferrofin-torn");
+        // Torn/user files, no DB: adoption completes, old preserved aside.
+        let ff = dir.join("config/ferrofin");
+        fs::create_dir_all(ff.join("config")).unwrap();
+        fs::write(ff.join("config/network.xml"), b"<Stale/>").unwrap();
+        fs::write(ff.join("keep-me.txt"), b"mine").unwrap();
+        let jf_config = dir.join("config/jellyfin/config");
+        fs::create_dir_all(&jf_config).unwrap();
+        fs::write(jf_config.join("network.xml"), b"<Fresh/>").unwrap();
+        let (_app, notes) = provision(&app).unwrap();
+        assert_eq!(fs::read(ff.join("data/jellyfin.db")).unwrap(), b"fake-db");
+        assert_eq!(
+            fs::read(ff.join("config/network.xml")).unwrap(),
+            b"<Fresh/>",
+            "adopted config, not the stale torn copy"
+        );
+        assert!(!ff.join("keep-me.txt").exists(), "not merged into adoption");
+        let aside: Vec<_> = fs::read_dir(dir.join("config"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".ferrofin-pre-adoption-"))
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(fs::read(aside[0].join("keep-me.txt")).unwrap(), b"mine");
+        assert_eq!(
+            fs::read(aside[0].join("config/network.xml")).unwrap(),
+            b"<Stale/>"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("preserved untouched")),
+            "{notes:?}"
+        );
+    }
+
+    fn set_unknown(cfg: &mut nyams_config::Config, key: &str, value: &str) {
+        cfg.unknown.retain(|(k, _, _)| k != key);
+        cfg.unknown.push((key.to_string(), value.to_string(), 0));
+    }
+
+    fn legacy_only(cfg: &mut nyams_config::Config) {
+        cfg.media_servers_enabled = None;
+        cfg.primary_media_server = None;
+    }
+
+    #[test]
+    fn provision_enabled_services_set_gates_and_keeps_disabled_data() {
+        let (mut app, dir) = tmp_app("set-gates");
+        // Set enables only sonarr+seerr: others unprovisioned, config kept.
+        legacy_only(&mut app.cfg);
+        app.cfg.bazarr_enabled = true;
+        app.cfg.radarr_enabled = true;
+        set_unknown(&mut app.cfg, "ENABLED_SERVICES", "sonarr,seerr");
+        let bazarr_yaml = dir.join("config/bazarr/config/config.yaml");
+        fs::create_dir_all(bazarr_yaml.parent().unwrap()).unwrap();
+        fs::write(&bazarr_yaml, "auth:\n  apikey: keep-me\n").unwrap();
+        let radarr_xml = dir.join("config/radarr/config.xml");
+        fs::create_dir_all(radarr_xml.parent().unwrap()).unwrap();
+        fs::write(&radarr_xml, "<Config><ApiKey>keep-me</ApiKey></Config>").unwrap();
+        let (app, _notes) = provision(&app).unwrap();
+        assert!(!app.cfg.sonarr_api_key.is_empty(), "enabled sonarr provisioned");
+        assert!(dir.join("config/sonarr/config.xml").exists());
+        assert!(app.cfg.bazarr_api_key.is_empty(), "disabled bazarr not provisioned");
+        assert!(app.cfg.radarr_api_key.is_empty(), "disabled radarr not provisioned");
+        assert_eq!(
+            fs::read_to_string(&bazarr_yaml).unwrap(),
+            "auth:\n  apikey: keep-me\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&radarr_xml).unwrap(),
+            "<Config><ApiKey>keep-me</ApiKey></Config>"
+        );
+        // Migrated once, never written back.
+        let env = fs::read_to_string(&app.env_path).unwrap();
+        assert!(!env.contains("ENABLED_SERVICES"), "{env}");
+        assert!(env.contains("MEDIA_SERVERS_ENABLED="), "{env}");
+        assert!(app.cfg.seerr_enabled && !app.cfg.bazarr_enabled);
+        let (_app2, notes2) = provision(&app).unwrap();
+        assert!(
+            !notes2.iter().any(|n| n.contains("ENABLED_SERVICES")),
+            "{notes2:?}"
+        );
+    }
+
+    #[test]
+    fn provision_secondary_media_and_concurrent_ferrofin_guard() {
+        let (mut app, dir) = tmp_app("set-secondary");
+        legacy_only(&mut app.cfg);
+        set_unknown(
+            &mut app.cfg,
+            "ENABLED_SERVICES",
+            "plex,silo,ferrofin,jellyfin",
+        );
+        set_unknown(&mut app.cfg, "PRIMARY_MEDIA_SERVER", "plex");
+        let jf_db = dir.join("config/jellyfin/data/jellyfin.db");
+        fs::create_dir_all(jf_db.parent().unwrap()).unwrap();
+        fs::write(&jf_db, b"live-db").unwrap();
+        let (app, notes) = provision(&app).unwrap();
+        assert!(!app.cfg.silo_secret_key.is_empty(), "secondary silo secret");
+        assert!(
+            !app.cfg.ferrofin_admin_password.is_empty(),
+            "secondary ferrofin password"
+        );
+        // Live Jellyfin DB never copied; skip named, data untouched.
+        assert!(!dir.join("config/ferrofin/data/jellyfin.db").exists());
+        assert_eq!(fs::read(&jf_db).unwrap(), b"live-db");
+        assert!(
+            notes.iter().any(|n| n.contains("both enabled")
+                && n.contains("NOT copied")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn provision_typed_secondary_silo_secret() {
+        let (mut app, _dir) = tmp_app("set-typed-silo");
+        app.cfg
+            .set_media_servers(
+                vec![
+                    nyams_config::MediaServer::Jellyfin,
+                    nyams_config::MediaServer::Silo,
+                ],
+                Some(nyams_config::MediaServer::Jellyfin),
+            )
+            .unwrap();
+        let (app, notes) = provision(&app).unwrap();
+        assert!(!app.cfg.silo_secret_key.is_empty());
+        assert!(notes.iter().any(|n| n.contains("SILO_SECRET_KEY")), "{notes:?}");
+    }
+
+    #[test]
+    fn provision_invalid_enabled_set_seeds_nothing() {
+        let (mut app, dir) = tmp_app("set-invalid");
+        legacy_only(&mut app.cfg);
+        set_unknown(&mut app.cfg, "ENABLED_SERVICES", "sonarr,watchtower");
+        let err = provision(&app).err().unwrap();
+        assert!(err.contains("watchtower"), "{err}");
+        assert!(!dir.join("config/sonarr/config.xml").exists());
+        assert!(app.cfg.sonarr_api_key.is_empty());
     }
 }

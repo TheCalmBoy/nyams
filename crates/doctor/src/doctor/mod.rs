@@ -1,10 +1,8 @@
-//! Doctor engine: registry of checks, parallel runner, shared context.
-//! Std-only. Read-only with one safety exception: doctor never
-//! mutates the stack, but its single qBittorrent login attempt
-//! (api.qbit only, to tell ban from bad credentials, never
-//! retried) respects and records the login-failure cooldown in
-//! `qbit-state.json` — the same file reconcile uses — so repeated
-//! `nyams doctor` runs cannot walk into the IP ban.
+//! Doctor engine: check registry, parallel runner, shared context.
+//! HTTP/JSON/classification come from nyams-arr, shared with reconcile.
+//! Read-only except one safety write: api.qbit's single, never-retried
+//! qBittorrent login respects/records the `qbit-state.json` cooldown
+//! reconcile uses, so repeated runs cannot walk into the IP ban.
 pub mod api;
 pub mod check;
 pub mod config;
@@ -19,27 +17,38 @@ use std::time::{Duration, Instant};
 
 pub use check::{Outcome, Section, Status};
 
-/// Everything checks share, built once. No per-check file re-reads,
-/// no global mutable settings (the Python anti-pattern).
-#[derive(Debug, Default)]
+/// Shared check context, built once (no per-check re-reads). `Debug`
+/// is hand-written/redacting: `env`/`env_raw` hold every secret, so a
+/// derived Debug would dump them into any log/panic.
+#[derive(Default)]
 pub struct Ctx {
     pub install_dir: PathBuf,
     /// Parsed .env (last value wins; duplicates reported by env lint).
     pub env: BTreeMap<String, String>,
     pub env_raw: String,
     pub compose_raw: String,
-    /// `podman ps -a` snapshot rows, tab-separated, captured once.
     pub ps_snapshot: String,
-    /// The `podman ps` stderr, but ONLY when the caller classified
-    /// it as the rootless pause-process/corrupt-state failure
-    /// (classification lives in nyams-podman, the one source; doctor
-    /// stays dependency-free and just renders the row). Empty =
-    /// ps worked, or failed some other way (podman.present /
-    /// containers rows cover those). `podman --version` succeeds
-    /// in this state, so without this field doctor said PASS +
-    /// SKIP while every container command was dead.
+    /// `podman ps` stderr ONLY for the rootless pause/corrupt-state
+    /// failure (classified in nyams-podman; doctor just renders it).
+    /// Empty = ps worked or failed otherwise. `--version` passes in
+    /// this state, so without this doctor PASSed dead containers.
     pub podman_pause_error: String,
     pub probe_timeout: Duration,
+}
+
+impl std::fmt::Debug for Ctx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keys/lengths only: compose_raw/ps_snapshot can carry secrets.
+        f.debug_struct("Ctx")
+            .field("install_dir", &self.install_dir)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("env_raw_len", &self.env_raw.len())
+            .field("compose_raw_len", &self.compose_raw.len())
+            .field("ps_snapshot_len", &self.ps_snapshot.len())
+            .field("podman_pause_error_len", &self.podman_pause_error.len())
+            .field("probe_timeout", &self.probe_timeout)
+            .finish()
+    }
 }
 
 impl Ctx {
@@ -62,7 +71,6 @@ pub struct Check {
     pub run: CheckFn,
 }
 
-/// Default registry. Order = section order in output.
 pub fn registry() -> Vec<Check> {
     vec![
         Check { id: "podman.present", section: Section::Host, run: host::podman_present },
@@ -72,6 +80,11 @@ pub fn registry() -> Vec<Check> {
         Check { id: "uid.match", section: Section::Host, run: host::uid_match },
         Check { id: "env.file", section: Section::Config, run: config::env_lint },
         Check { id: "compose.drift", section: Section::Config, run: config::compose_drift },
+        Check { id: "bind.lan", section: Section::Config, run: config::lan_bind },
+        Check { id: "proxy", section: Section::Config, run: config::proxy },
+        Check { id: "arr.primary", section: Section::Config, run: config::arr_alternatives },
+        Check { id: "media.ferrofin", section: Section::Config, run: config::ferrofin },
+        Check { id: "media.vaapi", section: Section::Config, run: config::vaapi },
         Check { id: "paths.hardlink", section: Section::Config, run: config::hardlink_paths },
         Check { id: "containers", section: Section::Containers, run: containers::states },
         Check { id: "api.arr", section: Section::Api, run: api::arr_services },
@@ -81,15 +94,11 @@ pub fn registry() -> Vec<Check> {
     ]
 }
 
-/// Run checks in parallel (scoped thread per check), collect outcomes.
-/// A panicking check becomes a FAIL row, never crashes doctor.
-/// One sequencing exception: wiring checks run after `api.qbit`
-/// (which runs on this thread, in parallel with everything else),
-/// because wiring's verdict depends on its login result — when
-/// doctor's one login is verified there, wiring's unauthenticated
-/// container-side 401/403 is proven identity and PASSes instead
-/// of WARNing "identity unproven". The verdict is reset every run
-/// and handed to the wiring threads.
+/// Run checks in parallel; a panicking check is a FAIL row, never a
+/// crash. Sequencing exception: wiring runs after `api.qbit` (on this
+/// thread, parallel with the rest) because its verdict depends on that
+/// login — verified there, wiring's 401/403 is proven identity (PASS).
+/// Verdict is reset every run and handed to the wiring threads.
 pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
     let start = Instant::now();
     api::reset_qbit_login_verdict();
@@ -114,8 +123,6 @@ pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
             .iter()
             .map(|c| (c.id, c.section, scope.spawn(move || run_one(c))))
             .collect();
-        // api.qbit on this thread, concurrently with the spawned
-        // checks, so its verdict can be handed to wiring below.
         let mut out: Vec<Outcome> = qbit_checks.iter().flat_map(|c| run_one(c)).collect();
         out.extend(join_all(handles));
         let verdict = api::qbit_login_verdict();
@@ -141,8 +148,7 @@ pub fn run_all(ctx: &Ctx, checks: &[Check]) -> Vec<Outcome> {
     out
 }
 
-/// Join check threads; a thread that fails to join is a FAIL row,
-/// never a silently dropped check (a dropped FAIL used to exit 0).
+/// Join check threads; a failed join is a FAIL row, never dropped.
 fn join_all(
     handles: Vec<(
         &'static str,
@@ -165,19 +171,11 @@ fn join_all(
         .collect()
 }
 
-/// Exit 1 on any FAIL, and on WARN rows that mean the core stack
-/// is broken or unproven: service-API WARNs (qBit auth required
-/// with no credentials, unproven qBit identity, wrong-urlBase
-/// HTTP answers, login unverified) and wiring WARNs (Arr reaches
-/// something auth-required whose identity/credentials were not
-/// verified). Those used to exit 0 — a stack with wrong qBit
-/// credentials and unproven wiring reported success to scripts.
-/// Advisory WARNs (disk nearly full, LAN exposure, stale-but-healed
-/// LAN IP is api.qbit and does count, dashboard not running) keep
-/// exiting 0: they are not proof the stack does not work, and
-/// permanent advisory WARNs must not make doctor unusable as a
-/// health gate. `api.dashboard` is excluded for the same reason
-/// (deliberately-off dashboard is a choice).
+/// Exit 1 on any FAIL and on core-broken/unproven WARNs (Api except
+/// `api.dashboard`, and Wiring): wrong credentials/unproven wiring
+/// must not report success to scripts. Advisory WARNs (disk, LAN
+/// exposure, dashboard off) exit 0 — not proof the stack is broken,
+/// and permanent advisories must not make doctor unusable as a gate.
 pub fn exit_code(outcomes: &[Outcome]) -> i32 {
     let core_broken = outcomes.iter().any(|o| {
         o.status == Status::Fail
@@ -197,11 +195,9 @@ mod tests {
         let warn = |id: &str, section: Section| {
             Outcome::warn(id, section, "detail", "fix")
         };
-        // Broken/unproven core wiring must not exit 0.
         assert_eq!(exit_code(&[warn("api.qbit", Section::Api)]), 1);
         assert_eq!(exit_code(&[warn("wiring.sonarr_qbit", Section::Wiring)]), 1);
         assert_eq!(exit_code(&[warn("api.sonarr", Section::Api)]), 1);
-        // Advisory warnings still pass.
         assert_eq!(exit_code(&[warn("disk.media", Section::Host)]), 0);
         assert_eq!(exit_code(&[warn("compose.lanport", Section::Config)]), 0);
         assert_eq!(exit_code(&[warn("api.dashboard", Section::Api)]), 0);

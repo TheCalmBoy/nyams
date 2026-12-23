@@ -1,69 +1,31 @@
-//! Inter-process single-mutator lock: `<install>/.nyams.lock`, held
-//! with `flock(2)` for the whole duration of a mutating operation.
+//! Single-mutator lock `<install>/.nyams.lock` (`flock`, whole operation).
+//! Dashboard job gate excludes only dashboard-vs-dashboard; without this
+//! CLI/dashboard mutators interleave on `.env`/compose/containers.
+//! Mutating entry points acquire first, hold till done incl. job record;
+//! read-only entry points never take it (usable during long update).
 //!
-//! The dashboard's job gate (`dashboard_api::JOB_GATE`) only excludes
-//! dashboard-vs-dashboard. Without this, a CLI `nyams start|update|
-//! backup|destroy` racing a dashboard job (or two CLIs) interleaves
-//! on the same `.env`/compose/containers. Every mutating *entry
-//! point* — CLI dispatch in `app.rs`, dashboard action jobs and
-//! config saves in `dashboard_api.rs` — acquires this lock first and
-//! holds the guard until the operation (and its job record) is done.
-//! Read-only entry points (status, logs, doctor without `--fix`,
-//! state, config GET, backup list/verify) never take it: they must
-//! stay usable while a long update runs.
+//! - Entry points only: flock is per open-file-description, re-acquire in
+//!   same process conflicts with itself. Helpers must never re-acquire.
+//! - Fail fast, never queue (CLI 1 / dashboard 409), except dashboard
+//!   first-run password save waits briefly: `start` holds lock while
+//!   spawning that dashboard, it must not die for arriving then.
+//! - Never unlink on release: newcomer would lock a different inode while
+//!   holder holds unlinked one — two holders. Leftover file is correct.
+//! - `O_CLOEXEC`: spawned children must not inherit fd or lock outlives op.
+//! - Restore also locks staging lock before swap (see backup_ops), so
+//!   landed inode is held. Post-destroy arrival locks a new install.
 //!
-//! Rules that keep this sound:
-//! - Acquire ONLY at entry points. `flock` locks are per
-//!   open-file-description, so a second acquire in the same process
-//!   conflicts with the first — internal helpers (`stack::*`,
-//!   `configure::save_json`, `autostart::ensure_dashboard`, …) must
-//!   never re-acquire, or the operation deadlocks against itself
-//!   (here: fails fast against itself).
-//! - Fail fast, never queue. A second mutator gets a clear "another
-//!   operation is running" error (CLI exit 1, dashboard 409) instead
-//!   of silently waiting minutes behind an update and then running
-//!   against state the user no longer expects. The one exception is
-//!   the dashboard's first-run admin-password save in
-//!   `dashboard_api::serve`, which waits briefly
-//!   ([`InstallLock::acquire_wait`]): `nyams start` holds the lock
-//!   while it spawns/restarts the dashboard, and that dashboard must
-//!   not die for arriving during its own parent operation.
-//! - The lock file is never deleted on release. Unlinking it would
-//!   let a newcomer create and lock a *different* inode while an
-//!   existing holder still holds the unlinked one — two holders.
-//!   An empty-ish `.nyams.lock` left in the install dir is the
-//!   correct steady state (excluded from backups).
-//! - The fd is `O_CLOEXEC` (std default, set explicitly): children
-//!   spawned while the lock is held — podman/compose trees, the
-//!   detached dashboard — must not inherit a copy of the fd, or the
-//!   lock would outlive the operation in a long-lived child.
-//! - Restore swaps the install dir by rename, which would move the
-//!   locked inode aside and leave the new install dir lockable by a
-//!   concurrent mutator mid-restore. `backup_ops::restore` therefore
-//!   also locks the staging dir's `.nyams.lock` *before* the swap,
-//!   so the inode that lands at `<install>/.nyams.lock` is already
-//!   held. Destroy deletes the install dir under the lock; a process
-//!   arriving after the deletion recreates an empty install dir and
-//!   locks that — by then it is a new install, not this one.
-//!
-//! No new dependency: the workspace is deliberately std-only here,
-//! and `flock`/`kill`-style libc calls are already linked into every
-//! Rust binary, so they are declared directly (the same approach
-//! `nyams-podman` uses for `killpg`). Non-unix builds get a no-op
-//! guard so the crate still compiles; nyams targets Linux/Podman.
+//! libc declared directly (no dep); non-unix no-op guard.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Lock file name inside the install dir. Backup creation excludes
-/// it; restore pre-locks the staging copy (see module docs).
+/// Backup excludes it; restore pre-locks staging copy.
 pub const LOCK_FILE_NAME: &str = ".nyams.lock";
 
-/// Why acquiring failed: another mutator holds it (retry later), or
-/// the lock file itself could not be opened/locked (fix the cause).
-/// Dashboard maps `Busy` to 409 and `Io` to 500.
+/// Busy=retry later (dashboard 409); Io=fix cause (500).
 #[derive(Debug)]
 pub enum LockError {
     Busy(String),
@@ -78,11 +40,9 @@ impl std::fmt::Display for LockError {
     }
 }
 
-/// RAII guard: the flock is held until this is dropped (including
-/// panic unwind), then released. The file itself stays behind.
+/// RAII: flock held till drop (incl. unwind); file stays.
 #[derive(Debug)]
 pub struct InstallLock {
-    // Held purely for the flock on its open file description.
     _file: Option<File>,
     #[allow(dead_code)] // kept for Debug / future diagnostics
     path: PathBuf,
@@ -93,15 +53,9 @@ impl InstallLock {
         install_dir.join(LOCK_FILE_NAME)
     }
 
-    /// Try to become the single mutator for `install_dir`, failing
-    /// fast with [`LockError::Busy`] naming the holder when another
-    /// CLI/dashboard operation is in flight. `label` is written into
-    /// the lock file so the *next* contender can name this operation.
+    /// Fail fast with Busy naming holder; `label` recorded for next contender.
     pub fn try_acquire(install_dir: &Path, label: &str) -> Result<InstallLock, LockError> {
-        // The install dir may not exist yet (first `nyams start`,
-        // restore onto a fresh machine): the lock file needs a home.
-        // A dir we create gets the install dir's usual 0700 (it will
-        // hold .env secrets); an existing dir's mode is left alone.
+        // Created dir gets 0700 (will hold secrets); existing mode untouched.
         let created = !install_dir.exists();
         std::fs::create_dir_all(install_dir).map_err(|e| {
             LockError::Io(format!(
@@ -141,10 +95,8 @@ impl InstallLock {
         }
     }
 
-    /// Like [`InstallLock::try_acquire`], but wait up to `timeout`
-    /// for the current holder to finish. Only for the dashboard
-    /// first-run password save (see module docs) — user-facing
-    /// mutating operations fail fast instead of queueing.
+    /// Wait up to timeout. Only dashboard first-run save; user mutators
+    /// fail fast.
     pub fn acquire_wait(
         install_dir: &Path,
         label: &str,
@@ -164,9 +116,7 @@ impl InstallLock {
 
 impl Drop for InstallLock {
     fn drop(&mut self) {
-        // Closing the fd releases the flock; unlock explicitly first
-        // so the release is obvious and ordered before any later
-        // same-process acquire. Never unlink the file (module docs).
+        // Explicit unlock before close; never unlink.
         #[cfg(unix)]
         if let Some(file) = &self._file {
             flock_unlock(file);
@@ -180,22 +130,17 @@ fn open_lock_file(path: &Path) -> Result<File, LockError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW: a symlinked .nyams.lock must never redirect
-        // our truncate/write into .env or anything else.
-        // O_NONBLOCK: a FIFO planted at this path must fail, not
-        // hang the operation on open. O_CLOEXEC: see module docs.
-        // (Linux values; std already sets O_CLOEXEC, explicit here
-        // because the invariant matters.)
+        // O_NOFOLLOW: symlink must not redirect write into .env.
+        // O_NONBLOCK: planted FIFO fails, not hangs. O_CLOEXEC explicit.
         const O_NONBLOCK: i32 = 0o4000;
         const O_NOFOLLOW: i32 = 0o400_000;
         const O_CLOEXEC: i32 = 0o2_000_000;
         opts.mode(0o600)
             .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     }
-    opts.open(path).map_err(|e| {
+    let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
         if e.raw_os_error() == Some(40) {
-            // ELOOP: the O_NOFOLLOW refusal above.
             return LockError::Io(format!(
                 "{} is a symlink; refusing to use it as the nyams lock file \
                  (remove it and try again)",
@@ -206,12 +151,58 @@ fn open_lock_file(path: &Path) -> Result<File, LockError> {
             "cannot open lock file {}: {e}",
             path.display()
         ))
-    })
+    })?;
+    validate_lock_file(&file, path)?;
+    Ok(file)
 }
 
-/// Record `pid\nlabel\nepoch\n` for the next contender's message.
-/// Best effort: the lock is held whether or not this write lands.
+/// Plain singly-linked regular file only. Hard link to `.env` (planted/
+/// `cp -al`/restore) would make holder truncate destroy `.env`; FIFO/
+/// device likewise refused. Checked on fd, re-checked in write_holder.
+fn validate_lock_file(file: &File, path: &Path) -> Result<(), LockError> {
+    let md = file.metadata().map_err(|e| {
+        LockError::Io(format!("cannot stat lock file {}: {e}", path.display()))
+    })?;
+    if !md.is_file() {
+        return Err(LockError::Io(format!(
+            "{} is not a regular file; refusing to use it as the nyams lock file \
+             (remove it and try again)",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.nlink() > 1 {
+            return Err(LockError::Io(format!(
+                "{} has {} hard links; refusing to use it as the nyams lock file \
+                 (writing the holder record would truncate the other linked file, \
+                 e.g. .env — remove the lock file and try again)",
+                path.display(),
+                md.nlink()
+            )));
+        }
+        // Tighten pre-existing loose mode to 0600, after nlink check
+        // (chmod on hard link changes other name too).
+        if md.mode() & 0o077 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort holder record; lock held regardless.
 fn write_holder(file: &mut File, label: &str) {
+    // Gained hard link since open: skip record, keep flock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match file.metadata() {
+            Ok(md) if md.is_file() && md.nlink() <= 1 => {}
+            _ => return,
+        }
+    }
     let label: String = label
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -226,15 +217,11 @@ fn write_holder(file: &mut File, label: &str) {
     let _ = write!(file, "{}\n{label}\n{epoch}\n", std::process::id());
 }
 
-/// Holder description for a busy message, from the lock file the
-/// current holder wrote. Stale content (a previous holder that has
-/// since released, read in the instant before the new holder
-/// rewrites it) is filtered by pid liveness where possible.
+/// Holder for busy message; stale prior-holder text filtered by pid.
 fn read_holder(file: &mut File) -> Option<String> {
     let mut text = String::new();
     file.seek(SeekFrom::Start(0)).ok()?;
-    // Bounded: this file is ours and tiny; a hostile pre-planted
-    // giant file must not be slurped into an error message.
+    // Bounded: hostile giant file not slurped into error.
     file.take(512).read_to_string(&mut text).ok()?;
     let mut lines = text.lines();
     let pid: u32 = lines.next()?.trim().parse().ok()?;
@@ -244,8 +231,7 @@ fn read_holder(file: &mut File) -> Option<String> {
     }
     #[cfg(unix)]
     if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
-        // Holder pid is gone: this is a previous holder's leftover
-        // text, not the operation actually holding the lock.
+        // Dead pid: prior holder leftover, not current holder.
         return None;
     }
     Some(format!("{label}, pid {pid}"))
@@ -266,23 +252,20 @@ fn busy_message(install_dir: &Path, holder: Option<&str>) -> String {
 }
 
 fn is_would_block(e: &std::io::Error) -> bool {
-    // EWOULDBLOCK == EAGAIN == 11 on Linux.
     e.raw_os_error() == Some(11) || e.kind() == std::io::ErrorKind::WouldBlock
 }
 
 #[cfg(unix)]
 fn flock_exclusive_nb(file: &File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    // LOCK_EX | LOCK_NB. Declared directly: no libc crate in the
-    // workspace, and libc is linked into every Rust binary anyway.
+    // Declared directly: no libc crate; libc linked anyway.
     extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     loop {
-        // SAFETY: fd is a live open file description owned by
-        // `file` for the whole call; flock only reads the ints.
+        // SAFETY: fd live/owned for call; flock reads ints.
         if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
             return Ok(());
         }
@@ -295,7 +278,6 @@ fn flock_exclusive_nb(file: &File) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn flock_exclusive_nb(_file: &File) -> std::io::Result<()> {
-    // No flock without unix: guard is a no-op (module docs).
     Ok(())
 }
 
@@ -306,8 +288,7 @@ fn flock_unlock(file: &File) {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     const LOCK_UN: i32 = 8;
-    // SAFETY: as in flock_exclusive_nb; result ignored because
-    // closing the fd right after releases the lock regardless.
+    // SAFETY: as above; close releases regardless.
     unsafe {
         flock(file.as_raw_fd(), LOCK_UN);
     }
@@ -331,10 +312,8 @@ mod tests {
         dir
     }
 
-    // flock conflicts are per open-file-description, so a second
-    // acquire in this same process exercises exactly the mechanism
-    // that excludes a second process (unlike POSIX fcntl locks,
-    // which would merge within a process and hide the bug).
+    // Per-description flock: same-process second acquire exercises the
+    // cross-process mechanism (fcntl would merge and hide bug).
     #[test]
     fn second_mutator_fails_fast_naming_the_holder_then_release_frees_it() {
         let dir = tmp("contend");
@@ -350,8 +329,7 @@ mod tests {
             other => panic!("expected Busy, got {other:?}"),
         }
         drop(guard);
-        // Released: the next mutator acquires, and the lock file is
-        // still there (never unlinked — see module docs).
+        // Next acquires; file still there (never unlinked).
         let guard = InstallLock::try_acquire(&dir, "nyams start").unwrap();
         assert!(dir.join(LOCK_FILE_NAME).is_file());
         drop(guard);
@@ -380,7 +358,6 @@ mod tests {
             Err(LockError::Io(msg)) => assert!(msg.contains("symlink"), "{msg}"),
             other => panic!("expected Io symlink refusal, got {other:?}"),
         }
-        // The symlink target was not truncated/written through.
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "SECRET=keep-me\n"
@@ -388,11 +365,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_lock_file_is_refused_not_truncated() {
+        // Hard link invisible to O_NOFOLLOW; truncate would hit .env.
+        let dir = tmp("hardlink");
+        let env = dir.join(".env");
+        std::fs::write(&env, "SECRET=keep-me\n").unwrap();
+        std::fs::hard_link(&env, dir.join(LOCK_FILE_NAME)).unwrap();
+        match InstallLock::try_acquire(&dir, "nyams start") {
+            Err(LockError::Io(msg)) => assert!(msg.contains("hard link"), "{msg}"),
+            other => panic!("expected Io hard-link refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "SECRET=keep-me\n");
+        std::fs::remove_file(dir.join(LOCK_FILE_NAME)).unwrap();
+        let guard = InstallLock::try_acquire(&dir, "nyams start").unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "SECRET=keep-me\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_lock_file_is_refused_not_written() {
+        let dir = tmp("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join(LOCK_FILE_NAME))
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if made {
+            match InstallLock::try_acquire(&dir, "nyams start") {
+                Err(LockError::Io(msg)) => {
+                    assert!(msg.contains("not a regular file"), "{msg}")
+                }
+                other => panic!("expected Io refusal, got {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn acquire_wait_waits_for_release_and_times_out_busy() {
         let dir = tmp("wait");
         let guard = InstallLock::try_acquire(&dir, "nyams update").unwrap();
-        // Still held past the deadline: Busy, not a hang.
         let start = Instant::now();
         match InstallLock::acquire_wait(&dir, "dashboard", Duration::from_millis(250)) {
             Err(LockError::Busy(_)) => {}
@@ -400,7 +416,6 @@ mod tests {
         }
         assert!(start.elapsed() >= Duration::from_millis(250));
         assert!(start.elapsed() < Duration::from_secs(5));
-        // Released from another thread mid-wait: acquire succeeds.
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(guard);

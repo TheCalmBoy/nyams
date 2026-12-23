@@ -1,10 +1,10 @@
 use nyams_doctor::doctor::api::{
-    arr_outcome, http_get, http_probe, parse_response, proxy_bypasses_host, proxy_env_set, qbit,
+    arr_outcome, http_get, http_probe, proxy_bypasses_host, proxy_env_set, qbit,
     qbit_credentials, qbit_diagnosis_outcome, qbit_diagnosis_outcome_with_login, qbit_outcome,
     qbit_outcome_for, qbit_outcome_with_login, qbit_target, qbit_target_with_probes, HttpProbe,
     HttpResponse, ARR, QBIT_WEBUI_PORT,
 };
-use nyams_doctor::doctor::config::{compose_drift, env_lint, known_keys, parse_env};
+use nyams_doctor::doctor::config::{compose_drift, env_lint, ferrofin, known_keys, lan_bind, lan_services, parse_env, vaapi};
 use nyams_doctor::doctor::containers::states;
 use nyams_doctor::doctor::host::{disk_outcome, parse_df, podman_pause};
 use nyams_doctor::doctor::render::{render_json, render_text};
@@ -33,7 +33,7 @@ fn has(out: &[nyams_doctor::doctor::Outcome], id: &str, st: Status) -> bool {
     out.iter().any(|o| o.id == id && o.status == st)
 }
 
-// Acceptance 1+9: legacy host-net incl. Seerr, no exemption.
+// Acceptance 1+9: legacy host-net incl. Seerr.
 #[test]
 fn hostnet_seerr_warned() {
     let compose = "services:\n  seerr:\n    network_mode: host\n  sonarr:\n    network_mode: host\n";
@@ -42,7 +42,7 @@ fn hostnet_seerr_warned() {
     assert!(out.iter().any(|o| o.detail.contains("seerr")));
 }
 
-// Acceptance 2: media disk 89% WARNs even though home is fine.
+// Acceptance 2: media disk 89% (home fine).
 #[test]
 fn media_disk_89_warns() {
     let (pct, free) = parse_df("Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/sda1 409600000 364544000 47185920 89% /mnt/disk1\n").unwrap();
@@ -52,10 +52,9 @@ fn media_disk_89_warns() {
     assert_eq!(disk_outcome("disk.media", "/x", 50, 100.0).status, Status::Pass);
 }
 
-// Acceptance 3: sonarr down = FAIL, exit 1.
 #[test]
 fn container_down_fails() {
-    let out = states(&ctx("", "", "sonarr\texited\tnyams\t\njellyfin\trunning\tnyams\t127.0.0.1:8096->8096/tcp\n"));
+    let out = states(&ctx("", "", "sonarr\texited\tnyams\t\njellyfin\trunning\tnyams\t0.0.0.0:8096->8096/tcp\n"));
     assert!(has(&out, "container.sonarr", Status::Fail));
     assert!(has(&out, "container.jellyfin", Status::Pass));
     assert_eq!(exit_code(&out), 1);
@@ -75,7 +74,6 @@ fn arr_identity_and_401() {
     assert_eq!(ok.status, Status::Pass);
 }
 
-// Acceptance 5: qBit ban reported, fix = restart, no retry semantics.
 #[test]
 fn qbit_ban() {
     let out = qbit_outcome(Some(HttpResponse { status: 403, body: "banned".into() }));
@@ -103,7 +101,6 @@ fn qbit_port_8081_and_identity() {
     assert!(wiring_down.detail.contains(":8081"), "{}", wiring_down.detail);
 }
 
-// Acceptance 7: correct bridge setup = PASS, zero WARN noise.
 #[test]
 fn correct_setup_no_warn_noise() {
     let compose = "services:\n  sonarr:\n    ports:\n      - \"127.0.0.1:8989:8989\"\n";
@@ -111,7 +108,6 @@ fn correct_setup_no_warn_noise() {
     assert!(out.iter().all(|o| o.status == Status::Pass), "{out:?}");
 }
 
-// Loopback bypass + port collision + LAN bind.
 #[test]
 fn compose_bypasses() {
     let compose = "services:\n  custom:\n    ports:\n      - \"8080\"\n      - \"0.0.0.0:9000:9000\"\n  other:\n    ports:\n      - \"127.0.0.1:9000:9000\"\n";
@@ -121,7 +117,6 @@ fn compose_bypasses() {
     assert!(has(&out, "compose.port_collision", Status::Fail));
 }
 
-// Env lint: weak password (user's `pedi`), unknown key, duplicate.
 #[test]
 fn env_lint_catches_user_case() {
     let out = env_lint(&ctx("NYAMS_ADMIN_PASSWORD=pedi\nNYAMS_ADMIN_PASSWROD=x\nPUID=1000\nPUID=1000\n", "", ""));
@@ -142,7 +137,7 @@ fn wiring_host_by_mode() {
     assert_eq!(wiring_outcome("sonarr", "127.0.0.1", None).status, Status::Fail);
 }
 
-// Mock HTTP server: real probe path, identity, exactly one request.
+// Mock HTTP: real probe path, exactly one request.
 #[test]
 fn http_probe_against_mock() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -158,11 +153,10 @@ fn http_probe_against_mock() {
     let resp = http_get("127.0.0.1", port, "/api/v3/system/status", &[("X-Api-Key", "k")], Duration::from_secs(2)).unwrap();
     assert_eq!(resp.status, 200);
     let req = server.join().unwrap();
-    assert!(req.contains("X-Api-Key: k"));
+    assert!(req.to_ascii_lowercase().contains("x-api-key: k"), "{req}");
     assert!(!req.contains("apikey="), "key must never be in URL");
 }
 
-// Renderers: fix on every FAIL/WARN, json stable ids, escaping.
 #[test]
 fn renderers() {
     let out = states(&ctx("", "", "sonarr\texited\tnyams\t\n"));
@@ -174,7 +168,6 @@ fn renderers() {
     assert!(json.contains("\"status\":\"FAIL\""));
 }
 
-// Malformed inputs never panic.
 #[test]
 fn hostile_inputs_no_panic() {
     let _ = compose_drift(&ctx("\u{0}==", "\u{1f600}:\n- \"999999999999999999999\"\n", ""));
@@ -198,14 +191,12 @@ fn healthcheck_bare_digit_no_warn_real_bare_port_warns() {
     assert_eq!(bypass.len(), 1, "{out:?}");
     assert!(bypass[0].detail.contains("8080"), "{}", bypass[0].detail);
 
-    // Inline ports form is scanned too.
     let compose = "services:\n  custom:\n    ports: [\"9090\"]\n";
     let out = compose_drift(&ctx("", compose, ""));
     assert!(has(&out, "compose.loopback_bypass", Status::Warn), "{out:?}");
 }
 
-// Legacy/external keys + autostart are known (schema single source),
-// not env.unknown typos.
+// Legacy/external/autostart keys are known, not env.unknown.
 #[test]
 fn legacy_keys_not_unknown() {
     let env = "NYAMS_ADMIN_PASSWORD=long-enough-password\n\
@@ -243,17 +234,14 @@ fn legacy_keys_not_unknown() {
     ] {
         assert!(known_keys().contains(&key), "{key} missing from known_keys");
     }
-    // A real typo still warns, suffix heuristics gone.
     let out = env_lint(&ctx("NYAMS_ADMIN_PASSWORD=long-enough-password\nSONAR_ENABLED=true\n", "", ""));
     assert!(has(&out, "env.unknown", Status::Warn), "{out:?}");
 }
 
-// qBit target derivation matches reconcile: external this-machine is
-// 8080 (not local-container 8081), local is 8081, other machine as
-// entered, disabled/missing-URL handled without guessing.
+// qBit target derivation matches reconcile (external this-machine
+// 8080, local 8081, other machine as entered, no guessing).
 #[test]
 fn qbit_target_external_local_and_other_machine() {
-    // External this-machine (the user's shape).
     let c = ctx(
         "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n",
         "",
@@ -283,7 +271,6 @@ fn qbit_target_external_local_and_other_machine() {
     assert_eq!(qbit_host_for_arr(&target, "nyams"), "qbittorrent");
     assert_eq!(qbit_host_for_arr(&target, "host"), "127.0.0.1");
 
-    // External other machine, https + urlBase: as entered either way.
     let c = ctx(
         "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=https://nas.local/qbit\n",
         "",
@@ -297,7 +284,6 @@ fn qbit_target_external_local_and_other_machine() {
     assert_eq!(qbit_host_for_arr(&target, "nyams"), "nas.local");
     assert_eq!(qbit_host_for_arr(&target, "host"), "nas.local");
 
-    // Disabled and broken config never fall back to probing 8081.
     assert_eq!(
         qbit_target(&ctx("QBITTORRENT_ENABLED=false\n", "", "")).unwrap(),
         None
@@ -312,7 +298,7 @@ fn qbit_target_external_local_and_other_machine() {
     .is_err());
 }
 
-// Watchtower: legacy enabled warns, deliberate opt-in does not.
+// Watchtower legacy vs opt-in.
 #[test]
 fn watchtower_drift_opt_in() {
     let compose = "services:\n  sonarr:\n    ports:\n      - \"127.0.0.1:8989:8989\"\n";
@@ -327,12 +313,11 @@ fn watchtower_drift_opt_in() {
     assert!(out.iter().all(|o| o.status == Status::Pass), "{out:?}");
 }
 
-// --- P0 #12: doctor must not FAIL a correct default install ---
+// P0 #12: doctor must not FAIL a correct default install.
 
 #[test]
 fn lidarr_disabled_no_fail_and_external_probed_at_external_url() {
     use nyams_doctor::doctor::api::{arr_services, arr_target, ArrTarget};
-    // Default env: Lidarr disabled -> SKIP, never FAIL.
     let out = arr_services(&ctx(
         "SONARR_ENABLED=false\nRADARR_ENABLED=false\nPROWLARR_ENABLED=false\n",
         "",
@@ -340,7 +325,6 @@ fn lidarr_disabled_no_fail_and_external_probed_at_external_url() {
     ));
     assert!(has(&out, "api.lidarr", Status::Skip), "{out:?}");
     assert!(out.iter().all(|o| o.status != Status::Fail), "{out:?}");
-    // External Sonarr: target is the external URL, not local 8989.
     let c = ctx(
         "SONARR_MODE=external\nSONARR_EXTERNAL_URL=http://nas.local:18989/sonarr\n",
         "",
@@ -366,15 +350,12 @@ fn lidarr_disabled_no_fail_and_external_probed_at_external_url() {
 
 #[test]
 fn port_collision_is_protocol_and_host_aware() {
-    // qBit 6881 tcp+udp on loopback: correct, no collision.
     let compose = "services:\n  qbittorrent:\n    ports:\n      - \"127.0.0.1:6881:6881/tcp\"\n      - \"127.0.0.1:6881:6881/udp\"\n      - \"127.0.0.1:8081:8081\"\n";
     let out = compose_drift(&ctx("WATCHTOWER_ENABLED=false\n", compose, ""));
     assert!(!has(&out, "compose.port_collision", Status::Fail), "{out:?}");
-    // Same port+proto on two specific IPs: can coexist.
     let compose = "services:\n  a:\n    ports:\n      - \"127.0.0.1:9000:9000\"\n  b:\n    ports:\n      - \"192.168.1.5:9000:9000\"\n";
     let out = compose_drift(&ctx("", compose, ""));
     assert!(!has(&out, "compose.port_collision", Status::Fail), "{out:?}");
-    // Wildcard overlaps loopback, same proto: collision.
     let compose = "services:\n  a:\n    ports:\n      - \"9000:9000\"\n  b:\n    ports:\n      - \"127.0.0.1:9000:9000/tcp\"\n";
     let out = compose_drift(&ctx("", compose, ""));
     assert!(has(&out, "compose.port_collision", Status::Fail), "{out:?}");
@@ -398,7 +379,6 @@ fn containers_enabled_local_and_custom_only() {
     let out = states(&ctx("", "", ps));
     assert!(has(&out, "container.lidarr", Status::Skip), "{out:?}");
     assert!(has(&out, "container.qbittorrent", Status::Fail), "{out:?}");
-    // External service needs no container.
     let out = states(&ctx("SONARR_MODE=external\n", "", "\n"));
     assert!(!has(&out, "container.sonarr", Status::Fail), "{out:?}");
 }
@@ -429,7 +409,6 @@ fn dashboard_identity_and_uid_gid_and_disk_external() {
     let c = ctx("PUID=abc\n", "", "");
     assert_eq!(uid_match_outcome(&c, Some((1000, 1000)))[0].status, Status::Fail);
 
-    // External media + remote qBit path: skipped, never statted.
     let c = ctx(
         "MEDIA_SERVER_MODE=external\nMEDIA_DIRECTORY=/nonexistent-media-xyz\n\
          QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_REMOTE_PATH=/remote/xyz\n",
@@ -466,7 +445,6 @@ fn fix_text_never_names_nonexistent_commands() {
     assert!(wiring_down_fix.contains("nyams start"), "{wiring_down_fix}");
     assert!(!wiring_down_fix.contains("re-save"), "{wiring_down_fix}");
     assert!(!wiring_down_fix.contains("nyams restart"), "{wiring_down_fix}");
-    // Wiring identity: 403 warns, foreign 200 fails, version passes.
     assert_eq!(outcomes[2].status, Status::Warn);
     assert_eq!(outcomes[3].status, Status::Fail);
     assert_eq!(
@@ -475,21 +453,18 @@ fn fix_text_never_names_nonexistent_commands() {
     );
 }
 
-// 0.2.2 exact fixture: stored external qBit http://192.168.100.46:8080
-// is stale (host renumbered to .50 by DHCP), qBit up on loopback,
-// proxy env 127.0.0.1:7897 with no_proxy covering localhost only.
-// Evidence gate: entered probe fails + loopback answers -> probe
-// loopback, wire Arr to host.containers.internal, WARN
-// stale-IP-healed — never timeout-FAIL on the stored LAN IP. An
-// entered address that answers is another machine, verbatim.
+// 0.2.2 fixture: stored qBit 192.168.100.46 stale (DHCP -> .50),
+// qBit on loopback, proxy 127.0.0.1:7897/no_proxy localhost only.
+// Gate: entered fails + loopback answers -> WARN stale-IP-healed,
+// never timeout-FAIL; an answering entered address is verbatim.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
     let c = ctx(
         "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://192.168.100.46:8080\n",
         "",
         "",
     );
-    // User case via injected probes: .46 fails, loopback 8080 up.
     let target = qbit_target_with_probes(&c, &|host, port| {
         assert_eq!(port, 8080);
         host == "127.0.0.1"
@@ -513,11 +488,9 @@ fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
     assert_eq!(nas.probe_authority(), "192.168.100.46:8080");
     assert_eq!(qbit_host_for_arr(&nas, "nyams"), "192.168.100.46");
     assert_eq!(qbit_host_for_arr(&nas, "host"), "192.168.100.46");
-    // Neither answers: no evidence, not this machine.
     let dead = qbit_target_with_probes(&c, &|_, _| false).unwrap().expect("enabled");
     assert!(!dead.this_machine);
     assert_eq!(dead.probe_authority(), "192.168.100.46:8080");
-    // https private IP: never rewritten, never probed.
     let https = ctx(
         "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=https://192.168.100.46:8443\n",
         "",
@@ -531,7 +504,6 @@ fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
     assert_eq!(https_target.probe_authority(), "192.168.100.46:8443");
     assert_eq!(qbit_host_for_arr(&https_target, "nyams"), "192.168.100.46");
 
-    // Proxy fixture classification.
     assert!(proxy_env_set([("http_proxy", "http://127.0.0.1:7897")]));
     assert!(!proxy_bypasses_host("localhost,127.0.0.1", "192.168.100.46"));
     assert!(proxy_bypasses_host("localhost,127.0.0.1", "127.0.0.1"));
@@ -557,19 +529,59 @@ fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
     assert!(out.detail.contains("times out even bypassing the proxy"), "{}", out.detail);
     assert!(out.detail.contains("firewall/bind"), "{}", out.detail);
     assert!(out.detail.contains("may also hijack curl"), "{}", out.detail);
-    // Entered also answers: PASS healthy, LAN IP fragile note,
-    // not a stale-healed WARN.
     let out = qbit_diagnosis_outcome(&target, &up, Some(&up), false, true, false);
     assert_eq!(out.status, Status::Pass, "{out:?}");
     assert!(out.detail.contains("fragile"), "{}", out.detail);
     assert!(!out.detail.contains("stale LAN IP healed"), "{}", out.detail);
-    // Only entered answers and it is not ours (NAS): PASS as entered.
+    // PASS-on-broken: loopback up must not PASS an entered address
+    // that answered banned/forbidden/squatter; each FAILs as itself.
+    let resp = |status: u16, body: &str| {
+        HttpProbe::Response(HttpResponse { status, body: body.to_string() })
+    };
+    let banned_body =
+        "Your IP address has been banned after too many failed authentication attempts.";
+    for entered_is_own in [true, false] {
+        let out = qbit_diagnosis_outcome(
+            &target, &up, Some(&resp(403, banned_body)), entered_is_own, false, true,
+        );
+        assert_eq!(out.status, Status::Fail, "banned own={entered_is_own}: {out:?}");
+        assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
+        assert!(out.detail.contains("banned"), "{}", out.detail);
+        assert!(!out.detail.contains("stale LAN IP healed"), "{}", out.detail);
+        assert!(
+            out.fix.unwrap().contains("restart qBittorrent to clear ban"),
+            "ban fix"
+        );
+        for status in [401, 403] {
+            let out = qbit_diagnosis_outcome(
+                &target, &up, Some(&resp(status, "Forbidden")), entered_is_own, false, true,
+            );
+            assert_eq!(out.status, Status::Fail, "forbidden {status} own={entered_is_own}: {out:?}");
+            assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
+            assert!(out.detail.contains("not a ban"), "{}", out.detail);
+            assert!(out.detail.contains("is not unreachable"), "{}", out.detail);
+            assert!(!out.detail.contains("stale LAN IP healed"), "{}", out.detail);
+        }
+        for (status, body) in [(500, "boom"), (200, "<html>not qbit</html>")] {
+            let out = qbit_diagnosis_outcome(
+                &target, &up, Some(&resp(status, body)), entered_is_own, false, true,
+            );
+            assert_eq!(out.status, Status::Fail, "squatter {status} own={entered_is_own}: {out:?}");
+            assert!(out.detail.contains("is not qBittorrent"), "{}", out.detail);
+            assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
+            assert!(!out.detail.contains("stale LAN IP healed"), "{}", out.detail);
+        }
+        let out = qbit_diagnosis_outcome(
+            &target, &up, Some(&HttpProbe::Unparseable), entered_is_own, false, true,
+        );
+        assert_eq!(out.status, Status::Fail, "unparseable own={entered_is_own}: {out:?}");
+        assert!(out.detail.contains("unparseable"), "{}", out.detail);
+    }
     let out = qbit_diagnosis_outcome(
         &target, &HttpProbe::Refused, Some(&up), false, false, true,
     );
     assert_eq!(out.status, Status::Pass, "{out:?}");
     assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
-    // Down vs ban vs bind are distinct FAILs.
     let down = qbit_diagnosis_outcome(
         &target, &HttpProbe::Refused, Some(&HttpProbe::Timeout), false, true, false,
     );
@@ -586,12 +598,10 @@ fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
     assert_eq!(bind.status, Status::Fail);
     assert!(bind.detail.contains("bound to the LAN interface"), "{}", bind.detail);
 
-    // Wiring probe bypasses any proxy, always.
     let args = wiring_curl_args("sonarr", "http://host.containers.internal:8080/api/v2/app/version");
     let joined = args.join(" ");
     assert!(joined.contains("--noproxy *"), "{joined}");
     assert!(joined.contains("host.containers.internal:8080"), "{joined}");
-    // Refused is classified, not collapsed to a generic timeout.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -601,13 +611,10 @@ fn qbit_stale_lan_ip_healed_doctor_and_wiring() {
     ));
 }
 
-// 0.2.3: api.qbit said "not reachable on 127.0.0.1:8080" when
-// qBittorrent WAS reachable but the login failed / the IP was
-// banned, and wiring WARNed a generic 403. Ban (403 banned body),
-// auth-failed (login Fails./401), auth-ok (Ok.), down, timeout and
-// squatter are distinct; a received response is never "not
-// reachable"; exactly one login attempt, only when auth is proven
-// required and credentials are configured.
+// 0.2.3: api.qbit said "not reachable" when qBit WAS reachable
+// (login failed/banned). Ban/auth-failed/auth-ok/down/timeout/
+// squatter are distinct; a response is never "not reachable";
+// exactly one login, only when auth proven + creds configured.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
@@ -626,7 +633,6 @@ fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
     };
     let banned_body = "Your IP address has been banned after too many failed authentication attempts.";
 
-    // Ban proven by the version probe: FAIL ban, zero logins spent.
     let calls = Cell::new(0);
     let out = qbit_outcome_with_login(
         &target, "127.0.0.1:8080", &resp(403, banned_body), creds_ref, true,
@@ -662,7 +668,6 @@ fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
     assert!(fix.contains("QBITTORRENT_EXTERNAL_USERNAME"), "{fix}");
     assert!(!fix.contains("secret-pw"), "password leaked: {fix}");
 
-    // 401 version probe + 401 login: same auth-failed FAIL.
     let calls = Cell::new(0);
     let out = qbit_outcome_with_login(
         &target, "127.0.0.1:8080", &resp(401, "Unauthorized"), creds_ref, true,
@@ -673,7 +678,6 @@ fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
     assert!(out.detail.contains("login failed (HTTP 401)"), "{}", out.detail);
     assert!(!out.detail.contains("not reachable"), "{}", out.detail);
 
-    // Ban only revealed by the login answer: FAIL ban, one attempt.
     let calls = Cell::new(0);
     let out = qbit_outcome_with_login(
         &target, "127.0.0.1:8080", &resp(403, "Forbidden"), creds_ref, true,
@@ -755,7 +759,6 @@ fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
     assert!(out.detail.contains("reachable"), "{}", out.detail);
     assert!(!out.detail.contains("not reachable"), "{}", out.detail);
 
-    // Credential derivation mirrors reconcile.
     let local = qbit_target(&ctx("QBITTORRENT_PASSWORD=pw\n", "", "")).unwrap().unwrap();
     assert_eq!(
         qbit_credentials(&ctx("QBITTORRENT_PASSWORD=pw\n", "", ""), &local),
@@ -771,10 +774,7 @@ fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
     let incomplete_target = qbit_target(&incomplete).unwrap().unwrap();
     assert_eq!(qbit_credentials(&incomplete, &incomplete_target), None);
 
-    // ONE canonical password, both modes: external login reads
-    // QBITTORRENT_PASSWORD; the legacy alias is fallback only when
-    // canonical is empty (pre-migration .env), canonical wins when
-    // both are set and differ.
+    // One canonical password; legacy alias fallback only when empty.
     let ext = |env: &str| {
         let c = ctx(
             &format!(
@@ -811,8 +811,7 @@ fn qbit_ban_vs_auth_failed_vs_down_one_login_max() {
     );
 }
 
-// Private-IP diagnosis with login: NAS auth, own-LAN bind, and the
-// unproven-loopback credential guard.
+// Private-IP diagnosis: NAS / own-LAN bind / credential guard.
 #[test]
 fn qbit_diagnosis_ban_auth_bind_with_login() {
     use nyams_doctor::doctor::wiring::wiring_outcome_body;
@@ -822,9 +821,7 @@ fn qbit_diagnosis_ban_auth_bind_with_login() {
         "",
         "",
     );
-    // Entered answers at TCP level: other machine (NAS), verbatim.
     let nas = qbit_target_with_probes(&c, &|_, _| true).unwrap().unwrap();
-    // Entered dead, loopback up: proven this-machine.
     let own = qbit_target_with_probes(&c, &|host, _| host == "127.0.0.1").unwrap().unwrap();
     let resp = |status: u16, body: &str| {
         HttpProbe::Response(HttpResponse { status, body: body.to_string() })
@@ -844,7 +841,6 @@ fn qbit_diagnosis_ban_auth_bind_with_login() {
     assert!(out.detail.contains("192.168.100.46:8080"), "{}", out.detail);
     assert!(out.detail.contains("fragile"), "{}", out.detail);
 
-    // NAS banned: FAIL ban at entered, zero logins.
     let calls = Cell::new(0);
     let out = qbit_diagnosis_outcome_with_login(
         &nas, &HttpProbe::Refused, Some(&resp(403, banned_body)), false, false, true, creds, &|_| true,
@@ -910,10 +906,8 @@ fn qbit_diagnosis_ban_auth_bind_with_login() {
     }
 }
 
-// End to end over a mock qBittorrent: version 403 (auth required),
-// identity proven from the WebUI root login page, then exactly one
-// form login POST; Fails. is an auth FAIL, and the password
-// appears in the POST body only, never the outcome.
+// Mock qBit end-to-end: identity from WebUI root, one login POST;
+// password in POST body only, never the outcome.
 #[test]
 fn qbit_doctor_one_login_against_mock() {
     fn mock_qbit(login_status: u16, login_body: &'static str) -> (u16, std::thread::JoinHandle<Vec<String>>) {
@@ -977,22 +971,14 @@ fn qbit_doctor_one_login_against_mock() {
     assert!(requests[1].starts_with("GET / HTTP/"), "{}", requests[1]);
     assert!(requests[2].starts_with("POST /api/v2/auth/login"), "{}", requests[2]);
     assert!(requests[2].contains("username=pedi&password=p%40ss%20word"), "{}", requests[2]);
-    assert!(requests[2].contains(&format!("Referer: http://127.0.0.1:{port}/")), "{}", requests[2]);
-    assert!(requests[2].contains(&format!("Origin: http://127.0.0.1:{port}")), "{}", requests[2]);
+    let login_req = requests[2].to_ascii_lowercase();
+    assert!(login_req.contains(&format!("referer: http://127.0.0.1:{port}/")), "{}", requests[2]);
+    assert!(login_req.contains(&format!("origin: http://127.0.0.1:{port}")), "{}", requests[2]);
 
-    // Chunked / LF-only login bodies still classify as themselves.
-    let chunked = parse_response(
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nFails.\r\n0\r\n\r\n",
-    ).unwrap();
-    assert_eq!(chunked.body, "Fails.");
-    let lf = parse_response("HTTP/1.1 403 Forbidden\n\nForbidden").unwrap();
-    assert_eq!((lf.status, lf.body.as_str()), (403, "Forbidden"));
 }
 
-// --- 0.2.4 regressions ---
+// 0.2.4 regressions.
 
-// Mock HTTP server serving `count` requests; responder maps the
-// request text to (status, body). Returns (port, requests handle).
 fn mock_http<F>(count: usize, responder: F) -> (u16, std::thread::JoinHandle<Vec<String>>)
 where
     F: Fn(&str) -> (u16, String) + Send + 'static,
@@ -1047,10 +1033,8 @@ where
 const QBIT_LOGIN_PAGE: &str =
     "<html><head><title>qBittorrent Web UI</title></head><body><form id=\"loginform\"></form></body></html>";
 
-// qBittorrent 5.2+ login success is a bare 204 (was: misclassified
-// unverified/timeout against a healthy qBit on *:8080). Doctor
-// PASSes, records the verdict, and wiring's container-side 403
-// then PASSes instead of WARNing identity-unproven.
+// qBit 5.2+ login success is bare 204 (was misclassified
+// unverified/timeout on healthy *:8080); verdict lets wiring PASS.
 #[test]
 fn qbit_login_204_pass_and_wiring_pass_when_verified() {
     use nyams_doctor::doctor::api::{
@@ -1117,7 +1101,6 @@ fn qbit_login_204_pass_and_wiring_pass_when_verified() {
         Status::Fail
     );
 
-    // End to end: version 403, root login page, login 204 -> PASS.
     let (port, server) = mock_http(3, |req| {
         if req.starts_with("POST /api/v2/auth/login") {
             (204, String::new())
@@ -1141,8 +1124,7 @@ fn qbit_login_204_pass_and_wiring_pass_when_verified() {
     reset_qbit_login_verdict();
 }
 
-// run_all sequences api.qbit before wiring and hands the verdict
-// to the wiring thread; a run without api.qbit resets it.
+// run_all: api.qbit before wiring, verdict handed over/reset.
 #[test]
 fn run_all_hands_login_verdict_to_wiring() {
     use nyams_doctor::doctor::api::reset_qbit_login_verdict;
@@ -1176,7 +1158,6 @@ fn run_all_hands_login_verdict_to_wiring() {
         "",
         "",
     );
-    // Wiring listed first: run_all still runs api.qbit first.
     let checks = vec![
         Check { id: "wiring.arr_qbit", section: Section::Wiring, run: fake_wiring },
         Check { id: "api.qbit", section: Section::Api, run: fake_qbit },
@@ -1184,7 +1165,6 @@ fn run_all_hands_login_verdict_to_wiring() {
     let out = run_all(&c, &checks);
     assert!(has(&out, "api.qbit", Status::Pass), "{out:?}");
     assert!(has(&out, "wiring.sonarr_qbit", Status::Pass), "{out:?}");
-    // No api.qbit in the run: stale verdict must not PASS wiring.
     let checks = vec![Check {
         id: "wiring.arr_qbit",
         section: Section::Wiring,
@@ -1233,8 +1213,6 @@ fn qbit_unproven_403_service_never_gets_credentials() {
         assert!(!out.detail.contains("secret-pw"), "password leaked: {}", out.detail);
     }
 
-    // End to end against a squatter: version 403, root is some
-    // other login page -> version + root probes only, no POST.
     let (port, server) = mock_http(2, |req| {
         if req.starts_with("GET / HTTP/") {
             (200, "<title>Other App</title><form id=\"loginform\">".to_string())
@@ -1257,9 +1235,8 @@ fn qbit_unproven_403_service_never_gets_credentials() {
     );
 }
 
-// Framed responses complete without EOF: a keep-alive 204 /
-// Content-Length / chunked answer must not block until the probe
-// timeout and then report a false timeout (the healthy-qBit bug).
+// Framed responses complete without EOF (healthy-qBit false-
+// timeout bug): keep-alive 204/Content-Length/chunked.
 #[test]
 fn http_probe_framed_response_no_eof_wait() {
     fn keepalive(response: &'static [u8]) -> u16 {
@@ -1315,16 +1292,10 @@ fn http_probe_framed_response_no_eof_wait() {
             _ => panic!("expected Response({status}), got transport failure"),
         }
     }
-    // parse_response honours framing too.
-    let r = parse_response("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\nleftover").unwrap();
-    assert_eq!((r.status, r.body.as_str()), (204, ""));
-    let r = parse_response("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcdef").unwrap();
-    assert_eq!(r.body, "abc");
 }
 
-// Doctor's env parser is the config parser: special-character
-// passwords decode identically (double-quoted escapes, $$,
-// single-quoted literals, inline comments, export).
+// Doctor env parser = config parser: special-char passwords
+// decode identically.
 #[test]
 fn doctor_env_parser_matches_config_parser() {
     let env = "export QBITTORRENT_MODE=external\n\
@@ -1376,7 +1347,6 @@ fn doctor_env_parser_matches_config_parser() {
     let detail = &out.iter().find(|o| o.id == "env.parse").unwrap().detail;
     assert!(detail.contains(".env:1:NYAMS_ADMIN_PASSWORD"), "{detail}");
     assert!(!detail.contains("unterminated-secret"), "secret leaked: {detail}");
-    // Single-quoted literal ${...} is valid, no parse FAIL.
     let out = env_lint(&ctx(
         "NYAMS_ADMIN_PASSWORD='long ${literal} password'\n",
         "",
@@ -1385,9 +1355,8 @@ fn doctor_env_parser_matches_config_parser() {
     assert!(!has(&out, "env.parse", Status::Fail), "{out:?}");
 }
 
-// qBittorrent.conf detection wired into doctor messages:
-// username/port/bind/bypass mismatch hints, never the hash, and
-// only for external this-machine qBittorrent.
+// qBittorrent.conf hints in doctor: mismatch only, never the hash,
+// only external this-machine.
 #[test]
 fn qbit_conf_mismatch_hints_in_doctor_messages() {
     use nyams_doctor::doctor::api::{qbit_conf_hints, qbit_with_local_config};
@@ -1449,7 +1418,6 @@ fn qbit_conf_mismatch_hints_in_doctor_messages() {
     let hints = qbit_conf_hints(&conf_bad_port, &target, Some("pedi"), false);
     assert!(!hints.iter().any(|h| h.contains("WebUI port")), "{hints:?}");
 
-    // End to end: auth failure detail carries the conf hints.
     let (port, server) = mock_http(3, |req| {
         if req.starts_with("POST /api/v2/auth/login") {
             (401, "Unauthorized".to_string())
@@ -1475,9 +1443,8 @@ fn qbit_conf_mismatch_hints_in_doctor_messages() {
 }
 
 
-// Pause-process/corrupt-state: podman --version passes and the ps
-// snapshot is empty, so podman.pause is the FAIL that names it.
-// Exact user fixture (2026-12-23, exit 125).
+// Pause/corrupt-state (user fixture 2026-12-23, exit 125):
+// podman.pause is the FAIL that names it.
 #[test]
 fn podman_pause_process_fails_with_migrate_guidance() {
     let mut c = ctx("", "", "");
@@ -1497,9 +1464,409 @@ fn podman_pause_process_fails_with_migrate_guidance() {
         assert!(fix.contains(needle), "{needle}: {fix}");
     }
     assert_eq!(exit_code(&out), 1);
-    // No pause error captured = no row (healthy or other failure).
     assert!(podman_pause(&ctx("", "", "")).is_empty());
     let mut c = ctx("", "", "");
     c.podman_pause_error = "   ".to_string();
     assert!(podman_pause(&c).is_empty());
+}
+
+#[test]
+fn lan_bind_intent_matrix() {
+    let c = ctx("", "", "");
+    let lan = lan_services(&c);
+    assert!(lan.contains("jellyfin") && lan.contains("ferrofin") && lan.contains("seerr") && !lan.contains("sonarr"));
+    assert!(lan_bind(&c)[0].detail.contains("plaintext HTTP"));
+    assert!(lan_services(&ctx("LAN_SERVICES=none\n", "", "")).is_empty());
+    assert!(lan_services(&ctx("LAN_SERVICES=sonarr\n", "", "")).contains("sonarr"));
+    // Compose loopback jellyfin vs LAN intent warns (user bug).
+    let compose = "services:\n  jellyfin:\n    ports:\n      - \"127.0.0.1:8096:8096\"\n";
+    let out = compose_drift(&ctx("", compose, ""));
+    assert!(out.iter().any(|o| o.id=="compose.lanport" && o.detail.contains("LAN devices cannot reach")), "{out:?}");
+    let compose = "services:\n  jellyfin:\n    ports:\n      - \"0.0.0.0:8096:8096\"\n";
+    let out = compose_drift(&ctx("", compose, ""));
+    assert!(!out.iter().any(|o| o.id=="compose.lanport"), "{out:?}");
+}
+
+#[test]
+fn ferrofin_doctor_rows() {
+    use nyams_doctor::doctor::containers::expected_services;
+    let out = ferrofin(&ctx("", "", ""));
+    assert!(out.iter().all(|o| o.status == Status::Skip), "{out:?}");
+    let out = ferrofin(&ctx("MEDIA_SERVICE=ferrofin\nFERROFIN_ADMIN_PASSWORD=x\n", "", ""));
+    assert!(out.iter().any(|o| o.status == Status::Pass && o.detail.contains("seeded")), "{out:?}");
+    assert!(out.iter().any(|o| o.status == Status::Warn && o.detail.contains("AniDB")), "{out:?}");
+    let out = ferrofin(&ctx("MEDIA_SERVICE=ferrofin\n", "", ""));
+    assert!(out.iter().any(|o| o.status == Status::Warn && o.detail.contains("FERROFIN_ADMIN_PASSWORD empty")), "{out:?}");
+    let expected = expected_services(&ctx("MEDIA_SERVICE=ferrofin\n", "", ""));
+    assert!(expected.iter().any(|n| n == "ferrofin"), "{expected:?}");
+    assert!(!expected.iter().any(|n| n == "jellyfin"), "{expected:?}");
+    // Floating :latest + one-way migrations + pre-upgrade backup row.
+    let out = ferrofin(&ctx("MEDIA_SERVICE=ferrofin\nFERROFIN_ADMIN_PASSWORD=<redacted>\n", "", ""));
+    assert!(
+        out.iter().any(|o| o.status == Status::Warn
+            && o.detail.contains("ferrofin:latest")
+            && o.detail.contains("one-way")
+            && o.detail.contains("ferrofin-pre-update")),
+        "{out:?}"
+    );
+    assert!(!out.iter().any(|o| o.detail.contains("downgrade")), "{out:?}");
+    let out = ferrofin(&ctx(
+        "MEDIA_SERVICE=ferrofin\nNYAMS_IMAGE_OVERRIDES=ferrofin=ghcr.io/mangoleaf/ferrofin:v1.6.0\n",
+        "",
+        "",
+    ));
+    assert!(
+        out.iter().any(|o| o.status == Status::Warn && o.detail.contains("downgrade")),
+        "{out:?}"
+    );
+    let out = ferrofin(&ctx(
+        "MEDIA_SERVICE=ferrofin\nNYAMS_IMAGE_OVERRIDES=ferrofin=ghcr.io/mangoleaf/ferrofin:latest\n",
+        "",
+        "",
+    ));
+    assert!(!out.iter().any(|o| o.detail.contains("pins ferrofin")), "{out:?}");
+    // Catalog: Ferrofin enabled alongside Jellyfin (not primary)
+    // still gets its rows, via either enabled-set spelling.
+    for env in [
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nPRIMARY_MEDIA_SERVER=jellyfin\n",
+        "ENABLED_SERVICES=jellyfin,ferrofin,sonarr\nMEDIA_SERVICE=jellyfin\n",
+    ] {
+        let out = ferrofin(&ctx(env, "", ""));
+        assert!(
+            out.iter().any(|o| o.detail.contains("ferrofin:latest")),
+            "{env}: {out:?}"
+        );
+    }
+    // Enabled set without Ferrofin: skip even if legacy mirror says it.
+    let out = ferrofin(&ctx(
+        "MEDIA_SERVERS_ENABLED=jellyfin\nMEDIA_SERVICE=ferrofin\n",
+        "",
+        "",
+    ));
+    assert!(out.iter().all(|o| o.status == Status::Skip), "{out:?}");
+}
+
+#[test]
+fn vaapi_doctor_rows() {
+    // Wired + auto/on: pass for both media servers (parity), each
+    // checked against its own compose block.
+    for media in ["jellyfin", "ferrofin"] {
+        let wired = format!(
+            "services:\n  {media}:\n    devices:\n      - /dev/dri:/dev/dri\n    group_add:\n      - render\n      - video\n"
+        );
+        let out = vaapi(&ctx(&format!("MEDIA_SERVICE={media}\n"), &wired, ""));
+        assert!(out.iter().any(|o| o.status == Status::Pass && o.detail.contains("/dev/dri")), "{media}: {out:?}");
+        let wired_gids = format!(
+            "services:\n  {media}:\n    devices:\n      - /dev/dri:/dev/dri\n    group_add:\n      - \"109\"\n      - \"44\"\n"
+        );
+        let out = vaapi(&ctx(&format!("MEDIA_SERVICE={media}\nMEDIA_VAAPI=on\n"), &wired_gids, ""));
+        assert!(out.iter().any(|o| o.status == Status::Pass), "{media} gids: {out:?}");
+    }
+    let wired = "services:\n  jellyfin:\n    devices:\n      - /dev/dri:/dev/dri\n    group_add:\n      - render\n      - video\n";
+    // Off + not wired: pass (CPU transcode). Off + wired: stale warn.
+    let out = vaapi(&ctx("MEDIA_VAAPI=off\n", "services:\n  jellyfin:\n", ""));
+    assert!(out.iter().any(|o| o.status == Status::Pass && o.detail.contains("off")), "{out:?}");
+    let out = vaapi(&ctx("MEDIA_VAAPI=off\n", wired, ""));
+    assert!(out.iter().any(|o| o.status == Status::Warn && o.detail.contains("stale")), "{out:?}");
+    // On + not wired: warn. Invalid mode: fail. Other media: skip.
+    let out = vaapi(&ctx("MEDIA_VAAPI=on\n", "services:\n  jellyfin:\n", ""));
+    assert!(out.iter().any(|o| o.status == Status::Warn), "{out:?}");
+    let out = vaapi(&ctx("MEDIA_VAAPI=banana\n", "", ""));
+    assert!(out.iter().any(|o| o.status == Status::Fail), "{out:?}");
+    let out = vaapi(&ctx("MEDIA_SERVICE=plex\n", wired, ""));
+    assert!(out.iter().all(|o| o.status == Status::Skip), "{out:?}");
+    // Device without groups: warn (render node may not open).
+    let no_groups = "services:\n  ferrofin:\n    devices:\n      - /dev/dri:/dev/dri\n";
+    let out = vaapi(&ctx("MEDIA_SERVICE=ferrofin\nMEDIA_VAAPI=on\n", no_groups, ""));
+    assert!(out.iter().any(|o| o.status == Status::Warn && o.detail.contains("group_add")), "{out:?}");
+    // Catalog: Jellyfin wired but Ferrofin not — per-service rows,
+    // Jellyfin's wiring must not mask Ferrofin's missing device.
+    let out = vaapi(&ctx(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\nMEDIA_VAAPI=on\n",
+        "services:\n  ferrofin:\n    image: ghcr.io/mangoleaf/ferrofin:latest\n  jellyfin:\n    devices:\n      - /dev/dri:/dev/dri\n    group_add:\n      - \"109\"\n",
+        "",
+    ));
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(
+        out.iter().any(|o| o.status == Status::Pass && o.detail.contains("jellyfin")),
+        "{out:?}"
+    );
+    assert!(
+        out.iter().any(|o| o.status == Status::Warn && o.detail.contains("ferrofin")),
+        "{out:?}"
+    );
+    assert!(
+        nyams_doctor::doctor::registry().iter().any(|c| c.id == "media.vaapi"),
+        "media.vaapi missing from doctor registry"
+    );
+}
+
+// Doctor dedup: shared nyams-arr HTTP/JSON/classify drives the
+// (unchanged) doctor outcomes/wording.
+
+#[test]
+fn shared_arr_classification_drives_doctor_outcomes() {
+    use nyams_doctor::doctor::api::{
+        authority, is_private_or_local_ip, is_qbit_this_machine_candidate, is_qbit_version,
+        is_this_machine,
+    };
+    use nyams_doctor::doctor::wiring::wiring_outcome_body as wiring_body;
+    for svc in ARR {
+        assert!(svc.kind.name().eq_ignore_ascii_case(svc.name), "{}", svc.name);
+        assert_eq!(svc.kind.default_port(), svc.port, "{}", svc.name);
+        assert_eq!(svc.kind.api_version(), svc.api, "{}", svc.name);
+    }
+    // Host classification is arr's, including loopback spellings
+    // beyond 127.0.0.1 and bracketed IPv6.
+    for host in [
+        "127.0.0.1", "127.0.0.2", "localhost", "::1", "[::1]", "0.0.0.0",
+        "host.containers.internal", "192.168.100.46", "nas.local", "8.8.8.8",
+    ] {
+        assert_eq!(is_this_machine(host), nyams_arr::is_this_machine_alias(host), "{host}");
+        assert_eq!(is_private_or_local_ip(host), nyams_arr::is_private_or_local_ip(host), "{host}");
+        assert_eq!(
+            is_qbit_this_machine_candidate(host),
+            nyams_arr::is_qbit_this_machine_candidate(host),
+            "{host}"
+        );
+    }
+    assert_eq!(authority("::1", 8080), "[::1]:8080");
+    assert_eq!(authority("[::1]", 8080), "[::1]:8080");
+    assert_eq!(authority("nas.local", 8080), "nas.local:8080");
+    assert!(is_qbit_version("v5.0.0"));
+    assert!(is_qbit_version(" 5.0 "));
+    assert!(!is_qbit_version("<html>login</html>"));
+    assert_eq!(wiring_body("sonarr", "127.0.0.1", 8081, Some(("200", "v5.0.0"))).status, Status::Pass);
+    assert_eq!(wiring_body("sonarr", "127.0.0.1", 8081, Some(("200", "<html>hi</html>"))).status, Status::Fail);
+
+    let c = ctx(
+        "QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n\
+         QBITTORRENT_EXTERNAL_USERNAME=pedi\nQBITTORRENT_PASSWORD=x\n",
+        "",
+        "",
+    );
+    let target = qbit_target(&c).unwrap().expect("enabled");
+    let banned = "Your IP address has been banned after too many failed authentication attempts.";
+    let version = HttpProbe::Response(HttpResponse { status: 403, body: "Forbidden".into() });
+    for (status, body, want, needle) in [
+        (204, "", Status::Pass, "login verified"),
+        (200, "Ok.", Status::Pass, "login verified"),
+        (200, "Fails.", Status::Fail, "login failed (Fails.)"),
+        (401, "", Status::Fail, "login failed (HTTP 401)"),
+        (401, banned, Status::Fail, "login failed (HTTP 401)"),
+        (403, banned, Status::Fail, "this IP is banned"),
+        (403, "Forbidden", Status::Fail, "403 without a ban"),
+        (200, "hello", Status::Fail, "neither Ok. nor Fails."),
+        (500, "boom", Status::Warn, "answered HTTP 500"),
+        (302, "", Status::Warn, "answered HTTP 302"),
+    ] {
+        let out = qbit_outcome_with_login(
+            &target,
+            "127.0.0.1:8080",
+            &version,
+            Some(("pedi", "x")),
+            true,
+            &|_, _| HttpProbe::Response(HttpResponse { status, body: body.to_string() }),
+        );
+        assert_eq!(out.status, want, "{status} {body:?}: {out:?}");
+        assert!(out.detail.contains(needle), "{status} {body:?}: {}", out.detail);
+        assert!(!out.detail.contains("not reachable"), "{status}: {}", out.detail);
+    }
+}
+
+#[test]
+fn http_probe_diagnosed_via_shared_transport() {
+    fn serve_once(response: &'static [u8], hold: Duration) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                if !response.is_empty() {
+                    let _ = s.write_all(response);
+                }
+                std::thread::sleep(hold);
+            }
+        });
+        port
+    }
+    let probe = |port: u16, timeout: Duration| {
+        http_probe("127.0.0.1", port, "/api/v2/app/version", &[], timeout)
+    };
+    let port = serve_once(b"garbage not http\r\n\r\nhello", Duration::ZERO);
+    assert!(matches!(probe(port, Duration::from_secs(2)), HttpProbe::Unparseable));
+    let port = serve_once(b"HTTP/1.1 403 Forbidden\n\nForbidden", Duration::ZERO);
+    match probe(port, Duration::from_secs(2)) {
+        HttpProbe::Response(r) => assert_eq!((r.status, r.body.as_str()), (403, "Forbidden")),
+        _ => panic!("LF response not parsed"),
+    }
+    // Redirect is returned, never followed (API-key leak prevention).
+    let port = serve_once(
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n\r\n",
+        Duration::ZERO,
+    );
+    match probe(port, Duration::from_secs(2)) {
+        HttpProbe::Response(r) => assert_eq!(r.status, 302),
+        _ => panic!("redirect not returned as response"),
+    }
+    let port = serve_once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabcdef",
+        Duration::ZERO,
+    );
+    match probe(port, Duration::from_secs(2)) {
+        HttpProbe::Response(r) => assert_eq!(r.body, "abc"),
+        _ => panic!("content-length response not parsed"),
+    }
+    let port = serve_once(
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\nleftover",
+        Duration::ZERO,
+    );
+    match probe(port, Duration::from_secs(2)) {
+        HttpProbe::Response(r) => assert_eq!((r.status, r.body.as_str()), (204, "")),
+        _ => panic!("204 not parsed"),
+    }
+    let port = serve_once(b"", Duration::ZERO);
+    match probe(port, Duration::from_secs(2)) {
+        HttpProbe::Other(detail) => {
+            assert!(detail.contains("closed without a response"), "{detail}");
+        }
+        _ => panic!("close-empty not Other"),
+    }
+    let port = serve_once(b"", Duration::from_secs(2));
+    let start = std::time::Instant::now();
+    assert!(matches!(probe(port, Duration::from_millis(300)), HttpProbe::Timeout));
+    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+}
+
+#[test]
+fn json_via_shared_serde() {
+    use nyams_doctor::doctor::api::{
+        qbit_cooldown_in_state, qbit_state_with_doctor_record, QbitCooldownKind,
+    };
+    let sonarr = &ARR[0];
+    let outcome = |body: &str| {
+        arr_outcome(sonarr, Some(HttpResponse { status: 200, body: body.to_string() }))
+    };
+    assert_eq!(outcome(r#"{"appName":"Sonarr"}"#).status, Status::Pass);
+    assert_eq!(outcome(r#"{"appName":"Son\u0061rr"}"#).status, Status::Pass);
+    assert_eq!(outcome(r#"{"x":{"appName":"Sonarr"}}"#).status, Status::Warn);
+    assert_eq!(outcome(r#"{"appName":42}"#).status, Status::Warn);
+    assert_eq!(outcome(r#"not json "appName":"Sonarr""#).status, Status::Warn);
+
+    let out = vec![nyams_doctor::doctor::Outcome::fail(
+        "api.qbit",
+        nyams_doctor::doctor::Section::Api,
+        "quote \" newline \n control \u{1}",
+        "fix \\ path",
+    )];
+    let parsed: nyams_arr::serde_json::Value =
+        nyams_arr::serde_json::from_str(&render_json(&out)).unwrap();
+    assert_eq!(parsed[0]["id"], "api.qbit");
+    assert_eq!(parsed[0]["status"], "FAIL");
+    assert_eq!(parsed[0]["detail"], "quote \" newline \n control \u{1}");
+    assert_eq!(parsed[0]["fix"], "fix \\ path");
+
+    // qbit-state.json: unknown keys/applied clients preserved as
+    // values, corrupt/unexpected shapes never written.
+    let now = 1_700_000_000;
+    let existing = r#"{"version":1,"loginFailures":[],"appliedClients":{"download-client:Sonarr":"fp-keep"},"future":{"nested":[1,2]}}"#;
+    let updated = qbit_state_with_doctor_record(
+        Some(existing),
+        "http://127.0.0.1:8081",
+        QbitCooldownKind::Rejected,
+        now,
+    )
+    .unwrap();
+    let value: nyams_arr::serde_json::Value =
+        nyams_arr::serde_json::from_str(&updated).unwrap();
+    assert_eq!(value["appliedClients"]["download-client:Sonarr"], "fp-keep");
+    assert_eq!(value["future"]["nested"][1], 2);
+    assert!(qbit_cooldown_in_state(&updated, &["http://127.0.0.1:8081".to_string()], now).is_some());
+    assert!(qbit_state_with_doctor_record(Some("garbage}"), "http://127.0.0.1:8081", QbitCooldownKind::Rejected, now).is_none());
+    assert!(qbit_state_with_doctor_record(Some(r#"{"loginFailures":"x"}"#), "http://127.0.0.1:8081", QbitCooldownKind::Rejected, now).is_none());
+    assert!(qbit_state_with_doctor_record(Some("[]"), "http://127.0.0.1:8081", QbitCooldownKind::Rejected, now).is_none());
+    let updated = qbit_state_with_doctor_record(
+        Some(r#"{"version":1,"appliedClients":{}}"#),
+        "http://127.0.0.1:8081",
+        QbitCooldownKind::Banned,
+        now,
+    )
+    .unwrap();
+    assert!(qbit_cooldown_in_state(&updated, &["http://127.0.0.1:8081".to_string()], now).is_some());
+}
+
+// Audit P1: secret leaks via Ctx Debug / URL+mode+LAN echo.
+#[test]
+fn ctx_debug_redacts_env_secrets() {
+    let c = ctx(
+        "SONARR_API_KEY=sekrit-api-key\nNYAMS_ADMIN_PASSWORD=sekrit-password\nTZ=UTC\n",
+        "environment:\n  CUSTOM: sekrit-compose-value\n",
+        "sonarr\trunning\tnyams\tsekrit-ps-value\n",
+    );
+    let dbg = format!("{c:?}");
+    for secret in ["sekrit-api-key", "sekrit-password", "sekrit-compose-value", "sekrit-ps-value"] {
+        assert!(!dbg.contains(secret), "Ctx Debug leaked {secret}: {dbg}");
+    }
+    assert!(dbg.contains("SONARR_API_KEY"), "{dbg}");
+    assert!(dbg.contains("env_raw_len"), "{dbg}");
+}
+
+#[test]
+fn url_mode_and_lan_errors_never_echo_raw_values() {
+    use nyams_doctor::doctor::api::{arr_target, ArrTarget};
+    // Userinfo password + bad port, token query, malformed host:
+    // every parse error path must stay secret-free while naming
+    // the .env key to fix.
+    for url in [
+        "http://user:sekrit-pass@nas.local:badport",
+        "http://user:sekrit-pass@nas.local:99999/?apikey=sekrit-token",
+        "ftp://user:sekrit-pass@nas.local",
+        "http://user:sekrit-pass@[::1",
+        "http://user:sekrit-pass@::1:8080",
+        "http://:sekrit-pass@:8080",
+        "sekrit-pass",
+    ] {
+        let env = format!("QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL={url}\n");
+        let err = qbit_target(&ctx(&env, "", "")).unwrap_err();
+        assert!(!err.contains("sekrit"), "url {url} leaked: {err}");
+        assert!(err.contains("QBITTORRENT_EXTERNAL_URL"), "{err}");
+        let env = format!("SONARR_MODE=external\nSONARR_EXTERNAL_URL={url}\n");
+        match arr_target(&ctx(&env, "", ""), &ARR[0]) {
+            ArrTarget::Broken(msg) => {
+                assert!(!msg.contains("sekrit"), "arr url {url} leaked: {msg}");
+                assert!(msg.contains("SONARR_EXTERNAL_URL"), "{msg}");
+            }
+            other => panic!("expected Broken for {url}, got {other:?}"),
+        }
+    }
+    let err = qbit_target(&ctx("QBITTORRENT_MODE=sekrit-mode\n", "", "")).unwrap_err();
+    assert!(!err.contains("sekrit"), "{err}");
+    match arr_target(&ctx("SONARR_MODE=sekrit-mode\n", "", ""), &ARR[0]) {
+        ArrTarget::Broken(msg) => assert!(!msg.contains("sekrit"), "{msg}"),
+        other => panic!("expected Broken, got {other:?}"),
+    }
+    let out = lan_bind(&ctx("LAN_SERVICES=sekrit-service\n", "", ""));
+    assert_eq!(out[0].status, Status::Fail);
+    assert!(!out[0].detail.contains("sekrit"), "{}", out[0].detail);
+}
+
+#[test]
+fn gluetun_tenant_ports_judged_by_tenant_lan_intent() {
+    let compose = "services:\n  gluetun:\n    ports:\n      - \"0.0.0.0:8081:8081\"\n      - \"0.0.0.0:6881:6881\"\n      - \"0.0.0.0:6881:6881/udp\"\n  qbittorrent:\n    network_mode: service:gluetun\n";
+    let out = compose_drift(&ctx("LAN_SERVICES=qbittorrent\n", compose, ""));
+    assert!(!out.iter().any(|o| o.id == "compose.lanport"), "{out:?}");
+    // Same compose without the opt-in: web UI warns, peer port exempt.
+    let out = compose_drift(&ctx("LAN_SERVICES=none\n", compose, ""));
+    let warns: Vec<_> = out.iter().filter(|o| o.id == "compose.lanport").collect();
+    assert_eq!(warns.len(), 1, "{out:?}");
+    assert!(warns[0].detail.contains("qbittorrent (via gluetun)"), "{}", warns[0].detail);
+    // LAN-opted tenant still loopback via gluetun: the old silent
+    // no-op must warn instead of reading as fine.
+    let compose = "services:\n  gluetun:\n    ports:\n      - \"127.0.0.1:8081:8081\"\n      - \"127.0.0.1:9696:9696\"\n";
+    let out = compose_drift(&ctx("LAN_SERVICES=qbittorrent,prowlarr\n", compose, ""));
+    let warns: Vec<_> = out.iter().filter(|o| o.id == "compose.lanport").collect();
+    assert_eq!(warns.len(), 2, "{out:?}");
+    assert!(warns.iter().any(|o| o.detail.contains("qbittorrent (via gluetun)")), "{out:?}");
+    assert!(warns.iter().any(|o| o.detail.contains("prowlarr (via gluetun)")), "{out:?}");
 }

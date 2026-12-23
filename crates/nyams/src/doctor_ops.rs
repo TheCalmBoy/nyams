@@ -1,8 +1,6 @@
-//! Doctor wiring: build the shared `Ctx` once from on-disk state
-//! (.env raw + parsed, compose raw, one `podman ps` snapshot), run the
-//! registry, render. Doctor diagnoses what is on disk, so `outcomes`
-//! reads the files fresh instead of trusting `app.cfg` (which may be
-//! stale after `--fix` rewrites .env in the same process).
+//! Doctor wiring: build `Ctx` from on-disk state, run the registry,
+//! render. Reads files fresh, not `app.cfg` (stale after `--fix`
+//! rewrites .env in the same process).
 
 use std::time::Duration;
 
@@ -12,20 +10,13 @@ use nyams_podman::TIMEOUT_PS;
 
 use crate::App;
 
-/// One `podman ps -a` snapshot in the tab format
-/// `doctor::containers::parse_ps` expects:
-/// `{{.Names}}\t{{.State}}\t{{.Networks}}\t{{.Ports}}`
-/// (podman expands the literal `\t` in the format string).
-/// Podman unreachable/absent -> empty snapshot -> containers SKIP
-/// (the podman.present check FAILs with the reason). Podman answering
-/// with zero containers -> "\n": non-empty, zero rows, so the check
-/// FAILs "no nyams containers exist" instead of skipping.
-/// (snapshot, pause_error): pause_error is the ps stderr only when
-/// it is the rootless pause-process/corrupt-state class, so doctor
-/// can FAIL `podman.pause` with the migrate guidance instead of a
-/// misleading podman.present PASS + containers SKIP. Other ps
-/// failures keep the empty snapshot (containers SKIP; the
-/// podman.present check FAILs with the reason).
+/// One `podman ps -a` snapshot (tab format `parse_ps` expects).
+/// Podman unreachable -> empty snapshot -> containers SKIP
+/// (podman.present FAILs with the reason); zero containers -> "\n"
+/// so the check FAILs instead of skipping. `pause_error` is ps
+/// stderr only for the rootless pause/corrupt-state class, so
+/// doctor FAILs `podman.pause` with migrate guidance instead of a
+/// misleading PASS+SKIP.
 fn ps_snapshot(app: &App) -> (String, String) {
     let mut argv: Vec<String> = vec![app.podman.binary().to_string_lossy().into_owned()];
     argv.extend(
@@ -45,8 +36,7 @@ fn ps_snapshot(app: &App) -> (String, String) {
 
 pub fn outcomes(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
     let env_raw = std::fs::read_to_string(&app.env_path).unwrap_or_default();
-    // Doctor's own parser: last value wins, duplicates left for env lint
-    // to report from env_raw. Unknown keys stay visible to env.unknown.
+    // Last value wins; duplicates/unknown keys stay visible to lint.
     let (env, _dups) = doctor::config::parse_env(&env_raw);
     let compose_raw = std::fs::read_to_string(app.compose_path()).unwrap_or_default();
     let (ps_snapshot, podman_pause_error) = ps_snapshot(app);
@@ -63,15 +53,11 @@ pub fn outcomes(app: &App) -> Vec<nyams_doctor::doctor::Outcome> {
     doctor::run_all(&ctx, &doctor::registry())
 }
 
-/// `nyams doctor [--json] [--fix]`. Exit 1 iff any FAIL (WARN passes)
-/// or a `--fix` repair itself failed. `--fix` applies only the two
-/// deterministic fixes — disable legacy Watchtower in `.env` + save,
-/// regenerate compose from config — then re-runs every check against
-/// the new on-disk state. Watchtower is removed, not opt-in:
-/// `WATCHTOWER_ENABLED`/`WATCHTOWER_OPT_IN` in `.env` never bring it
-/// back, and `--fix` clears both. It never restarts containers,
-/// edits service config, or touches credentials; anything else stays
-/// a reported fix for the user to run.
+/// `nyams doctor [--json] [--fix]`. Exit 1 iff any FAIL or a `--fix`
+/// repair failed. `--fix` applies only two deterministic fixes
+/// (clear legacy Watchtower keys — removed, not opt-in — and
+/// regenerate compose), then re-runs checks on the new on-disk
+/// state. Never restarts containers or touches credentials.
 pub fn doctor(app: &App, json: bool, fix: bool) -> i32 {
     let mut fix_failed = false;
     if fix {
@@ -95,9 +81,8 @@ pub fn doctor(app: &App, json: bool, fix: bool) -> i32 {
     doctor_exit(doctor::exit_code(&out), fix_failed)
 }
 
-/// A failed repair is a failed command even when the checks that
-/// happen to run afterwards pass (e.g. compose could not be written
-/// but the stale compose on disk still passes its checks).
+/// A failed repair fails the command even if later checks pass on
+/// the stale on-disk state.
 fn doctor_exit(checks_code: i32, fix_failed: bool) -> i32 {
     if fix_failed && checks_code == 0 {
         1
@@ -106,12 +91,10 @@ fn doctor_exit(checks_code: i32, fix_failed: bool) -> i32 {
     }
 }
 
-/// Last-wins truthiness of `key` in raw `.env` text, mirroring the
-/// config parser's bool cast and duplicate handling. Doctor --fix
-/// must look at the file, not only in-memory config: config load
-/// already migrates a legacy `WATCHTOWER_ENABLED=true` (no opt-in)
-/// to false in memory, so checking `cfg.watchtower_enabled` alone
-/// left the file saying `true` forever and doctor kept failing it.
+/// Last-wins truthiness of `key` in raw `.env`, mirroring the config
+/// parser. --fix must check the file: load already migrates legacy
+/// `WATCHTOWER_ENABLED=true` to false in memory, so cfg alone left
+/// the file saying `true` forever.
 fn env_flag_true(env_raw: &str, key: &str) -> bool {
     let mut value = false;
     for line in env_raw.lines() {
@@ -119,7 +102,6 @@ fn env_flag_true(env_raw: &str, key: &str) -> bool {
         if line.starts_with('#') {
             continue;
         }
-        // The config grammar allows a leading `export `.
         let line = match line.strip_prefix("export") {
             Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
             _ => line,
@@ -148,7 +130,6 @@ fn env_flag_true(env_raw: &str, key: &str) -> bool {
     value
 }
 
-/// Apply the deterministic fixes; returns (notes, any_fix_failed).
 fn apply_fixes(app: &App) -> (Vec<String>, bool) {
     let mut notes = Vec::new();
     let mut failed = false;
@@ -160,11 +141,8 @@ fn apply_fixes(app: &App) -> (Vec<String>, bool) {
         return (notes, true);
     }
 
-    // Fix 1: legacy Watchtower off in .env + save. Watchtower is
-    // removed, so both the enable flag and the old opt-in marker are
-    // cleared whenever either is true on disk (or in memory). Only
-    // rewrite .env when one was actually on; an already-off config
-    // is left byte-identical.
+    // Fix 1: clear both Watchtower keys if either is on (disk or
+    // memory); already-off .env stays byte-identical.
     let mut cfg = app.cfg.clone();
     let env_raw = std::fs::read_to_string(&app.env_path).unwrap_or_default();
     if cfg.watchtower_enabled
@@ -191,11 +169,9 @@ fn apply_fixes(app: &App) -> (Vec<String>, bool) {
         }
     }
 
-    // Fix 2: regenerate compose from the (fixed) config via the one
-    // shared mapping (stack::compose_config_for): detected layout,
-    // LAN opt-ins and custom-services.yml are wired exactly as on
-    // start, so regeneration cannot drop custom services. An invalid
-    // custom-services.yml is reported, not silently skipped.
+    // Fix 2: regenerate compose via the shared mapping exactly as
+    // on start, so custom services/LAN opt-ins can't be dropped;
+    // invalid custom-services.yml is reported, not skipped.
     let rendered = crate::stack::compose_config_for(app, &cfg)
         .and_then(|c| nyams_compose::render(&c).map_err(|e| e.to_string()));
     match rendered {
@@ -315,7 +291,6 @@ mod tests {
         assert!(env.contains("WATCHTOWER_OPT_IN=\"false\""), "{env}");
         assert!(!env_flag_true(&env, "WATCHTOWER_ENABLED"));
         assert!(!env_flag_true(&env, "WATCHTOWER_OPT_IN"));
-        // Compose regenerated without Watchtower.
         let compose = std::fs::read_to_string(dir.join("podman-compose.yml")).unwrap();
         assert!(!compose.contains("watchtower"), "{compose}");
     }
@@ -370,7 +345,6 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         app.podman = nyams_podman::Podman::new(dir.clone()).with_binary(script);
 
-        // Snapshot capture classifies the exact fixture.
         let (snapshot, pause_error) = ps_snapshot(&app);
         assert!(snapshot.is_empty());
         assert!(pause_error.contains("conmon.pid"), "{pause_error}");
@@ -383,8 +357,7 @@ mod tests {
         assert!(row.fix.as_deref().unwrap().contains("podman system migrate"));
         assert_eq!(doctor::exit_code(&out), 1);
 
-        // --fix applies only its deterministic fixes; migrate stops
-        // every rootless container, so it is never one of them.
+        // `podman system migrate` stops every container: never a --fix.
         let (_notes, _failed) = apply_fixes(&app);
         let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
         assert!(!calls.contains("system migrate"), "{calls}");

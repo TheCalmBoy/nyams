@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-// ---- scripted fake transport (planner/client logic, no sockets) ----
+// Scripted fake transport (no sockets).
 
 struct Fake {
     replies: Mutex<VecDeque<(u16, Vec<u8>)>>,
@@ -125,7 +125,6 @@ fn planner_managed_noop_and_update_preserves_unknown_fields() {
         }
         other => panic!("{other:?}"),
     }
-    // After applying, re-plan is Noop (idempotent).
     let mut fixed = managed;
     if let Action::UpdateClient { payload, .. } =
         plan_download_client(ArrKind::Sonarr, &desired(true), &[fixed.clone()])
@@ -152,7 +151,6 @@ fn planner_adoption_only_this_machine_keeps_credentials() {
             {"name": "password", "value": "mine-pass"}
         ]
     }));
-    // This machine: adopt, routing corrected, creds/category kept.
     match plan_download_client(ArrKind::Sonarr, &desired(true), std::slice::from_ref(&foreign)) {
         Action::UpdateClient { payload, adopted, .. } => {
             assert!(adopted);
@@ -165,7 +163,6 @@ fn planner_adoption_only_this_machine_keeps_credentials() {
         }
         other => panic!("{other:?}"),
     }
-    // Other machine: never adopt; create managed instead.
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &desired(false), &[foreign]),
         Action::CreateClient { .. }
@@ -223,7 +220,6 @@ fn planner_application_fullsync() {
 
 #[test]
 fn qbit_login_body_checked_and_ban_typed() {
-    // Fails. with 200 = failure, exactly one attempt.
     struct QFake(u16, &'static str);
     impl Transport for QFake {
         fn request(&self, _: &'static str, _: &str, _: &str, _: &[(&str, &str)],
@@ -250,11 +246,10 @@ fn qbit_login_body_checked_and_ban_typed() {
     ));
 }
 
-// ---- 0.2.3: qBit login classification (user: reachable at
-// host.containers.internal:8080, login failed, wiring 403 reported
-// as ban/auth, doctor said not reachable) ----
+// 0.2.3 qBit login classification: reachable at
+// host.containers.internal:8080, login failed, yet reported
+// ban/auth/not-reachable.
 
-/// Counting transport: proves exactly one login attempt per case.
 struct CountingQbit {
     reply: Result<(u16, String), ()>,
     calls: Mutex<usize>,
@@ -303,11 +298,9 @@ fn qbit_login_classification_distinguishes_all_cases() {
         result
     };
 
-    // 200 Ok. = success.
     assert_eq!(attempt(CountingQbit::http(200, "Ok.")).unwrap(), "SID=abc");
 
-    // 200 Fails. = wrong credentials, explicitly NOT a ban and NOT
-    // unreachable; fix is the credentials.
+    // 200 Fails. = wrong credentials, NOT ban/unreachable.
     let err = attempt(CountingQbit::http(200, "Fails.")).unwrap_err();
     assert!(matches!(err, ApiError::LoginFailed), "{err:?}");
     let msg = err.to_string();
@@ -316,7 +309,6 @@ fn qbit_login_classification_distinguishes_all_cases() {
     assert!(msg.contains("username/password"), "{msg}");
     assert!(!msg.contains("restart qBittorrent"), "{msg}");
 
-    // 403 + ban body = ban; fix is restart qBittorrent, don't retry.
     let err = attempt(CountingQbit::http(
         403,
         "Your IP address has been banned after too many failed \
@@ -330,8 +322,7 @@ fn qbit_login_classification_distinguishes_all_cases() {
     assert!(msg.contains("do not retry"), "{msg}");
     assert!(!msg.contains("not reachable"), "{msg}");
 
-    // 403 other (auth required) = reachable, not a ban, credentials
-    // unproven; message names the base so "not reachable" is dead.
+    // 403 other = reachable, not ban, credentials unproven.
     let err = attempt(CountingQbit::http(403, "Forbidden")).unwrap_err();
     assert!(matches!(err, ApiError::QbitForbidden { .. }), "{err:?}");
     let msg = err.to_string();
@@ -340,7 +331,6 @@ fn qbit_login_classification_distinguishes_all_cases() {
     assert!(msg.contains("authentication is required"), "{msg}");
     assert!(msg.contains("host.containers.internal"), "{msg}");
 
-    // 403 Host-header rejection gets the server-domains fix.
     let err = attempt(CountingQbit::http(
         403,
         "Invalid Host header, access denied",
@@ -351,18 +341,15 @@ fn qbit_login_classification_distinguishes_all_cases() {
     assert!(msg.contains("Host header was rejected"), "{msg}");
     assert!(msg.contains("server domains"), "{msg}");
 
-    // No response at all = the only unreachable case.
     let err = attempt(CountingQbit::unreachable()).unwrap_err();
     assert!(matches!(err, ApiError::Unreachable { .. }), "{err:?}");
     let msg = err.to_string();
     assert!(msg.contains("unreachable at http://host.containers.internal:8080"), "{msg}");
     assert!(!msg.contains("banned") && !msg.contains("Fails."), "{msg}");
 
-    // Unexpected 200 body (proxy/login page) is not wrong-creds.
     let err = attempt(CountingQbit::http(200, "<html>login</html>")).unwrap_err();
     assert!(matches!(err, ApiError::Malformed { .. }), "{err:?}");
 
-    // Pure classifier agrees, incl. whitespace-tolerant bodies.
     assert_eq!(classify_qbit_login_response(200, b"Ok.\n"), QbitLoginOutcome::Ok);
     assert_eq!(
         classify_qbit_login_response(200, b"Fails."),
@@ -409,7 +396,6 @@ fn qbit_login_errors_never_leak_password() {
         assert!(!err.to_string().contains(CANARY), "{err}");
         assert!(!format!("{err:?}").contains(CANARY), "{err:?}");
     }
-    // version() splits 403 the same way.
     let banned = QbitClient::new(
         CountingQbit::http(403, "Your IP address has been banned"),
         "http://host.containers.internal:8080",
@@ -441,9 +427,8 @@ fn qbit_probe_from_http_splits_ban_from_forbidden() {
 fn resolve_host_mode_aware() {
     assert_eq!(resolve_qbit_host("host.containers.internal", true), "127.0.0.1");
     assert_eq!(resolve_qbit_host("127.0.0.1", false), "host.containers.internal");
-    // Private IP is only a candidate, not proof (fresh-eyes P1: it
-    // may be a NAS): verbatim here; the evidence-gated caller that
-    // proved the stale-LAN-IP case passes gateway/loopback itself.
+    // Private IP is a candidate, not proof (may be a NAS): verbatim;
+    // evidence-gated caller passes gateway/loopback itself.
     assert_eq!(resolve_qbit_host("192.168.1.50", true), "192.168.1.50");
     assert_eq!(resolve_qbit_host("192.168.1.50", false), "192.168.1.50");
     // Proven-only check for other services is unchanged, and a
@@ -503,17 +488,15 @@ fn action_debug_redacts_secrets_everywhere() {
             assert!(dump.contains("<redacted>"), "no redaction marker in {dump}");
         }
     }
-    // Non-secret context survives, so dry-run dumps stay useful.
     let dump = format!("{:?}", actions[1]);
     assert!(dump.contains("127.0.0.1") && dump.contains("qBittorrent (NYAMS)"), "{dump}");
-    // Planner-built actions (the real leak path) are covered too.
     let mut d = desired(true);
     d.password = Secret::new("planner-pass-xyz");
     let create = plan_download_client(ArrKind::Sonarr, &d, &[]);
     assert!(!format!("{create:?}").contains("planner-pass-xyz"), "{create:?}");
 }
 
-// ---- real socket mock: ureq transport end-to-end ----
+// Real socket mock: ureq transport end-to-end.
 
 #[cfg(feature = "http")]
 #[test]
@@ -557,13 +540,12 @@ fn ureq_against_mock_server() {
     assert!(!reqs[0].contains("apikey="), "key must never be in query: {}", reqs[0]);
 }
 
-// ---- 0.2.1 reconcile fixes: proxy / own-IP / mapping / retry / errors ----
+// 0.2.1 reconcile: proxy / own-IP / mapping / retry / errors.
 
 #[test]
 fn own_lan_ip_counts_as_this_machine() {
     let own: Vec<std::net::IpAddr> = vec!["192.168.100.46".parse().unwrap()];
     assert!(is_this_machine_with_own_ips("192.168.100.46", &own));
-    // A different RFC1918 address is another machine, not adopted.
     assert!(!is_this_machine_with_own_ips("192.168.100.47", &own));
     assert!(!is_this_machine_with_own_ips("10.0.0.5", &own));
     assert!(is_this_machine_with_own_ips("127.0.0.2", &[]));
@@ -666,7 +648,6 @@ fn host_proxy_loopback_rewritten_for_bridge_preserving_user_proxy() {
             assert_eq!(payload["proxyType"], "socks5");
             assert_eq!(payload["proxyUsername"], "u");
             assert_eq!(payload["proxyPassword"], "proxy-pass-xyz");
-            // User filter term preserved, local bypass merged in.
             let filter = payload["proxyBypassFilter"].as_str().unwrap();
             assert!(filter.contains("example.com"), "{filter}");
             for needle in ["host", "containers", "192", "168", "localhost", "127"] {
@@ -678,11 +659,9 @@ fn host_proxy_loopback_rewritten_for_bridge_preserving_user_proxy() {
         }
         other => panic!("{other:?}"),
     }
-    // Debug of the plan must not leak the proxy password.
     let plan = plan_host_proxy_fix(&actual, false);
     assert!(!format!("{plan:?}").contains("proxy-pass-xyz"), "{plan:?}");
 
-    // Host-net: loopback proxy is reachable as-is; only bypass flips.
     match plan_host_proxy_fix(&actual, true) {
         HostProxyPlan::Update { payload, .. } => {
             assert_eq!(payload["proxyHostname"], "127.0.0.1");
@@ -690,7 +669,6 @@ fn host_proxy_loopback_rewritten_for_bridge_preserving_user_proxy() {
         }
         other => panic!("{other:?}"),
     }
-    // Host-net with the bridge name persisted: normalize to loopback.
     let mut bridge_name = actual.clone();
     bridge_name.insert("proxyHostname".into(), json!("host.containers.internal"));
     bridge_name.insert("proxyBypassLocalAddresses".into(), json!(true));
@@ -714,7 +692,6 @@ fn host_proxy_loopback_rewritten_for_bridge_preserving_user_proxy() {
 
 #[test]
 fn host_proxy_non_loopback_preserved_and_disabled_untouched() {
-    // User's real external proxy: host/port untouched, bypass added.
     let actual = obj(json!({
         "id": 1, "proxyEnabled": true, "proxyType": "http",
         "proxyHostname": "proxy.example.com", "proxyPort": 3128,
@@ -743,7 +720,6 @@ fn host_proxy_non_loopback_preserved_and_disabled_untouched() {
         plan_host_proxy_fix(&correct, false),
         HostProxyPlan::Noop { .. }
     ));
-    // Disabled proxy is never enabled or rewritten, loopback or not.
     let disabled = obj(json!({
         "id": 1, "proxyEnabled": false,
         "proxyHostname": "127.0.0.1", "proxyPort": 7897,
@@ -753,7 +729,6 @@ fn host_proxy_non_loopback_preserved_and_disabled_untouched() {
         plan_host_proxy_fix(&disabled, false),
         HostProxyPlan::Noop { .. }
     ));
-    // Enabled but unrecognizable shape: skip, touch nothing.
     let weird = obj(json!({"id": 1, "proxyEnabled": true, "proxyPort": 7897}));
     assert!(matches!(
         plan_host_proxy_fix(&weird, false),
@@ -799,24 +774,20 @@ fn mapping_local_path_translated_between_host_and_container() {
 
 #[test]
 fn error_summary_extracts_error_message_not_raw_json() {
-    // Servarr validation list shape.
     let body = br#"[{"propertyName":"Host","errorMessage":"Unable to connect to qBittorrent, Connection refused (127.0.0.1:8080)","attemptedValue":"127.0.0.1","severity":"error","errorCode":""}]"#;
     let summary = summarize_error_body(body);
     assert!(summary.contains("Host: Unable to connect"), "{summary}");
     assert!(summary.contains("Connection refused"), "{summary}");
     assert!(!summary.contains("attemptedValue") && !summary.contains('{'), "{summary}");
 
-    // Message wrapper + nested validation.
     let body = br#"{"message":"Validation failed","errors":[{"errorMessage":"Path does not exist"}]}"#;
     let summary = summarize_error_body(body);
     assert!(summary.contains("Validation failed"), "{summary}");
     assert!(summary.contains("Path does not exist"), "{summary}");
 
-    // ASP.NET model-state shape.
     let summary = summarize_error_body(br#"{"Path":["'Path' must not be empty."]}"#);
     assert_eq!(summary, "Path: 'Path' must not be empty.");
 
-    // Secrets never survive, even inside an errorMessage.
     let body = br#"[{"errorMessage":"bad apiKey=supersecret value"}]"#;
     let summary = summarize_error_body(body);
     assert!(!summary.contains("supersecret"), "{summary}");
@@ -854,7 +825,6 @@ fn prowlarr_retry_connection_refused_with_fake_clock() {
     assert_eq!(attempts, 3);
     assert_eq!(sleeps, vec![Duration::from_secs(1), Duration::from_secs(2)]);
 
-    // Non-transient errors are not retried.
     let mut attempts = 0;
     let result: ApiResult<()> = retry_connection_refused(
         Duration::from_secs(60),
@@ -951,7 +921,7 @@ fn proxy_env_ignored_for_service_calls() {
     assert_eq!(result.unwrap()["version"], "4.0.0");
 }
 
-// ---- Lidarr root folder: Name + default profile ids are required ----
+// Lidarr root folder: Name + default profile ids required.
 
 #[test]
 fn lidarr_root_folder_payload_builder() {
@@ -974,7 +944,6 @@ fn lidarr_root_folder_payload_builder() {
             "defaultTags": [],
         })
     );
-    // No profile of a kind: typed error naming the fix, no guessed id.
     let err = lidarr_root_folder_payload("/data/music", &[], &[obj(json!({"id": 1}))], &[])
         .unwrap_err()
         .to_string();
@@ -1028,8 +997,6 @@ fn lidarr_create_root_folder_fetches_profiles_then_posts() {
 
 #[test]
 fn lidarr_create_root_folder_idempotent_if_exists() {
-    // Existing root (trailing-slash variant): success, no profile
-    // fetch, no POST.
     let fake = Fake::new(vec![(200, r#"[{"id":1,"name":"music","path":"/data/music/"}]"#)]);
     let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8686", Secret::new("k"), ArrKind::Lidarr);
     c.create_root_folder("/data/music").unwrap();
@@ -1072,7 +1039,7 @@ fn sonarr_radarr_root_folder_payload_unchanged() {
     }
 }
 
-// ---- 0.2.2: stale LAN IP (DHCP renumber) + proxy hijack healing ----
+// 0.2.2: stale LAN IP (DHCP renumber) + proxy hijack healing.
 
 #[test]
 fn stale_lan_ip_qbit_healed_to_loopback_and_bridge() {
@@ -1082,12 +1049,9 @@ fn stale_lan_ip_qbit_healed_to_loopback_and_bridge() {
     let own: Vec<std::net::IpAddr> = vec!["192.168.100.50".parse().unwrap()];
     assert!(!is_this_machine_with_own_ips("192.168.100.46", &own));
     assert!(is_qbit_this_machine_candidate_with_own_ips("192.168.100.46", &own));
-    // Pure helpers do NOT decide this case (fresh-eyes P1): a
-    // private IP alone is verbatim, so another machine's
-    // credentials can never be redirected to loopback. Reconcile's
-    // evidence gate (entered probe fails + loopback answers, see
-    // reconcile tests) is what earns gateway/loopback treatment
-    // for this fixture.
+    // Pure helpers don't decide this (fresh-eyes P1): private IP
+    // alone is verbatim so another machine's credentials never go
+    // to loopback; reconcile's evidence gate earns that treatment.
     assert_eq!(
         resolve_qbit_host_with_own_ips("192.168.100.46", false, &own),
         "192.168.100.46"
@@ -1099,7 +1063,6 @@ fn stale_lan_ip_qbit_healed_to_loopback_and_bridge() {
     );
     assert_eq!(heal_qbit_base("http://192.168.100.46:8080"), "http://192.168.100.46:8080");
     assert_eq!(heal_qbit_base("http://192.168.100.46:8080/qbit"), "http://192.168.100.46:8080/qbit");
-    // Proven alias still normalizes to loopback.
     assert_eq!(heal_qbit_base("http://localhost:8080"), "http://127.0.0.1:8080");
     assert_eq!(qbit_verify_base("localhost", 8080, false, ""), "http://127.0.0.1:8080");
     assert_eq!(
@@ -1114,9 +1077,8 @@ fn stale_lan_ip_qbit_healed_to_loopback_and_bridge() {
     assert_eq!(heal_qbit_base("https://192.168.100.46:8443"), "https://192.168.100.46:8443");
     assert_eq!(heal_qbit_base("http://nas.local:8080"), "http://nas.local:8080");
 
-    // QbitClient uses the base verbatim (caller decided from
-    // evidence): a private-IP base is never silently redirected
-    // to loopback with another machine's credentials.
+    // QbitClient uses base verbatim: never silently redirect a
+    // private-IP base to loopback with another machine's creds.
     struct Recording(Mutex<Vec<String>>);
     impl Transport for Recording {
         fn request(&self, _: &'static str, _: &str, url: &str, _: &[(&str, &str)],
@@ -1163,12 +1125,42 @@ fn qbit_diagnosis_distinguishes_stale_proxy_down_ban_bind() {
     assert!(d.message().contains("no_proxy"), "{}", d.message());
     assert!(d.message().contains("even bypassing"), "{}", d.message());
     assert!(d.message().contains("may also hijack curl"), "{}", d.message());
-    // Entered also answers: healthy, not stale-healed.
     let d = diagnose_qbit(
         "192.168.100.46", 8080, &own_now, &up,
         Some(&up), true, false,
     );
     assert!(matches!(d, QbitDiagnosis::Healthy { .. }), "{d:?}");
+    // PASS-on-broken regression: loopback up must not PASS an
+    // entered address that answered banned/forbidden/squatter
+    // (ours or another machine's). Answering != healthy.
+    for entered_host in ["192.168.100.50", "192.168.100.46"] {
+        let d = diagnose_qbit(
+            entered_host, 8080, &own_now, &up,
+            Some(&QbitProbe::Banned), false, true,
+        );
+        assert!(matches!(d, QbitDiagnosis::Banned), "{entered_host} {d:?}");
+        let d = diagnose_qbit(
+            entered_host, 8080, &own_now, &up,
+            Some(&QbitProbe::Forbidden), false, true,
+        );
+        assert!(
+            matches!(&d, QbitDiagnosis::Forbidden { entered } if entered == &format!("{entered_host}:8080")),
+            "{entered_host} {d:?}"
+        );
+        let d = diagnose_qbit(
+            entered_host, 8080, &own_now, &up,
+            Some(&QbitProbe::Other("HTTP 500 (boom)".into())), false, true,
+        );
+        assert!(
+            matches!(&d, QbitDiagnosis::NotQbit { detail } if detail.contains("HTTP 500")),
+            "{entered_host} {d:?}"
+        );
+    }
+    let d = diagnose_qbit(
+        "nas.example", 8080, &own_now, &up,
+        Some(&QbitProbe::Banned), false, true,
+    );
+    assert!(matches!(d, QbitDiagnosis::Banned), "{d:?}");
     // Down: loopback refused. Ban: 403. Bind: entered answers,
     // loopback refused. Healthy: loopback entered host.
     let d = diagnose_qbit(
@@ -1189,7 +1181,6 @@ fn qbit_diagnosis_distinguishes_stale_proxy_down_ban_bind() {
     assert!(d.message().contains("reachable at 127.0.0.1:8080"), "{}", d.message());
     assert!(d.message().contains("not a ban"), "{}", d.message());
     assert!(!d.message().contains("not reachable on"), "{}", d.message());
-    // Loopback refused but entered answers 403: reachable there.
     let d = diagnose_qbit(
         "192.168.100.50", 8080, &own_now, &QbitProbe::Refused,
         Some(&QbitProbe::Forbidden), false, true,
@@ -1210,9 +1201,8 @@ fn qbit_diagnosis_distinguishes_stale_proxy_down_ban_bind() {
 
 #[test]
 fn host_proxy_private_ip_preserved_and_bypass_list_merged() {
-    // Fresh-eyes P2: a private-IP proxy host may be a deliberate
-    // LAN proxy on another machine — preserved verbatim (only
-    // loopback aliases heal to the gateway). Bypass merge stays.
+    // Fresh-eyes P2: private-IP proxy may be a deliberate LAN proxy
+    // — preserved verbatim; only loopback aliases heal.
     let actual = obj(json!({
         "id": 1, "proxyEnabled": true, "proxyType": "http",
         "proxyHostname": "192.168.100.46", "proxyPort": 7897,
@@ -1234,7 +1224,6 @@ fn host_proxy_private_ip_preserved_and_bypass_list_merged() {
             assert!(ignored.contains("example.com"), "{ignored}");
             assert!(!description.contains("192.168.100.46 ->"), "{description}");
             assert!(!description.contains("proxy-pass-xyz"), "{description}");
-            // Idempotent: healed config re-plans to noop.
             let healed = payload.as_object().unwrap().clone();
             assert!(matches!(
                 plan_host_proxy_fix(&healed, false),
@@ -1243,7 +1232,6 @@ fn host_proxy_private_ip_preserved_and_bypass_list_merged() {
         }
         other => panic!("{other:?}"),
     }
-    // Host-net: private-IP proxy host likewise preserved.
     match plan_host_proxy_fix(&actual, true) {
         HostProxyPlan::Update { payload, .. } => {
             assert_eq!(payload["proxyHostname"], "192.168.100.46");
@@ -1267,17 +1255,14 @@ fn adoption_private_ip_needs_port_or_remote_path_evidence() {
             {"name": "tvCategory", "value": "tv"}
         ]
     }));
-    // Foreign NAS qBittorrent, different port: never hijacked.
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &d, &[client("192.168.1.99", 9999)]),
         Action::CreateClient { .. }
     ));
-    // Same port: stale-LAN-IP spelling, adopted.
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &d, &[client("192.168.1.99", 8080)]),
         Action::UpdateClient { adopted: true, .. }
     ));
-    // Mapping: private host + different remotePath = foreign, create.
     let mapping = DesiredMapping {
         host: "host.containers.internal".into(),
         remote_path: "/data/downloads".into(),
@@ -1292,7 +1277,6 @@ fn adoption_private_ip_needs_port_or_remote_path_evidence() {
         plan_remote_path_mapping(&mapping, &[foreign]),
         Action::CreateMapping { .. }
     ));
-    // Same remotePath: adopted and host corrected.
     let stale = obj(json!({
         "id": 8, "host": "192.168.1.99",
         "remotePath": "/data/downloads/", "localPath": "/old"
@@ -1308,12 +1292,9 @@ fn adoption_private_ip_needs_port_or_remote_path_evidence() {
 
 #[test]
 fn proxy_bypass_filter_is_comma_wildcard_list_and_heals_old_regex() {
-    // Servarr's proxyBypassFilter is "Ignored Addresses": a
-    // comma-separated wildcard list, NOT a regex. The old anchored
-    // regex matched no host in Servarr, so Sonarr/Radarr (persisted
-    // proxy) sent their save-time qBittorrent test through the
-    // proxy and failed "Unable to connect", while Lidarr (no
-    // proxy) updated host.containers.internal:8080 fine.
+    // proxyBypassFilter is a wildcard list, NOT a regex: the old
+    // regex matched nothing, so Sonarr/Radarr's save-time qBit test
+    // went through the proxy and failed (Lidarr, no proxy, was fine).
     assert!(!PROXY_BYPASS_FILTER.contains('\\'), "{PROXY_BYPASS_FILTER}");
     assert!(!PROXY_BYPASS_FILTER.contains('^'), "{PROXY_BYPASS_FILTER}");
     let entries: Vec<&str> = PROXY_BYPASS_FILTER.split(',').collect();
@@ -1326,11 +1307,8 @@ fn proxy_bypass_filter_is_comma_wildcard_list_and_heals_old_regex() {
         assert!(entries.contains(&needle), "missing entry {needle}");
     }
 
-    // Exact user fixture shape: Sonarr/Radarr proxy already
-    // "corrected" by an earlier nyams (gateway host, bypass-local
-    // on, old regex in proxyBypassFilter). That must NOT plan to
-    // noop — it heals to the wildcard list, preserving the proxy
-    // host/port/credentials, then re-plans to noop.
+    // User fixture: proxy already "corrected" with old regex must
+    // NOT noop — heal to wildcard list, preserving host/port/creds.
     const OLD_REGEX: &str = r"^(host\.containers\.internal|192\.168\..*|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|localhost|127\.0\.0\.1|::1|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*|sonarr|radarr|lidarr|prowlarr|qbittorrent|bazarr|jellyfin|seerr|flaresolverr)$";
     for shape in [
         OLD_REGEX.to_string(),
@@ -1374,7 +1352,6 @@ fn proxy_bypass_filter_is_comma_wildcard_list_and_heals_old_regex() {
             other => panic!("old regex must heal, got {other:?}"),
         }
     }
-    // User terms merged with the old regex survive the heal.
     let merged_old = obj(json!({
         "id": 1, "proxyEnabled": true, "proxyType": "http",
         "proxyHostname": "host.containers.internal", "proxyPort": 7897,
@@ -1415,7 +1392,6 @@ fn proxy_bypass_filter_is_comma_wildcard_list_and_heals_old_regex() {
 
 #[test]
 fn lidarr_root_name_collision_via_create() {
-    // Existing root "Music" at another path: POST name is Music-2.
     let fake = Fake::new(vec![
         (200, r#"[{"id":1,"name":"Music","path":"/data/old-music"}]"#),
         (200, r#"[{"id":2,"name":"Standard"}]"#),
@@ -1430,13 +1406,12 @@ fn lidarr_root_name_collision_via_create() {
     assert_eq!(posted["path"], "/data/Music");
 }
 
-// ---- 0.2.4: qBittorrent 5.2+ login, masked/no-op PUT, redaction ----
+// 0.2.4: qBittorrent 5.2+ login, masked/no-op PUT, redaction.
 
 #[test]
 fn qbit_login_204_empty_body_is_success_fixture() {
-    // Exact new-qBittorrent fixture: POST /api/v2/auth/login ->
-    // 204 No Content, empty body, QBT_SID_<port> cookie. The old
-    // code called this malformed ("expected Ok./Fails.").
+    // New-qBit fixture: login -> 204 + QBT_SID cookie; old code
+    // called this malformed ("expected Ok./Fails.").
     struct NewQbit {
         status: u16,
         body: &'static str,
@@ -1466,7 +1441,6 @@ fn qbit_login_204_empty_body_is_success_fixture() {
         result
     };
 
-    // 204 + QBT_SID_8080: success, session pair replayed verbatim.
     assert_eq!(
         attempt(204, "", vec!["QBT_SID_8080=abc123; HttpOnly; path=/".into()]).unwrap(),
         "QBT_SID_8080=abc123"
@@ -1474,7 +1448,6 @@ fn qbit_login_204_empty_body_is_success_fixture() {
     // 204 + no cookie (auth bypass / whitelisted subnet): still a
     // proven login, empty pair — not malformed.
     assert_eq!(attempt(204, "", vec![]).unwrap(), "");
-    // Session cookie preferred over a decoy cookie riding along.
     assert_eq!(
         attempt(204, "", vec![
             "other=decoy; path=/".into(),
@@ -1483,7 +1456,6 @@ fn qbit_login_204_empty_body_is_success_fixture() {
         .unwrap(),
         "QBT_SID_8080=real"
     );
-    // Legacy contract still works both ways.
     assert_eq!(
         attempt(200, "Ok.", vec!["SID=legacy; path=/".into()]).unwrap(),
         "SID=legacy"
@@ -1508,7 +1480,6 @@ fn qbit_login_204_empty_body_is_success_fixture() {
     assert!(matches!(err, ApiError::Banned), "{err:?}");
     let err = attempt(403, "Forbidden", vec![]).unwrap_err();
     assert!(matches!(err, ApiError::QbitForbidden { .. }), "{err:?}");
-    // Classifier table, cumulative.
     assert_eq!(classify_qbit_login_response(204, b""), QbitLoginOutcome::Ok);
     assert_eq!(classify_qbit_login_response(200, b"Ok."), QbitLoginOutcome::Ok);
     assert_eq!(
@@ -1565,11 +1536,9 @@ fn qbit_verify_gate_only_proven_may_put_credentials() {
 
 #[test]
 fn planner_masked_managed_password_is_noop_not_put_every_start() {
-    // Servarr GET masks the stored password as ********. Literal
-    // comparison "drifted" every start -> PUT every start ->
-    // Servarr save-time test every start. Masked + everything
-    // else correct (incl. representation variants) is a noop for
-    // Sonarr, Radarr, and Lidarr alike.
+    // Servarr masks stored password (********): literal comparison
+    // drifted -> PUT + save-time test every start. Masked + rest
+    // correct is a noop for Sonarr/Radarr/Lidarr.
     for (kind, cat_field, category) in [
         (ArrKind::Sonarr, "tvCategory", "tv"),
         (ArrKind::Radarr, "movieCategory", "movies"),
@@ -1611,7 +1580,6 @@ fn planner_masked_managed_password_is_noop_not_put_every_start() {
             }
             other => panic!("{kind:?}: {other:?}"),
         }
-        // Username drift is not hidden by the masked password.
         let mut user_drift = managed;
         user_drift["fields"][5]["value"] = json!("someone-else");
         assert!(matches!(
@@ -1622,7 +1590,6 @@ fn planner_masked_managed_password_is_noop_not_put_every_start() {
     assert!(is_masked_secret("********"));
     assert!(!is_masked_secret("hunter2"));
     assert!(!is_masked_secret("**"));
-    // Prowlarr application with masked apiKey likewise noops.
     let app = DesiredApplication {
         kind: ArrKind::Sonarr,
         app_url: "http://sonarr:8989".into(),
@@ -1691,7 +1658,6 @@ fn errors_redact_url_userinfo_and_labelled_secrets() {
         assert!(!dump.contains(CANARY), "{dump}");
         assert!(dump.contains("<redacted>@sonarr.example.com"), "{dump}");
     }
-    // QbitForbidden likewise.
     let err = ApiError::QbitForbidden {
         url: format!("http://admin:{CANARY}@127.0.0.1:8080"),
         status: 403,
@@ -1724,7 +1690,6 @@ fn errors_redact_url_userinfo_and_labelled_secrets() {
         format!("login failed SID={CANARY}; path=/").as_bytes(),
     );
     assert!(!summary.contains(CANARY), "{summary}");
-    // Innocent prose is not mangled.
     assert_eq!(
         summarize_error_body(b"tokenCount considered fine"),
         "tokenCount considered fine"
@@ -1762,12 +1727,10 @@ fn wait_ready_retries_transient_5xx_but_not_4xx() {
     let status = c.wait_ready(Duration::from_secs(10)).unwrap();
     assert_eq!(status["appName"], "Sonarr");
     assert_eq!(fake.seen.lock().unwrap().len(), 3);
-    // A non-transient 4xx fails fast, exactly one request.
     let fake = Fake::new(vec![(400, "{}")]);
     let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8989", Secret::new("k"), ArrKind::Sonarr);
     assert!(c.wait_ready(Duration::from_secs(10)).is_err());
     assert_eq!(fake.seen.lock().unwrap().len(), 1, "400 must not retry-loop");
-    // Transient past the deadline: gives up with the 503, bounded.
     let fake = Fake::new(vec![(503, "{}"), (503, "{}"), (503, "{}")]);
     let c = ArrClient::new(fake.clone(), "http://127.0.0.1:8989", Secret::new("k"), ArrKind::Sonarr);
     let err = c.wait_ready(Duration::from_millis(10)).unwrap_err();
@@ -1831,7 +1794,6 @@ fn planner_adoption_ranking_and_ambiguity_guard() {
         other => panic!("{other:?}"),
     }
 
-    // Mappings: path evidence ranks, neither-path is guarded.
     let mapping = DesiredMapping {
         host: "host.containers.internal".into(),
         remote_path: "/data/torrents".into(),
@@ -1907,7 +1869,6 @@ fn qbit_categories_client_uses_session_cookie() {
         String::from_utf8_lossy(bodies[1].as_deref().unwrap()),
         "category=music&savePath=%2Fdata%2Ftorrents%2Fmusic"
     );
-    // 403 without a ban body is QbitForbidden, never a login retry.
     let fake = Fake::new(vec![(403, "Forbidden")]);
     let q = QbitClient::new(fake, "http://127.0.0.1:8081");
     assert!(matches!(

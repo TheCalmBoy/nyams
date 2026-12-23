@@ -1,19 +1,9 @@
 #![allow(clippy::field_reassign_with_default, clippy::type_complexity)]
-//! Cumulative cross-crate regression suite (squad 13/18).
-//!
-//! Great-or-shit: every invariant the Python era broke on the user's real
-//! install is pinned here at the public-API boundary of the subcrates
-//! (config / compose / cli / dashboard / backup / doctor / arr), because
-//! the `nyams` crate modules (state/configure/reconcile/...) were still
-//! placeholders when this was written. Where the integrator hook is the
-//! boundary (`state_json`, `api_handler`), the shape is pinned through a
-//! real dashboard server with a fixture built from real config+compose
-//! output; swap the fixture builder for `state.rs` when it lands, keep
-//! the assertions.
-//!
-//! Rules: fake data only, loopback only, no podman, no process-env
-//! dependence (from_str over load, injected DefaultsCtx), secrets are
-//! canaries that must appear NOWHERE except the rendered .env itself.
+//! Cumulative cross-crate regression suite: invariants the Python
+//! era broke on the user's real install, pinned at subcrate
+//! public-API boundaries. Fake data only, loopback only, no podman,
+//! no process-env dependence; secret canaries appear nowhere except
+//! the rendered .env itself.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
@@ -25,7 +15,6 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-// Secret canaries: distinctive, grep-able, never real.
 const ADMIN_SECRET: &str = "canary-admin-secret-7f3a";
 const SONARR_SECRET: &str = "canary-sonarr-key-91bc";
 const PROWLARR_SECRET: &str = "canary-prowlarr-key-44de";
@@ -38,7 +27,7 @@ fn assert_no_secrets(haystack: &str, what: &str) {
     }
 }
 
-// ---------------------------------------------------------------- helpers
+// helpers.
 
 fn ctx() -> nyams_config::DefaultsCtx {
     nyams_config::DefaultsCtx {
@@ -59,9 +48,8 @@ fn parse_cfg_err(text: &str) -> String {
         .to_string()
 }
 
-/// The user's live-install shape (host-net era): Jellyfin + Arr + Seerr,
-/// external Prowlarr, external qBittorrent, Watchtower on, legacy
-/// username key, comments and an unknown key riding along.
+/// User's live-install shape (host-net era, external Prowlarr/qBit,
+/// Watchtower on, legacy username, unknown key).
 fn legacy_env() -> String {
     format!(
         "# my stack, do not lose this comment\n\
@@ -109,7 +97,6 @@ fn tmp(tag: &str) -> PathBuf {
     d
 }
 
-/// Extract one service's block from generated compose YAML.
 fn service_block<'a>(yaml: &'a str, name: &str) -> &'a str {
     let header = format!("  {name}:\n");
     let start = yaml
@@ -134,7 +121,6 @@ fn has_service(yaml: &str, name: &str) -> bool {
     yaml.contains(&format!("\n  {name}:\n")) || yaml.starts_with(&format!("  {name}:\n"))
 }
 
-/// (service, host_ip, host_port, container_port, udp) for every published port.
 fn published_ports(yaml: &str) -> Vec<(String, String, u16, u16, bool)> {
     let mut out = Vec::new();
     let mut service = String::new();
@@ -171,7 +157,7 @@ fn full_compose() -> nyams_compose::Config {
     c
 }
 
-// ---------------------------------------------------------------- config
+// config.
 
 #[test]
 fn config_legacy_user_shape_loads_unchanged() {
@@ -187,7 +173,6 @@ fn config_legacy_user_shape_loads_unchanged() {
     assert!(cfg.seerr_enabled && cfg.flaresolverr_enabled);
     assert!(!cfg.watchtower_enabled, "legacy watchtower migrates off without opt-in");
     assert!(!cfg.lidarr_enabled && !cfg.bazarr_enabled);
-    // Fixed dashboard port, loopback, never random/hash.
     assert_eq!(cfg.dashboard_port, 8765);
     assert_eq!(cfg.dashboard_host, "127.0.0.1");
     // Legacy TTL key is the fallback; username ignored, noted, not fatal.
@@ -196,7 +181,6 @@ fn config_legacy_user_shape_loads_unchanged() {
         cfg.warnings.iter().any(|w| w.contains("NYAMS_ADMIN_USERNAME") && w.contains("password-only")),
         "warnings: {:?}", cfg.warnings
     );
-    // Unknown keys + comments preserved for rewrite, warned about.
     assert_eq!(cfg.unknown.len(), 1);
     assert_eq!(cfg.unknown[0].0, "MY_CUSTOM_THING");
     assert!(cfg.comments.iter().any(|c| c.contains("do not lose this comment")));
@@ -208,7 +192,6 @@ fn config_legacy_user_shape_loads_unchanged() {
 fn config_legacy_render_roundtrip_is_byte_stable() {
     let cfg = parse_cfg(&legacy_env());
     let rendered = cfg.render().unwrap();
-    // The rendered .env is the ONE place secrets belong.
     for s in ALL_SECRETS {
         assert!(rendered.contains(s), "render dropped {s}");
     }
@@ -242,7 +225,6 @@ fn config_short_password_loads_and_is_never_silently_rotated() {
     assert!(cfg.warnings.iter().any(|w| w.contains("shorter than 12")), "{:?}", cfg.warnings);
     assert!(!cfg.ensure_admin_password().unwrap());
     assert_eq!(cfg.admin_password, "pedi");
-    // Empty and the shipped default DO get generated, exactly once.
     for text in ["", "NYAMS_ADMIN_PASSWORD=changeme\n"] {
         let mut cfg = parse_cfg(text);
         assert!(cfg.ensure_admin_password().unwrap(), "{text:?}");
@@ -300,7 +282,6 @@ fn config_save_is_atomic_0600_with_pre_rust_backup() {
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), "LEGACY=1\n");
     assert!(!cfg.save(&path).unwrap(), "unchanged save is a no-op");
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), "LEGACY=1\n");
-    // Symlinked .env refused, never written through.
     #[cfg(unix)]
     {
         let link = dir.join("link.env");
@@ -308,7 +289,6 @@ fn config_save_is_atomic_0600_with_pre_rust_backup() {
         let changed = parse_cfg("SEERR_ENABLED=false\n");
         assert!(changed.save(&link).is_err());
     }
-    // Missing file = defaults; corrupt file = error, never silent reset.
     assert!(nyams_config::Config::load(&dir.join("absent.env")).is_ok());
     std::fs::write(dir.join("bad.env"), "NYAMS_DASHBOARD_PORT=banana\n").unwrap();
     assert!(nyams_config::Config::load(&dir.join("bad.env")).is_err());
@@ -326,7 +306,6 @@ fn config_defaults_are_the_fixed_port_loopback_shape() {
     assert!(!cfg.watchtower_enabled, "watchtower holds the podman socket: opt-in only");
     assert_eq!(cfg.session_ttl_hours(), 24);
     assert_eq!(cfg.install_directory, PathBuf::from("/home/tester/.config/nyams"));
-    // Every legacy key the Python version wrote is still known.
     for key in [
         "PUID", "MEDIA_DIRECTORY", "INSTALL_DIRECTORY", "PROWLARR_MODE",
         "EXTERNAL_PROWLARR_URL", "QBITTORRENT_EXTERNAL_REMOTE_PATH",
@@ -337,7 +316,7 @@ fn config_defaults_are_the_fixed_port_loopback_shape() {
     }
 }
 
-// ---------------------------------------------------------------- cli
+// cli.
 
 fn p(args: &[&str]) -> Result<nyams_cli::Command, nyams_cli::UsageError> {
     nyams_cli::parse(args.iter().copied())
@@ -406,7 +385,6 @@ fn cli_all_commands_parse_to_exact_variants() {
     for (args, want) in cases {
         assert_eq!(p(&args).unwrap(), want, "args {args:?}");
     }
-    // Every advertised command name parses bare or with its required arg.
     assert_eq!(nyams_cli::COMMAND_NAMES.len(), 18);
 }
 
@@ -440,11 +418,9 @@ fn cli_exit_traps_every_junk_input_is_usage_error() {
         assert!(shown.starts_with("error: "), "{args:?}: {shown}");
         assert!(shown.contains("Try 'nyams --help'"), "{args:?}: {shown}");
     }
-    // Did-you-mean on near misses, silence on far ones.
     assert!(p(&["instal"]).unwrap_err().0.contains("did you mean 'install'"));
     assert!(p(&["docter"]).unwrap_err().0.contains("did you mean 'doctor'"));
     assert!(!p(&["zzzzzz"]).unwrap_err().0.contains("did you mean"));
-    // Exit codes: distinct, documented values.
     assert_eq!(nyams_cli::exit::OK, 0);
     assert_eq!(nyams_cli::exit::FAILURE, 1);
     assert_eq!(nyams_cli::exit::USAGE, 2);
@@ -453,7 +429,6 @@ fn cli_exit_traps_every_junk_input_is_usage_error() {
 #[test]
 fn cli_backup_precedence_and_confirm_semantics() {
     use nyams_cli::{confirm_answer, typed_confirm, BackupMode, Confirm};
-    // verify > list > create, documented, no silent combination.
     let both = p(&["backup", "--list", "--verify", "x.tar.gz"]).unwrap();
     assert_eq!(both.backup_mode(), Some(BackupMode::Verify));
     assert_eq!(p(&["backup", "--list"]).unwrap().backup_mode(), Some(BackupMode::List));
@@ -466,7 +441,6 @@ fn cli_backup_precedence_and_confirm_semantics() {
     assert_eq!(confirm_answer(Some("yes"), false), Confirm::Proceed);
     assert_eq!(confirm_answer(Some(" Y "), false), Confirm::Proceed);
     assert_eq!(confirm_answer(None, true), Confirm::Proceed);
-    // Typed confirm (destroy --media) is exact.
     assert_eq!(typed_confirm(Some("destroy"), "destroy"), Confirm::Proceed);
     assert_eq!(typed_confirm(Some("Destroy"), "destroy"), Confirm::Cancelled);
     assert_eq!(typed_confirm(None, "destroy"), Confirm::Cancelled);
@@ -474,7 +448,6 @@ fn cli_backup_precedence_and_confirm_semantics() {
 
 #[test]
 fn cli_help_completions_and_service_validation_match_compose() {
-    // Help for every command exists and names the fixed dashboard port.
     let main = nyams_cli::help_text(None);
     for name in nyams_cli::COMMAND_NAMES {
         assert!(main.contains(name), "main help missing {name}");
@@ -483,7 +456,6 @@ fn cli_help_completions_and_service_validation_match_compose() {
     }
     assert!(main.contains("127.0.0.1:8765"));
     assert!(nyams_cli::version_line().starts_with("NYAMS version: "));
-    // Completions for all shells list all commands, fish is dynamic.
     for shell in [nyams_cli::Shell::Fish, nyams_cli::Shell::Bash, nyams_cli::Shell::Zsh] {
         let script = nyams_cli::completion_script(shell);
         for name in nyams_cli::COMMAND_NAMES {
@@ -503,18 +475,16 @@ fn cli_help_completions_and_service_validation_match_compose() {
     assert!(nyams_cli::validate_services(&p(&["logs", "seerr"]).unwrap(), &names).is_ok());
     let e = nyams_cli::validate_services(&p(&["restart", "sonar"]).unwrap(), &names).unwrap_err();
     assert!(e.0.contains("did you mean 'sonarr'"), "{}", e.0);
-    // No compose yet: pass-through, never a false rejection.
     assert!(nyams_cli::validate_services(&p(&["restart", "anything"]).unwrap(), &[]).is_ok());
     assert!(nyams_cli::service_names_from_compose("garbage\n").is_empty());
 }
 
-// ---------------------------------------------------------------- compose
+// compose.
 
 #[test]
 fn compose_golden_invariants_loopback_only_no_host_net() {
     let r = nyams_compose::render(&full_compose()).unwrap();
     let y = &r.compose_yaml;
-    // Deterministic, clean bytes.
     assert_eq!(*y, nyams_compose::render(&full_compose()).unwrap().compose_yaml);
     assert!(y.ends_with('\n') && !y.contains('\t') && !y.contains('\r'));
     // Bridge network, service DNS. No host-net, no pasta, no extra_hosts.
@@ -541,7 +511,6 @@ fn compose_golden_invariants_loopback_only_no_host_net() {
     assert_eq!(peer.len(), 2);
     assert!(peer.iter().any(|p| !p.4) && peer.iter().any(|p| p.4));
     assert!(y.contains("\"0.0.0.0:6881:6881\"") && y.contains("\"0.0.0.0:6881:6881/udp\""));
-    // Known loopback ports.
     for spec in [
         "127.0.0.1:8096:8096", "127.0.0.1:8989:8989", "127.0.0.1:7878:7878",
         "127.0.0.1:8686:8686", "127.0.0.1:9696:9696", "127.0.0.1:6767:6767",
@@ -550,7 +519,6 @@ fn compose_golden_invariants_loopback_only_no_host_net() {
     ] {
         assert!(y.contains(&format!("\"{spec}\"")), "missing {spec}:\n{y}");
     }
-    // Dead/unpublished ports stay unpublished.
     assert!(!y.contains("7982"), "recyclarr dead port");
     assert!(!y.contains("5656:5656"), "unpackerr metrics must stay inside");
     // Every service: install-id label, bridge network, restart policy;
@@ -576,7 +544,6 @@ fn compose_golden_invariants_loopback_only_no_host_net() {
 fn compose_identical_data_mount_everywhere() {
     let r = nyams_compose::render(&full_compose()).unwrap();
     let y = &r.compose_yaml;
-    // jellyfin, qbittorrent, sabnzbd, sonarr, radarr, lidarr, bazarr, unpackerr.
     assert_eq!(y.matches("${MEDIA_DIRECTORY}:/data").count(), 8, "{y}");
     // No other spelling of a /data mount may exist (hardlink identity).
     for line in y.lines() {
@@ -598,7 +565,6 @@ fn compose_identical_data_mount_everywhere() {
     for svc in ["prowlarr", "seerr", "recyclarr", "watchtower", "flaresolverr"] {
         assert!(!service_block(y, svc).contains(":/data"), "{svc} must not mount media");
     }
-    // Desired state derives from the same layout: one derivation only.
     assert_eq!(r.desired.tv_root, "/data/media/tv");
     assert_eq!(r.desired.movies_root, "/data/media/movies");
     assert_eq!(r.desired.music_root, "/data/media/music");
@@ -617,7 +583,6 @@ fn compose_seerr_is_bridge_loopback_never_host_net() {
     assert!(seerr.contains("\"127.0.0.1:5055:5055\""), "{seerr}");
     assert!(seerr.contains("- nyams"), "{seerr}");
     assert!(!seerr.contains("network_mode"), "{seerr}");
-    // LAN is explicit opt-in, scoped to the named service only.
     c.lan_services.insert("jellyfin".into());
     let r = nyams_compose::render(&c).unwrap();
     assert!(r.compose_yaml.contains("\"0.0.0.0:8096:8096\""));
@@ -630,7 +595,6 @@ fn compose_seerr_is_bridge_loopback_never_host_net() {
 
 #[test]
 fn compose_legacy_external_shape_and_flaresolverr_kept() {
-    // User's shape mapped to compose config: external Prowlarr + qBit.
     let mut c = nyams_compose::Config::default();
     c.media_directory = "/mnt/disk1/pedram/Entertainment".into();
     c.prowlarr = nyams_compose::Mode::External;
@@ -667,12 +631,13 @@ fn compose_media_server_is_exactly_one_and_silo_data_identical() {
         (nyams_compose::MediaService::Plex, "plex", "127.0.0.1:32400:32400"),
         // Silo was /mnt/media:ro in Python; now identical /data, loopback.
         (nyams_compose::MediaService::Silo, "silo", "127.0.0.1:8090:8080"),
+        (nyams_compose::MediaService::Ferrofin, "ferrofin", "127.0.0.1:8096:8096"),
     ] {
         let mut c = nyams_compose::Config::default();
         c.media_service = svc;
         let r = nyams_compose::render(&c).unwrap();
         assert!(has_service(&r.compose_yaml, name), "{name} missing");
-        for other in ["jellyfin", "emby", "plex", "silo"] {
+        for other in ["jellyfin", "ferrofin", "emby", "plex", "silo"] {
             if other != name {
                 assert!(!has_service(&r.compose_yaml, other), "XOR violated: {other} beside {name}");
             }
@@ -684,7 +649,7 @@ fn compose_media_server_is_exactly_one_and_silo_data_identical() {
     let mut c = nyams_compose::Config::default();
     c.media_service = nyams_compose::MediaService::None;
     let r = nyams_compose::render(&c).unwrap();
-    for name in ["jellyfin", "emby", "plex", "silo"] {
+    for name in ["jellyfin", "ferrofin", "emby", "plex", "silo"] {
         assert!(!has_service(&r.compose_yaml, name));
     }
 }
@@ -753,7 +718,6 @@ fn compose_validation_traps() {
         let e = nyams_compose::render(&c).unwrap_err();
         assert!(e.0.contains("mine") && e.0.contains("18080"), "{e}");
     }
-    // Loopback custom service renders; disabled custom service vanishes.
     let mut c = full_compose();
     c.custom_services = vec![nyams_compose::CustomService {
         name: "mine".into(),
@@ -768,7 +732,6 @@ fn compose_validation_traps() {
     assert!(!service_block(&r.compose_yaml, "mine").contains("watchtower.enable"));
     c.disabled_custom_services.insert("mine".into());
     assert!(!has_service(&nyams_compose::render(&c).unwrap().compose_yaml, "mine"));
-    // Port collisions: with a service, and with the dashboard itself.
     let mut c = full_compose();
     c.custom_services = vec![nyams_compose::CustomService {
         name: "mine".into(),
@@ -799,7 +762,6 @@ fn compose_validation_traps() {
         ..Default::default()
     }];
     assert!(nyams_compose::render(&c).is_err());
-    // Image overrides: unknown service errors, known-but-absent warns.
     let mut c = full_compose();
     c.image_overrides = "sonar=docker.io/library/nginx:latest".into();
     assert!(nyams_compose::render(&c).unwrap_err().0.contains("sonar"));
@@ -823,7 +785,7 @@ fn compose_validation_traps() {
     assert!(nyams_compose::render(&c).is_err());
 }
 
-// ---------------------------------------------------------------- dashboard
+// dashboard.
 
 fn start_dashboard(cfg: nyams_dashboard::Config) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -860,7 +822,6 @@ fn login_csrf(port: u16, host: &str) -> String {
     r[i..].split('"').next().unwrap().to_string()
 }
 
-/// POST /login with extra raw headers (Origin / Sec-Fetch-Site / ...).
 fn do_login(port: u16, host: &str, extra_headers: &str, password: &str) -> String {
     let body = format!("csrf={}&password={password}", login_csrf(port, host));
     raw(port, &format!(
@@ -899,7 +860,6 @@ fn dashboard_host_matrix_loopback_spellings_only() {
     ] {
         let r = raw(port, &format!("GET /login HTTP/1.1\r\nHost: {host}\r\n\r\n"));
         assert_eq!(status(&r), 200, "host {host} should be allowed");
-        // Password-only: no username field, no secret, CSP present.
         assert!(r.contains("name=\"password\""), "{host}");
         assert!(!r.contains("name=\"username\""), "{host}: username field is dead weight");
         assert!(r.contains("Content-Security-Policy:"), "{host}");
@@ -916,12 +876,10 @@ fn dashboard_host_matrix_loopback_spellings_only() {
         let r = raw(port, &format!("GET /login HTTP/1.1\r\nHost: {host}\r\n\r\n"));
         assert_eq!(status(&r), 403, "host {host} must be rejected: {r:.160}");
         assert!(r.contains("text/html"), "browser route errors are HTML, never raw JSON");
-        // Same rejection under /api/ is JSON.
         let r = raw(port, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n"));
         assert_eq!(status(&r), 403, "api host {host}");
         assert!(r.contains("application/json"), "{r:.200}");
     }
-    // Health endpoint is the one unauthenticated 200.
     let r = raw(port, &format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
     assert_eq!(status(&r), 200);
     assert_eq!(body_of(&r), "ok\n");
@@ -942,11 +900,9 @@ fn dashboard_origin_matrix_canonicalizes_loopback() {
         Some(format!("https://localhost:{port}")),
     ] {
         let extra = origin.as_ref().map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
-        // Browse via localhost, Origin says 127.0.0.1 (and vice versa below).
         let r = do_login(port, &format!("localhost:{port}"), &extra, ADMIN_SECRET);
         assert_eq!(status(&r), 303, "origin {origin:?} must be allowed: {r:.200}");
     }
-    // Denied: cross-site in every costume.
     for origin in [
         "http://evil.example".to_string(),
         format!("http://127.0.0.1.evil.example:{port}"),
@@ -1002,7 +958,6 @@ fn dashboard_auth_session_csrf_logout_lifecycle() {
     });
     let port = start_dashboard(cfg);
     let host = format!("127.0.0.1:{port}");
-    // Unauthenticated: / and /configure redirect, /api/* is 401 JSON.
     let r = raw(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
     assert_eq!(status(&r), 303);
     assert!(r.contains("Location: /login"), "{r:.200}");
@@ -1022,7 +977,6 @@ fn dashboard_auth_session_csrf_logout_lifecycle() {
     assert_eq!(status(&r), 401);
     assert!(r.contains("Wrong password"));
     assert!(!r.to_ascii_lowercase().contains("set-cookie: nyams_session="));
-    // Correct login: cookie hardening, long opaque sid.
     let r = do_login(port, &host, "", ADMIN_SECRET);
     assert_eq!(status(&r), 303, "{r:.200}");
     for attr in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age="] {
@@ -1031,7 +985,6 @@ fn dashboard_auth_session_csrf_logout_lifecycle() {
     assert_no_secrets(&r, "login response");
     let sid = session_cookie(&r);
     assert!(sid.len() >= 40, "sid too short: {}", sid.len());
-    // Session works; forged and tampered sids do not.
     assert_eq!(status(&get_with_cookie(port, "/api/state", &sid)), 200);
     assert_eq!(status(&get_with_cookie(port, "/", &sid)), 200);
     assert_eq!(status(&get_with_cookie(port, "/api/state", &"f".repeat(48))), 401);
@@ -1056,7 +1009,6 @@ fn dashboard_auth_session_csrf_logout_lifecycle() {
     assert_eq!(calls.load(Ordering::SeqCst), before, "handler reached without auth/CSRF/origin");
     assert_eq!(status(&post("", &format!("{{\"csrf\":\"{token}\"}}"))), 200);
     assert_eq!(calls.load(Ordering::SeqCst), before + 1);
-    // Configure page reachable only authed.
     assert_eq!(status(&get_with_cookie(port, "/configure", &sid)), 200);
     // Logout without CSRF: refused, session still valid. With CSRF: revoked.
     let r = raw(port, &format!(
@@ -1084,7 +1036,6 @@ fn dashboard_rate_limit_and_session_ttl_and_busy_port() {
     let r = do_login(port, &host, "", ADMIN_SECRET);
     assert_eq!(status(&r), 429, "{r:.200}");
     assert!(r.contains("Retry-After:"), "{r:.200}");
-    // Session TTL is absolute.
     let mut cfg = nyams_dashboard::Config::new(ADMIN_SECRET);
     cfg.session_ttl = Duration::from_millis(400);
     let port = start_dashboard(cfg);
@@ -1122,7 +1073,6 @@ fn dashboard_parser_rejects_smuggling_shapes() {
         let r = raw(port, &req);
         assert_eq!(status(&r), want, "req {:.60} -> {r:.120}", req);
     }
-    // Still alive and correct after all of that.
     assert_eq!(status(&raw(port, &format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n"))), 200);
     // open-redirect via next: external targets collapse to /.
     let csrf = login_csrf(port, &host);
@@ -1133,11 +1083,10 @@ fn dashboard_parser_rejects_smuggling_shapes() {
     assert!(r.contains("Location: /\r\n"), "{r:.200}");
 }
 
-// ------------------------------------------------- state_json / configure
+// state_json / configure.
 
-/// Fixture builder mirroring the Python `_snapshot()` shape the dashboard
-/// template consumes, derived from real config + compose desired state.
-/// When `state.rs` lands, replace this builder, keep the assertions.
+/// Fixture mirroring the dashboard template's snapshot shape, from
+/// real config + compose desired state.
 fn state_json_fixture(cfg: &nyams_config::Config, rendered: &nyams_compose::Rendered) -> String {
     let mut services: Vec<Value> = rendered
         .desired
@@ -1151,7 +1100,6 @@ fn state_json_fixture(cfg: &nyams_config::Config, rendered: &nyams_compose::Rend
             "network": "—", "image": ""
         }))
         .collect();
-    // External services are configured + enabled but never health-checked.
     if cfg.prowlarr_mode == nyams_config::Mode::External {
         services.push(json!({
             "name": "prowlarr", "title": "Prowlarr", "description": "indexers",
@@ -1228,7 +1176,6 @@ fn state_json_shape_keys_types_and_summary_arithmetic() {
     assert_no_secrets(body_of(&r), "state_json");
     let state: Value = serde_json::from_str(body_of(&r)).expect("state is JSON");
 
-    // Exact top-level shape the template consumes. No more, no less.
     assert_eq!(key_set(&state), keys(&[
         "configured", "services", "summary", "jobs", "resources",
         "engine", "engineError", "mediaDirectory",
@@ -1270,7 +1217,6 @@ fn state_json_shape_keys_types_and_summary_arithmetic() {
         summary["running"].as_u64().unwrap() + summary["stopped"].as_u64().unwrap(),
         summary["local"].as_u64().unwrap()
     );
-    // Every compose service appears; external ones appear exactly once.
     let names: Vec<&str> = services.iter().map(|s| s["name"].as_str().unwrap()).collect();
     for svc in &rendered.desired.services {
         assert_eq!(names.iter().filter(|n| *n == svc).count(), 1, "{svc} in state");
@@ -1301,7 +1247,6 @@ fn configure_boundary_never_leaks_or_echoes_secrets() {
     });
     let port = start_dashboard(dash_cfg);
     let host = format!("127.0.0.1:{port}");
-    // Unauthenticated configure: handler untouched.
     let r = raw(port, &format!("GET /configure HTTP/1.1\r\nHost: {host}\r\n\r\n"));
     assert_eq!(status(&r), 303);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1310,11 +1255,9 @@ fn configure_boundary_never_leaks_or_echoes_secrets() {
     let marker = "const CSRF = '";
     let i = dash.find(marker).unwrap() + marker.len();
     let token = dash[i..].split('\'').next().unwrap().to_string();
-    // GET /configure authed: booleans only, no secret values.
     let r = get_with_cookie(port, "/configure", &sid);
     assert_eq!(status(&r), 200);
     assert_no_secrets(&r, "configure page");
-    // POST a configure payload containing secrets: response must not echo.
     let body = format!(
         "{{\"csrf\":\"{token}\",\"NYAMS_ADMIN_PASSWORD\":\"{ADMIN_SECRET}\",\"SONARR_API_KEY\":\"{SONARR_SECRET}\"}}"
     );
@@ -1325,7 +1268,6 @@ fn configure_boundary_never_leaks_or_echoes_secrets() {
     assert_eq!(status(&r), 200, "{r:.200}");
     assert_no_secrets(&r, "configure response");
     assert!(body_of(&r).contains("\"savedSecrets\""));
-    // Cross-origin configure POST: rejected before handler.
     let before = calls.load(Ordering::SeqCst);
     let r = raw(port, &format!(
         "POST /api/services/sonarr/configure HTTP/1.1\r\nHost: {host}\r\n\
@@ -1336,7 +1278,7 @@ fn configure_boundary_never_leaks_or_echoes_secrets() {
     assert_eq!(calls.load(Ordering::SeqCst), before);
 }
 
-// ---------------------------------------------------------------- backup
+// backup.
 
 fn seed_install(root: &Path) -> (PathBuf, PathBuf) {
     let install = root.join("install");
@@ -1395,7 +1337,6 @@ fn backup_roundtrip_verify_extract_byte_identical() {
         assert_eq!(f.size, std::fs::metadata(install.join(&f.path)).unwrap().len());
     }
     assert_no_secrets(&format!("{manifest:?}"), "backup manifest");
-    // Extract: byte-identical tree, .env forced 0600.
     let staging = root.join("staging");
     std::fs::create_dir_all(&staging).unwrap();
     nyams_backup::verify_or_extract(&created.archive, Some(&staging)).unwrap();
@@ -1415,7 +1356,6 @@ fn backup_roundtrip_verify_extract_byte_identical() {
     let restored = parse_cfg(&std::fs::read_to_string(staging.join(".env")).unwrap());
     assert_eq!(restored.admin_password, ADMIN_SECRET);
     assert_eq!(restored.prowlarr_mode, nyams_config::Mode::External);
-    // Listing sees it, sidecar verified.
     let listed = nyams_backup::list_backups(&dest, true).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].sidecar, Some(true));
@@ -1440,7 +1380,6 @@ fn backup_is_deterministic_and_excludes_itself() {
         std::fs::read(&b.archive).unwrap(),
         "same tree + same epoch = same bytes"
     );
-    // Full backup naming is distinct.
     let mut opts = backup_opts(&install, &dest2);
     opts.includes_media = true;
     opts.epoch = 1_700_000_001;
@@ -1455,7 +1394,6 @@ fn backup_tamper_every_form_rejected() {
     let (install, dest) = seed_install(&root);
     let created = nyams_backup::create_backup(&backup_opts(&install, &dest)).unwrap();
     let bytes = std::fs::read(&created.archive).unwrap();
-    // Flipped byte anywhere.
     for at in [0, bytes.len() / 3, bytes.len() / 2, bytes.len() - 1] {
         let mut bad = bytes.clone();
         bad[at] ^= 0xff;
@@ -1463,7 +1401,6 @@ fn backup_tamper_every_form_rejected() {
         std::fs::write(&path, &bad).unwrap();
         assert!(nyams_backup::verify_backup(&path).is_err(), "flip at {at} must fail");
     }
-    // Truncated, trailing garbage, empty, not gzip at all.
     let trunc = root.join("trunc.tar.gz");
     std::fs::write(&trunc, &bytes[..bytes.len() - 20]).unwrap();
     assert!(nyams_backup::verify_backup(&trunc).is_err());
@@ -1478,7 +1415,6 @@ fn backup_tamper_every_form_rejected() {
     let text = root.join("text.tar.gz");
     std::fs::write(&text, b"not a backup").unwrap();
     assert!(nyams_backup::verify_backup(&text).is_err());
-    // Sidecar: tampered archive mismatches, missing sidecar is None.
     let copy = root.join("copy.tar.gz");
     let mut tampered = bytes.clone();
     tampered[100] ^= 0x01;
@@ -1511,7 +1447,7 @@ fn backup_symlink_policy_escaping_skipped_inside_stored() {
     assert!(!manifest.files.iter().any(|f| f.path == "escape.txt"));
 }
 
-// ---------------------------------------------------------------- doctor
+// doctor.
 
 fn doctor_ctx(env_raw: &str, compose_raw: &str, ps: &str) -> nyams_doctor::doctor::Ctx {
     let (env, _) = nyams_doctor::doctor::config::parse_env(env_raw);
@@ -1551,7 +1487,6 @@ fn doctor_legacy_host_net_stack_warns_per_service_incl_seerr() {
     }
     assert!(!has(&out, "container.lidarr", Status::Fail), "disabled lidarr must not FAIL: {out:?}");
     assert!(has(&out, "container.watchtower", Status::Pass));
-    // Legacy compose text: hostnet + LAN ports + watchtower all flagged.
     let legacy_compose = "services:\n  sonarr:\n    network_mode: host\n    ports:\n      - \"0.0.0.0:8989:8989\"\n  seerr:\n    network_mode: host\n";
     let ctx = doctor_ctx(&legacy_env(), legacy_compose, "");
     let out = config::compose_drift(&ctx);
@@ -1559,12 +1494,10 @@ fn doctor_legacy_host_net_stack_warns_per_service_incl_seerr() {
     assert!(out.iter().any(|o| o.id == "compose.hostnet" && o.detail.contains("seerr")), "{out:?}");
     assert!(has(&out, "compose.lanport", Status::Warn));
     assert!(has(&out, "compose.watchtower", Status::Warn));
-    // Freshly generated compose: no host-net finding, ever.
     let rendered = nyams_compose::render(&full_compose()).unwrap();
     let ctx = doctor_ctx("WATCHTOWER_ENABLED=false\n", &rendered.compose_yaml, "");
     let out = config::compose_drift(&ctx);
     assert!(!out.iter().any(|o| o.id == "compose.hostnet"), "{out:?}");
-    // Missing compose / missing snapshot are loud, not silent passes.
     let out = config::compose_drift(&doctor_ctx("", "", ""));
     assert!(has(&out, "compose.file", Status::Fail));
     let out = containers::states(&doctor_ctx("", "", ""));
@@ -1594,7 +1527,6 @@ fn doctor_disk_89_percent_warns_and_low_free_fails() {
     assert_eq!(host::disk_outcome("d", "/x", 85, 50.0).status, Status::Warn);
     assert!(host::parse_df("garbage").is_none());
     assert!(host::parse_df("").is_none());
-    // WARN exits 0, FAIL exits 1: doctor exit-code contract.
     let warn = vec![host::disk_outcome("d", "/x", 89, 45.0)];
     assert_eq!(nyams_doctor::doctor::exit_code(&warn), 0);
     let fail = vec![host::disk_outcome("d", "/x", 99, 0.5)];
@@ -1605,7 +1537,6 @@ fn doctor_disk_89_percent_warns_and_low_free_fails() {
 #[test]
 fn doctor_env_lint_catches_user_case_without_leaking_secrets() {
     use nyams_doctor::doctor::{config, render, Status};
-    // changeme fails, short warns, duplicate warns, typo warns.
     let out = config::env_lint(&doctor_ctx("NYAMS_ADMIN_PASSWORD=changeme\n", "", ""));
     assert!(has(&out, "env.password", Status::Fail));
     let out = config::env_lint(&doctor_ctx("NYAMS_ADMIN_PASSWORD=pedi\n", "", ""));
@@ -1619,7 +1550,6 @@ fn doctor_env_lint_catches_user_case_without_leaking_secrets() {
     assert_no_secrets(&render::render_json(&out), "doctor json");
     let out = config::env_lint(&doctor_ctx("", "", ""));
     assert!(has(&out, "env.file", Status::Fail));
-    // Renderers: JSON shape is [{id,status,detail,fix}], text shows fixes.
     let outcomes = vec![
         nyams_doctor::doctor::Outcome::pass("a.ok", nyams_doctor::doctor::Section::Host, "fine"),
         nyams_doctor::doctor::Outcome::warn(
@@ -1653,7 +1583,6 @@ fn doctor_wiring_and_api_identity_outcomes() {
     let o = wiring::wiring_outcome("sonarr", "host.containers.internal", None);
     assert_eq!(o.status, Status::Fail);
     assert!(o.fix.is_some());
-    // Arr identity: right app passes, wrong app / 401 / down fail fast.
     let sonarr = &api::ARR[0];
     assert_eq!(sonarr.name, "sonarr");
     let resp = |status: u16, body: &str| Some(api::HttpResponse { status, body: body.to_string() });
@@ -1662,7 +1591,6 @@ fn doctor_wiring_and_api_identity_outcomes() {
     assert_eq!(api::arr_outcome(sonarr, resp(401, "{}")).status, Status::Fail);
     assert_eq!(api::arr_outcome(sonarr, resp(200, "{}")).status, Status::Warn);
     assert_eq!(api::arr_outcome(sonarr, None).status, Status::Fail);
-    // qBit ban is a FAIL with the fix, never a retry loop.
     assert_eq!(api::qbit_outcome(resp(403, "banned")).status, Status::Fail);
     assert_eq!(api::qbit_outcome(resp(200, "v5.0.0")).status, Status::Pass);
     assert_eq!(api::qbit_outcome(None).status, Status::Fail);
@@ -1697,7 +1625,7 @@ fn doctor_registry_unique_and_panicking_check_becomes_fail_row() {
     assert!(has(&out, "compose.port_collision", Status::Fail), "{out:?}");
 }
 
-// --------------------------------------------------------------- reconcile
+// reconcile.
 
 fn desired_client(this_machine: bool) -> nyams_arr::DesiredClient {
     nyams_arr::DesiredClient {
@@ -1742,7 +1670,6 @@ fn payload_field(payload: &Value, name: &str) -> Value {
 fn reconcile_managed_client_full_correction_and_idempotent() {
     use nyams_arr::{plan_download_client, Action, ArrKind};
     let desired = desired_client(true);
-    // Drifted managed client: wrong host/port/category/credentials, disabled.
     let mut drifted = qbit_client_obj(3, nyams_arr::MANAGED_CLIENT_NAME, "127.0.0.1", 8080, "wrong");
     drifted.insert("enable".into(), json!(false));
     let action = plan_download_client(ArrKind::Sonarr, &desired, &[drifted]);
@@ -1759,24 +1686,20 @@ fn reconcile_managed_client_full_correction_and_idempotent() {
     assert_eq!(payload_field(&payload, "username"), json!("pedi"));
     assert_eq!(payload_field(&payload, "password"), json!(QBIT_SECRET));
     assert_eq!(payload_field(&payload, "ratioLimit"), json!(2), "unknown fields survive");
-    // Idempotent: applying the plan then re-planning is a Noop.
     let applied = payload.as_object().unwrap().clone();
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &desired, &[applied]),
         Action::Noop { .. }
     ));
-    // Category field is per-kind.
     let radarr = plan_download_client(ArrKind::Radarr, &desired, &[]);
     let Action::CreateClient { fields } = radarr else { panic!("{radarr:?}") };
     assert!(fields.iter().any(|(n, v)| n == "movieCategory" && v == &json!("tv")));
-    // Managed client without a valid id: Skip, never guess.
     let mut no_id = qbit_client_obj(0, nyams_arr::MANAGED_CLIENT_NAME, "127.0.0.1", 8080, "tv");
     no_id.remove("id");
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &desired, &[no_id]),
         Action::Skip { .. }
     ));
-    // Non-qBit clients are invisible to the planner.
     let other = json!({"id": 9, "name": "SAB", "implementation": "Sabnzbd", "fields": []})
         .as_object().unwrap().clone();
     assert!(matches!(
@@ -1807,7 +1730,6 @@ fn reconcile_adoption_only_this_machine_keeps_user_fields() {
     assert_eq!(payload_field(&payload, "password"), json!("oldpass"));
     assert_eq!(payload_field(&payload, "host"), json!("host.containers.internal"));
     assert_eq!(payload_field(&payload, "port"), json!(8081));
-    // Re-planning the adopted object is a Noop.
     let applied = payload.as_object().unwrap().clone();
     assert!(matches!(
         plan_download_client(ArrKind::Sonarr, &desired_client(true), &[applied]),
@@ -1816,7 +1738,6 @@ fn reconcile_adoption_only_this_machine_keeps_user_fields() {
     // Not this machine: foreign client is never touched; create managed.
     let action = plan_download_client(ArrKind::Sonarr, &desired_client(false), &[existing]);
     assert!(matches!(action, Action::CreateClient { .. }), "{action:?}");
-    // Every this-machine alias is adoptable; a LAN host is not.
     for alias in ["localhost", "::1", "host.docker.internal", "host.containers.internal"] {
         let obj = qbit_client_obj(5, "Mine", alias, 9999, "tv");
         let action = plan_download_client(ArrKind::Sonarr, &desired_client(true), &[obj]);
@@ -1843,7 +1764,6 @@ fn reconcile_adoption_only_this_machine_keeps_user_fields() {
         plan_download_client(ArrKind::Sonarr, &desired_client(true), &[nas]),
         Action::CreateClient { .. }
     ));
-    // Create payload built from schema: managed name, enabled, no id.
     let schema = vec![qbit_client_obj(42, "template", "x", 1, "tv")];
     let Action::CreateClient { fields } =
         plan_download_client(ArrKind::Sonarr, &desired_client(true), &[])
@@ -1888,16 +1808,13 @@ fn reconcile_stale_mapping_corrected_not_piled_up() {
     assert_eq!(payload["host"], json!("host.containers.internal"));
     assert_eq!(payload["remotePath"], json!("/data/torrents"));
     assert_eq!(payload["localPath"], json!("/data/torrents"));
-    // Idempotent re-plan.
     let applied = vec![payload.as_object().unwrap().clone()];
     assert!(matches!(plan_remote_path_mapping(&desired, &applied), Action::Noop { .. }));
-    // Trailing-slash-only difference is already correct.
     let actual = vec![obj(json!({
         "id": 4, "host": "host.containers.internal",
         "remotePath": "/data/torrents/", "localPath": "/data/torrents/"
     }))];
     assert!(matches!(plan_remote_path_mapping(&desired, &actual), Action::Noop { .. }));
-    // Foreign mapping + not this machine: create, never touch theirs.
     let foreign = DesiredMapping { this_machine: false, ..desired.clone() };
     let actual = vec![obj(json!({
         "id": 6, "host": "nas.local", "remotePath": "/dl", "localPath": "/dl"
@@ -1906,7 +1823,6 @@ fn reconcile_stale_mapping_corrected_not_piled_up() {
     else { panic!("expected CreateMapping") };
     assert_eq!(payload["host"], json!("host.containers.internal"));
     assert_eq!(payload["localPath"], json!("/data/torrents"));
-    // Stale mapping without id: Skip.
     let actual = vec![obj(json!({"host": "localhost", "remotePath": "/x", "localPath": "/y"}))];
     assert!(matches!(plan_remote_path_mapping(&desired, &actual), Action::Skip { .. }));
 }
@@ -1945,7 +1861,6 @@ fn reconcile_prowlarr_application_fullsync_never_addonly() {
         json!([5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5070, 5080])
     );
     assert_eq!(payload_field(&payload, "customField"), json!("keep"));
-    // Idempotent.
     let applied = payload.as_object().unwrap().clone();
     assert!(matches!(plan_application(&desired, &[applied]), Action::Noop { .. }));
     // Foreign app (not NYAMS-managed) is never adopted or overwritten.
@@ -1956,7 +1871,6 @@ fn reconcile_prowlarr_application_fullsync_never_addonly() {
     let Action::CreateApplication { fields } = plan_application(&desired, &[foreign])
     else { panic!("expected CreateApplication") };
     assert!(fields.iter().any(|(n, v)| n == "syncCategories" && v.as_array().unwrap().len() == 10));
-    // Create payload from schema carries fullSync from birth.
     let schema = vec![json!({
         "id": 1, "name": "template", "implementation": "Sonarr",
         "syncLevel": "addOnly", "fields": []
@@ -1965,13 +1879,11 @@ fn reconcile_prowlarr_application_fullsync_never_addonly() {
     assert_eq!(payload["name"], json!("Sonarr (NYAMS)"));
     assert_eq!(payload["syncLevel"], json!("fullSync"));
     assert!(payload.get("id").is_none());
-    // Category sets per kind; Prowlarr itself syncs nothing.
     assert_eq!(ArrKind::Radarr.sync_categories()[0], 2000);
     assert_eq!(ArrKind::Lidarr.sync_categories(), &[3000, 3010, 3020, 3030, 3040]);
     assert!(ArrKind::Prowlarr.sync_categories().is_empty());
     assert_eq!(ArrKind::Sonarr.api_version(), "v3");
     assert_eq!(ArrKind::Prowlarr.api_version(), "v1");
-    // Host resolution is mode-aware and stable.
     assert_eq!(nyams_arr::resolve_qbit_host("127.0.0.1", true), "127.0.0.1");
     assert_eq!(nyams_arr::resolve_qbit_host("127.0.0.1", false), "host.containers.internal");
     assert_eq!(nyams_arr::resolve_qbit_host("localhost", false), "host.containers.internal");
@@ -1980,7 +1892,6 @@ fn reconcile_prowlarr_application_fullsync_never_addonly() {
     assert!(!nyams_arr::is_this_machine("nas.local"));
 }
 
-// Fake transport: scripted replies, records every request.
 struct FakeTransport {
     replies: Mutex<VecDeque<(u16, Vec<(String, String)>, Vec<u8>)>>,
     seen: Mutex<Vec<(String, String, Vec<(String, String)>)>>,
@@ -2039,21 +1950,17 @@ fn reconcile_clients_typed_errors_no_retry_no_key_leak() {
     assert!(seen[0].1.contains("/api/v3/system/status"), "{}", seen[0].1);
     assert!(seen[0].2.iter().any(|(k, v)| k == "X-Api-Key" && v == SONARR_SECRET));
     drop(seen);
-    // Redirect refused: key is never forwarded to a redirect target.
     let fake = FakeTransport::new(vec![(302, "")]);
     let client = ArrClient::new(fake, "http://127.0.0.1:8989", Secret::new(SONARR_SECRET), ArrKind::Sonarr);
     assert!(matches!(client.system_status().unwrap_err(), ApiError::Redirect { status: 302, .. }));
-    // Error bodies are sanitized before display.
     let fake = FakeTransport::new(vec![(500, "{\"apiKey\":\"canary-sonarr-key-91bc\",\"password\":\"canary-qbit-password-08aa\"}")]);
     let client = ArrClient::new(fake, "http://127.0.0.1:8989", Secret::new(SONARR_SECRET), ArrKind::Sonarr);
     let err = client.system_status().unwrap_err().to_string();
     assert_no_secrets(&err, "arr http error");
     assert!(err.contains("<redacted>"), "{err}");
-    // Malformed JSON is typed, not a panic.
     let fake = FakeTransport::new(vec![(200, "not json")]);
     let client = ArrClient::new(fake, "http://127.0.0.1:8989", Secret::new(SONARR_SECRET), ArrKind::Sonarr);
     assert!(matches!(client.system_status().unwrap_err(), ApiError::Malformed { .. }));
-    // qBittorrent: body-checked login, one attempt, ban is typed.
     let fake = FakeTransport::new(vec![(200, "Fails.")]);
     let qbit = QbitClient::new(fake.clone(), "http://127.0.0.1:8080");
     assert!(matches!(
@@ -2074,7 +1981,6 @@ fn reconcile_clients_typed_errors_no_retry_no_key_leak() {
     );
     let qbit = QbitClient::new(fake, "http://127.0.0.1:8080");
     assert_eq!(qbit.verify_login("pedi", &Secret::new(QBIT_SECRET)).unwrap(), "SID=abc123");
-    // Secret Debug is always redacted, including inside DesiredClient.
     assert_no_secrets(&format!("{:?}", Secret::new(SONARR_SECRET)), "Secret Debug");
     assert_no_secrets(&format!("{:?}", desired_client(true)), "DesiredClient Debug");
     let sanitized = nyams_arr::sanitize_body(
@@ -2083,13 +1989,12 @@ fn reconcile_clients_typed_errors_no_retry_no_key_leak() {
     assert_no_secrets(&sanitized, "sanitize_body");
 }
 
-// ------------------------------------------------------------ secret sweep
+// secret sweep.
 
 #[test]
 fn secret_canaries_appear_only_in_rendered_env() {
-    // One sweep over every artifact the stack produces from the legacy
-    // config: compose, doctor, CLI text, dashboard pages, state,
-    // configure, backup manifest, Debug output. Only .env may hold them.
+    // Sweep every artifact from the legacy config; only .env may
+    // hold the canaries.
     let cfg = parse_cfg(&legacy_env());
     let rendered_compose = nyams_compose::render(&full_compose()).unwrap();
     let doctor_ctx = doctor_ctx(&legacy_env(), &rendered_compose.compose_yaml, "");
@@ -2107,7 +2012,6 @@ fn secret_canaries_appear_only_in_rendered_env() {
     for (what, text) in &artifacts {
         assert_no_secrets(text, what);
     }
-    // And the rendered .env really does carry them (roundtrip contract).
     let env = cfg.render().unwrap();
     for s in ALL_SECRETS {
         assert!(env.contains(s), ".env render lost {s}");

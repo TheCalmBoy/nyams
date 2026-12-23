@@ -6,13 +6,11 @@ use nyams_config::{
     parse_qbittorrent_conf, qbittorrent_conf_candidates,
 };
 
-// Sentinels standing in for real hash material: they must never surface
-// in the struct, its Debug output, or warnings.
+// Hash sentinels: must never surface in struct/Debug/warnings.
 const HASH_SENTINEL: &str = "SENTINEL-PBKDF2-HASH-DO-NOT-LEAK";
 const HA1_SENTINEL: &str = "SENTINEL-HA1-HASH-DO-NOT-LEAK";
 
-// Shape of a real host qBittorrent.conf (Qt INI): [Preferences] WebUI
-// keys among unrelated ones, decoy same-ish keys in other sections.
+// Real qBittorrent.conf shape: WebUI keys + decoys in other sections.
 fn fixture() -> String {
     format!(
         "[BitTorrent]\n\
@@ -75,7 +73,6 @@ fn password_hashes_never_surface() {
         "{:?}",
         cfg.warnings
     );
-    // Case-variant password keys are skipped too.
     let cfg = parse(&format!(
         "[Preferences]\nwebui\\password_pbkdf2={HASH_SENTINEL}\nWebUI\\Username=bob\n"
     ));
@@ -128,7 +125,6 @@ fn malformed_values_warn_and_fall_back_to_none() {
         assert_eq!(cfg.port, None, "port {bad:?}");
         assert_eq!(cfg.warnings.len(), 1, "port {bad:?}: {:?}", cfg.warnings);
     }
-    // Bool spellings Qt/hand edits produce.
     for (raw, want) in [("false", false), ("False", false), ("0", false),
                         ("true", true), ("TRUE", true), ("1", true)] {
         let cfg = parse(&format!("[Preferences]\nWebUI\\LocalHostAuth={raw}\n"));
@@ -155,7 +151,6 @@ fn quoted_crlf_duplicate_and_sectionless_keys() {
     assert_eq!(cfg.warnings.len(), 1, "{:?}", cfg.warnings);
     assert!(cfg.warnings[0].contains("duplicate"), "{:?}", cfg.warnings);
 
-    // Keys under a non-Preferences section are ignored entirely.
     let cfg = parse("[BitTorrent]\nWebUI\\Username=mallory\nWebUI\\Port=1\n");
     assert_eq!(cfg.username, None);
     assert_eq!(cfg.port, None);
@@ -184,7 +179,6 @@ fn candidates_cover_xdg_home_and_flatpak_in_order() {
         qbittorrent_conf_candidates(Some(home), Some(Path::new("relative/config"))).len(),
         2
     );
-    // XDG alone (no HOME) still yields its candidate; neither = none.
     assert_eq!(qbittorrent_conf_candidates(None, Some(xdg)).len(), 1);
     assert!(qbittorrent_conf_candidates(None, None).is_empty());
     // Relative/empty HOME yields no cwd-relative candidates.
@@ -218,7 +212,6 @@ fn detect_reads_home_config_and_xdg_wins() {
         home.join(".config/qBittorrent/qBittorrent.conf")
     );
 
-    // A readable XDG conf takes precedence over ~/.config.
     let xdg = home.join("xdg");
     write_conf(
         &xdg.join("qBittorrent"),
@@ -229,7 +222,6 @@ fn detect_reads_home_config_and_xdg_wins() {
     assert!(cfg.bypass_localhost_auth());
     assert_eq!(cfg.path, xdg.join("qBittorrent/qBittorrent.conf"));
 
-    // Flatpak location is found when it is the only one present.
     let flat_home = temp_home("flatpak");
     write_conf(
         &flat_home.join(".var/app/org.qbittorrent.qBittorrent/config/qBittorrent"),
@@ -249,12 +241,10 @@ fn detect_missing_non_regular_and_oversized_are_none() {
     assert!(detect_qbittorrent_local_config_in(Some(&home), None).is_none());
     assert!(load_qbittorrent_local_config(&home.join("nope.conf")).is_none());
 
-    // A directory where the conf should be: not a regular file, and
-    // detection moves on instead of erroring or blocking.
+    // Directory at conf path: detection moves on, no error/block.
     fs::create_dir_all(home.join(".config/qBittorrent/qBittorrent.conf")).unwrap();
     assert!(detect_qbittorrent_local_config_in(Some(&home), None).is_none());
 
-    // Oversized file (> 1 MiB cap) is refused, not parsed.
     let big = home.join("big.conf");
     fs::write(&big, vec![b'x'; (1 << 20) + 1]).unwrap();
     assert!(load_qbittorrent_local_config(&big).is_none());

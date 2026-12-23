@@ -1,65 +1,47 @@
 //! Dashboard HTTP API: wires `App` into the `nyams-dashboard` server.
 //!
-//! The dashboard crate owns auth/sessions/CSRF/rate-limiting and serves
-//! `/`, `/login`, `/logout`, `/healthz`, and `GET /api/state` (via the
-//! `state_json` closure below). Everything else lands in `route` via
-//! `Config::api_handler`, already authenticated and CSRF-checked:
+//! Dashboard crate owns auth/sessions/CSRF/rate-limiting and serves `/`,
+//! `/login`, `/logout`, `/healthz`, `GET /api/state`. The rest lands in
+//! `route` via `Config::api_handler`, already authenticated + CSRF-checked:
 //!
-//! - `POST /api/action` `{kind, service?, enabled?, confirm?, file?}` —
-//!   start/stop/restart/toggle/backup/restore/update/configure/destroy
-//!   run as background jobs (`crate::jobs`), `logs` answers
-//!   synchronously. `service` omitted = whole stack (where that
-//!   makes sense). `destroy` requires `confirm` typed exactly as the
-//!   service name, or `"nyams"` for the whole stack. `restore`
-//!   `podman-migrate` (pause-process recovery) requires
-//!   `confirm: "migrate"`: it stops ALL of the user's rootless
-//!   containers, so it is never a bare click and the job re-probes
-//!   the failure class before running; then it starts the nyams
-//!   stack again. It never reboots. `restore`
-//!   requires `confirm: "restore"` and `file`: a bare backup filename
-//!   (no path) resolved inside `<install>/backups/` — restoring an
-//!   archive from elsewhere stays a CLI operation, so the dashboard
-//!   never becomes an arbitrary-path restore oracle.
-//! - `GET /api/logs?service=<name>&tail=<n>` (also `/api/logs/<name>`)
-//! - `POST /api/config` — delegated to `crate::configure::save_json`.
-//! - `GET /configure` — the Preact SPA (same file as `/`, returned
-//!   with raw `{{NONCE}}`/`{{CSRF}}` placeholders; the dashboard
-//!   crate substitutes this response's fresh nonce + session CSRF
-//!   into handler HTML before sending, exactly like `/`).
-//! - anything else — 404 JSON (405 JSON for a known path, wrong method).
+//! - `POST /api/action` — start/stop/restart/toggle/primary/lan/backup/
+//!   restore/update/configure/destroy/podman-migrate as background jobs;
+//!   `logs` synchronous. `service` omitted = whole stack where sensible.
+//!   `destroy` confirm = service name or `"nyams"`; `restore` confirm =
+//!   `"restore"` + bare filename resolved in `<install>/backups/` (never an
+//!   arbitrary-path oracle); `podman-migrate` confirm = `"migrate"` (stops
+//!   ALL rootless containers, job re-probes the failure class, never reboots).
+//! - `GET /api/logs?service=<name>&tail=<n>` (also `/api/logs/<name>`).
+//! - `GET|POST /api/config` via `crate::configure`, canonical enabled-set
+//!   keys layered here (`MEDIA_SERVERS_ENABLED`, `PRIMARY_MEDIA_SERVER`,
+//!   read-only underscore fields). Legacy `ENABLED_SERVICES` is read-migrated,
+//!   never written; both spellings disagreeing is rejected, not dual-written.
+//!   Media servers are a category: any subset concurrently, `primary` is the
+//!   one Seerr/Bazarr follow, `lan` flips `LAN_SERVICES` membership.
+//! - `GET /configure` — same SPA as `/`; dashboard crate substitutes fresh
+//!   nonce + session CSRF into handler HTML before sending.
+//! - Else 404 JSON (405 for known path, wrong method).
 //!
-//! Long actions run on a spawned thread — at most ONE mutating job
-//! (action or config save) at a time; a second gets 409 naming the
-//! running job instead of interleaving on the same install/.env/
-//! compose. The job gate is paired with the inter-process install
-//! lock (`crate::install_lock`): a CLI operation already mutating
-//! this install likewise makes the action/config save 409 (naming
-//! the CLI holder) instead of racing it, and vice versa. The outcome is recorded in
-//! the activity ring via `jobs::record_in` (succeeded/failed);
-//! domain work is delegated to `stack` / `update` / `backup_ops` /
-//! `configure::save_json`, all `-> Result<String, String>`.
-//!
-//! Every closure/job reloads `App` from disk: a long-running dashboard
-//! must never act on stale in-memory config.
+//! At most ONE mutating job/save at a time (second gets 409 naming it),
+//! paired with the inter-process install lock so CLI/dashboard never race.
+//! Every closure/job reloads `App` from disk: never act on stale config.
 
 use crate::install_lock::{InstallLock, LockError};
 use crate::App;
 use nyams_dashboard::{Config as DashboardConfig, Dashboard};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The Preact SPA, embedded. Same file the dashboard crate serves at `/`.
 const INDEX_HTML: &str = include_str!("../../../ui/dist/index.html");
 
 const JSON: &str = "application/json";
 const HTML: &str = "text/html; charset=utf-8";
 
-/// Serve the dashboard forever (until killed / bind error).
-/// `port` overrides `NYAMS_DASHBOARD_PORT`; bind host is
-/// `NYAMS_DASHBOARD_HOST` from config. Generates and persists the admin
-/// password on first run, printing it exactly once — and only to a
-/// TTY, never into the systemd journal / detached dashboard.log.
+/// Serve forever. Port/bind from config unless overridden. First-run admin
+/// password generated+persisted, printed once and only to a TTY — never
+/// into the systemd journal / detached dashboard.log.
 pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), String> {
     let mut app = app;
     let _ = std::fs::create_dir_all(&app.install_dir);
@@ -71,13 +53,10 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
 
     // Any .env save force-migrates legacy Watchtower off.
     app.cfg.watchtower_enabled = false;
-    // First-run password generation is a mutation and takes the
-    // install lock like every other mutator — but waiting briefly
-    // instead of failing fast: `nyams start` holds the lock while
-    // it spawns/restarts this dashboard, and the dashboard must not
-    // die for arriving during its own parent operation. Only the
-    // generation+save is locked, never serving itself (jobs/saves
-    // lock individually). An existing password needs no lock at all.
+    // First-run password generation takes the install lock, waiting briefly:
+    // `nyams start` holds it while spawning this dashboard, which must not die
+    // for arriving during its own parent operation. Only generation+save is
+    // locked, never serving. Existing password needs no lock.
     let needs_password =
         app.cfg.admin_password.is_empty() || app.cfg.admin_password == "changeme";
     let _password_lock = if needs_password {
@@ -93,10 +72,8 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
         None
     };
     if needs_password {
-        // Another process may have generated and saved a password while
-        // we waited (or since App::load): adopt the on-disk one
-        // instead of overwriting it with a second generated value
-        // nobody was shown.
+        // Adopt a password another process saved while we waited, rather than
+        // overwriting it with a second value nobody was shown.
         if let Ok(on_disk) = nyams_config::Config::load(&app.env_path) {
             if !on_disk.admin_password.is_empty()
                 && on_disk.admin_password != "changeme"
@@ -110,8 +87,12 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
         .ensure_admin_password()
         .map_err(|e| format!("cannot generate admin password: {e}"))?;
     if generated {
-        // Persist before serving: a password that only exists in this
-        // process would silently change on the next start.
+        // Fold legacy ENABLED_SERVICES into canonical keys before saving; an
+        // invalid legacy set is preserved for the user to fix, not silently dropped.
+        if let Err(e) = crate::stack::migrate_legacy_enabled_services(&mut app.cfg) {
+            eprintln!("warning: legacy ENABLED_SERVICES not migrated: {e}");
+        }
+        // Persist before serving, or the password changes on next start.
         app.cfg.save(&app.env_path).map_err(|e| {
             format!(
                 "cannot save the generated admin password to {}: {e}. \
@@ -120,10 +101,8 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
                 app.env_path.display()
             )
         })?;
-        // Print the value ONLY to a real terminal. Under the systemd
-        // unit stdout is the journal and detached mode appends to
-        // dashboard.log — both persistent, so "shown only now" would
-        // be false and the password would sit in a log forever.
+        // Print ONLY to a terminal: journal/dashboard.log are persistent, so
+        // "shown only now" would be false.
         use std::io::IsTerminal;
         if std::io::stdout().is_terminal() {
             println!(
@@ -138,9 +117,7 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
             );
         }
     }
-    // Release before serving: this guard must not live for the
-    // dashboard's lifetime, or every job/save/CLI would be busy
-    // forever after a first-run password generation.
+    // Release before serving, or every job/save/CLI is busy forever.
     drop(_password_lock);
 
     let host = app.cfg.dashboard_host.trim().to_string();
@@ -150,15 +127,9 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
     } else {
         format!("{host}:{port}")
     };
-    // Bind before announcing/opening a browser: busy port is a clear
-    // error, never a silently randomized port — unless the busy port
-    // is our own *current-version* dashboard already answering
-    // /healthz (e.g. bare `nyams` started the stack, which ensured
-    // the dashboard, then tried to serve it in the foreground).
-    // That is success: point the user at the running dashboard
-    // instead of erroring. A stale dashboard (pre-upgrade process
-    // still holding the port) is not success: say so and name the
-    // restart, which `nyams start` performs automatically.
+    // Bind before announcing: busy port is an error, never randomized — unless
+    // it is our current-version dashboard on /healthz (success: point at it).
+    // A stale pre-upgrade dashboard is not success; name the restart.
     let listener = match std::net::TcpListener::bind(&bind) {
         Ok(listener) => listener,
         Err(e) => match crate::autostart::dashboard_probe_host(&host, port) {
@@ -186,6 +157,12 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
                     nyams_cli::VERSION
                 ));
             }
+            crate::autostart::DashboardProbe::WrongBind { reported } => {
+                return Err(format!(
+                    "a nyams dashboard is running bound to {reported}, not {bind}; \
+                     run `nyams start` to restart it on the configured bind"
+                ));
+            }
             crate::autostart::DashboardProbe::NotAnswering => {
                 return Err(format!(
                     "dashboard cannot bind {bind}: {e}. Is another nyams dashboard \
@@ -198,17 +175,15 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
     let ttl_hours = app.cfg.session_ttl_hours();
     let mut cfg = DashboardConfig::new(app.cfg.admin_password.clone());
     cfg.session_ttl = Duration::from_secs(u64::from(if ttl_hours == 0 { 24 } else { ttl_hours }) * 3600);
-    // Non-loopback bind (LAN opt-in): the dashboard's Host allowlist
-    // needs our own authority, or every request would 403.
+    // Non-loopback bind: Host allowlist needs our own authority or all 403.
     if !matches!(host.as_str(), "127.0.0.1" | "::1" | "[::1]" | "localhost") {
         cfg.extra_hosts = vec![format!("{host}:{port}"), host.clone()];
+        cfg.allow_private_host = matches!(host.as_str(), "0.0.0.0" | "::" | "[::]");
     }
     cfg.state_json = Arc::new(|fresh| match App::load() {
         Ok(app) => crate::state::state_json_fresh(&app, fresh),
         Err(e) => {
-            // Never cached (rebuilt per request), stamped like a
-            // fresh state body so the UI's age/cached display works
-            // on this path too.
+            // Never cached; stamped like a fresh body for the UI age display.
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -225,12 +200,8 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
         }
     });
     cfg.api_handler = Arc::new(route);
-    // Live rotation: the dashboard re-reads the password from .env
-    // (throttled poll) and hot-swaps + revokes all sessions on
-    // change, so changing NYAMS_ADMIN_PASSWORD in Settings (or by
-    // hand) kills the old password/sessions immediately instead of
-    // at the next restart. A load failure keeps the current
-    // credential (never lock out / downgrade on a corrupt .env).
+    // Re-read password from .env (throttled) and hot-swap + revoke sessions
+    // on change. Load failure keeps the current credential.
     cfg.password_source = Some(Arc::new(|| {
         App::load().ok().map(|app| app.cfg.admin_password)
     }));
@@ -243,7 +214,7 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
     let url = format!("http://{url_host}:{port}/");
     println!("NYAMS dashboard: {url} (sign in with your admin password)");
     if open_browser {
-        // Detached: never block serving on the browser, never fail for it.
+        // Detached: never block or fail serving on the browser.
         if let Err(e) = std::process::Command::new("xdg-open")
             .arg(&url)
             .stdout(std::process::Stdio::null())
@@ -264,7 +235,7 @@ fn err(status: u16, message: impl Into<String>) -> Reply {
     (status, JSON, json!({"ok": false, "error": message.into()}).to_string())
 }
 
-/// `path` may carry a query string (`/api/logs?service=sonarr`).
+/// `path` may carry a query string.
 fn route(method: &str, path: &str, body: &[u8]) -> Reply {
     let (path, query) = match path.split_once('?') {
         Some((p, q)) => (p, q),
@@ -273,18 +244,15 @@ fn route(method: &str, path: &str, body: &[u8]) -> Reply {
     match (method, path) {
         ("GET" | "HEAD", "/configure") => (200, HTML, INDEX_HTML.to_string()),
         ("POST", "/api/action") => action(body),
-        // Settings form round-trip: GET reads, POST saves; both return
-        // configure's config_json (secrets redacted there, never here).
+        // Secrets redacted in configure, never here.
         ("GET" | "HEAD", "/api/config") => match App::load() {
-            Ok(app) => (200, JSON, crate::configure::config_json(&app)),
+            Ok(app) => (200, JSON, config_json_with_set(&app)),
             Err(e) => err(500, e),
         },
         ("POST", "/api/config") => match App::load() {
-            // Same single-mutator gate as action jobs: a config save
-            // must not interleave with a running start/backup/destroy
-            // (or another save) on the same .env/compose.
+            // Same single-mutator gate as jobs: no interleaving on .env/compose.
             Ok(app) => match try_acquire_job("Save configuration", &app.install_dir) {
-                Ok(_guard) => match crate::configure::save_json(&app, body) {
+                Ok(_guard) => match save_config_with_set(&app, body) {
                     Ok(config) => (200, JSON, config),
                     Err(e) => err(422, e),
                 },
@@ -326,7 +294,7 @@ fn logs(service: &str, tail: Option<&str>) -> Reply {
     }
     match crate::stack::logs(&app, service, false, tail) {
         Ok(text) => {
-            // Cap like the Python dashboard: last 20k chars.
+            // Last 20k chars.
             let text: String = text.chars().skip(text.chars().count().saturating_sub(20_000)).collect();
             (200, JSON, json!({"ok": true, "service": service, "output": text}).to_string())
         }
@@ -334,17 +302,14 @@ fn logs(service: &str, tail: Option<&str>) -> Reply {
     }
 }
 
-/// Service names are short catalog/custom identifiers; anything
-/// longer is not a service, it is .env/log bloat (toggle used to
-/// write arbitrary names into CUSTOM_SERVICES_DISABLED).
+/// Longer names are .env/log bloat, not services (toggle once persisted
+/// arbitrary names into CUSTOM_SERVICES_DISABLED).
 const MAX_SERVICE_NAME_LEN: usize = 64;
 
-/// Built-in catalog names the action/logs APIs accept. Custom
-/// services from `custom-services.yml` are added per-install.
-/// `watchtower` stays listed so its legacy container can be
-/// toggled off / its logs read; it is never started again.
+/// Built-in names accepted; custom services added per-install. `watchtower`
+/// stays so its legacy container can be toggled off/logs read; never started.
 const BUILTIN_SERVICES: &[&str] = &[
-    "jellyfin", "emby", "plex", "silo", "gluetun", "sonarr", "radarr",
+    "jellyfin", "ferrofin", "emby", "plex", "silo", "gluetun", "sonarr", "radarr",
     "lidarr", "prowlarr", "bazarr", "qbittorrent", "sabnzbd",
     "flaresolverr", "seerr", "unpackerr", "recyclarr", "watchtower",
 ];
@@ -353,9 +318,7 @@ fn is_known_service(name: &str, custom: &[String]) -> bool {
     BUILTIN_SERVICES.contains(&name) || custom.iter().any(|c| c == name)
 }
 
-/// Reject a service name that is neither built-in nor a defined
-/// custom service — synchronously, before any job exists (unknown
-/// names used to 202 and fail later, or worse, be persisted).
+/// Reject unknown service synchronously, before any job exists.
 fn require_known_service(app: &App, service: &str) -> Result<(), Reply> {
     if BUILTIN_SERVICES.contains(&service) {
         return Ok(());
@@ -372,19 +335,14 @@ fn require_known_service(app: &App, service: &str) -> Result<(), Reply> {
     }
 }
 
-// ---- single-mutator job gate -------------------------------------
-// One mutating job (action thread or config save) at a time, ever.
-// Unbounded per-action threads let destroy+restore+backup+update
-// interleave on the same install/.env/compose (and multiplied
-// memory: each job spawns compose/reconcile child trees). A second
-// mutator gets 409 naming the running job; the UI can retry.
+// Single-mutator gate: one job/save at a time, ever. Parallel mutators
+// interleaved on install/.env/compose and multiplied child trees.
+// Second gets 409 naming the running job.
 
 static JOB_GATE: Mutex<Option<String>> = Mutex::new(None);
 
-/// RAII gate token: clears the in-process gate and releases the
-/// inter-process install lock on drop, including panic unwind in
-/// the job thread, so a crashed job can never wedge the dashboard
-/// into permanent 409s (or hold the install against the CLI).
+/// RAII token: clears gate + install lock on drop incl. panic unwind, so a
+/// crashed job cannot wedge the dashboard into permanent 409s.
 #[derive(Debug)]
 struct JobGuard {
     _install_lock: InstallLock,
@@ -396,9 +354,7 @@ impl Drop for JobGuard {
     }
 }
 
-/// Why a mutator was refused: a dashboard job/save is running
-/// (named), or the install lock is held/failing (a CLI operation,
-/// or a lock-file problem).
+/// Why a mutator was refused: running job (named) or install lock held/failing.
 #[derive(Debug)]
 enum JobBusy {
     Running(String),
@@ -408,8 +364,7 @@ enum JobBusy {
 fn job_busy_reply(b: JobBusy) -> Reply {
     match b {
         JobBusy::Running(running) => busy(&running),
-        // Busy from the file lock: same 409 contract, message names
-        // the external holder. A lock-file IO failure is a 500.
+        // Lock-busy is the same 409 contract; lock-file IO failure is 500.
         JobBusy::Lock(LockError::Busy(msg)) => (
             409,
             JSON,
@@ -419,12 +374,9 @@ fn job_busy_reply(b: JobBusy) -> Reply {
     }
 }
 
-/// `Ok(guard)` if this caller now owns the mutator slot — both the
-/// in-process gate (dashboard-vs-dashboard) and the install flock
-/// (dashboard-vs-CLI, see `crate::install_lock`), acquired in that
-/// order and held for the whole job/save. The file lock is taken
-/// here, before any thread spawns, so a CLI-held install is a
-/// synchronous 409, not a 202 whose job then fails.
+/// Own the mutator slot: in-process gate then install flock, held for the
+/// whole job/save. Lock taken before spawning, so CLI-held is a synchronous
+/// 409, not a 202 whose job then fails.
 fn try_acquire_job(label: &str, install_dir: &std::path::Path) -> Result<JobGuard, JobBusy> {
     {
         let mut gate = JOB_GATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,11 +412,8 @@ fn busy(running: &str) -> Reply {
     )
 }
 
-/// Strictly-typed action payload. Every field is type-checked:
-/// a present-but-wrong-type field is a 400, never silently `None`.
-/// (The old `.and_then(as_str)` parsing turned
-/// `{"kind":"destroy","service":123,"confirm":"nyams"}` into a
-/// whole-stack destroy, and `enabled:"false"` into a toggle flip.)
+/// Strictly typed payload: wrong-type field is 400, never silently `None`
+/// (that once turned a service destroy into whole-stack, `"false"` into a flip).
 struct ParsedAction {
     kind: String,
     service: Option<String>,
@@ -489,17 +438,18 @@ fn parse_action(body: &[u8]) -> Result<ParsedAction, Reply> {
         Some(_) => return Err(err(400, "\"kind\" must be a string")),
         None => return Err(err(400, "missing \"kind\"")),
     };
-    // Which optional fields each kind accepts. A field that does not
-    // apply to the kind is rejected, not silently ignored
-    // (backup/restore/configure used to swallow `service`).
+    // Fields not applying to the kind are rejected, not silently ignored.
     let (service_ok, enabled_ok, confirm_ok, file_ok, service_required) = match kind.as_str() {
         "start" | "stop" | "restart" | "update" | "destroy" => (true, false, kind == "destroy", false, false),
-        "toggle" | "logs" => (true, kind == "toggle", false, false, true),
+        // toggle/lan flip membership (`enabled` omitted = flip); primary names
+        // the Seerr/Bazarr server (no `enabled`: primary implies enabled).
+        "toggle" | "lan" | "primary" | "logs" => {
+            (true, matches!(kind.as_str(), "toggle" | "lan"), false, false, true)
+        }
         "backup" | "configure" => (false, false, false, false, false),
         "restore" => (false, false, true, true, false),
-        // Pause-process recovery: confirm-only, no service scope —
-        // migrate stops ALL rootless containers, so a service field
-        // must never make it look scoped to one service.
+        // Confirm-only, no service scope: migrate stops ALL rootless containers,
+        // a service field must not make it look scoped.
         "podman-migrate" => (false, false, true, false, false),
         other => return Err(err(400, format!("unknown action kind {other:?}"))),
     };
@@ -554,13 +504,11 @@ fn action(body: &[u8]) -> Reply {
     };
     let target = service.clone().unwrap_or_else(|| "stack".to_string());
 
-    // Synchronous kind first (allowlist checked inside logs()).
     if kind == "logs" {
         return logs(service.as_deref().unwrap_or_default(), None);
     }
-    // Load once up front: unknown service / corrupt config is a
-    // synchronous error, not a 202 whose job fails later. The job
-    // itself reloads App so it never acts on stale config.
+    // Load up front: unknown service/corrupt config is synchronous, not a
+    // 202 failing later. The job reloads App (no stale config).
     let app = match App::load() {
         Ok(app) => app,
         Err(e) => return err(500, e),
@@ -569,12 +517,24 @@ fn action(body: &[u8]) -> Reply {
         if let Err(reply) = require_known_service(&app, s) {
             return reply;
         }
+        // Scope errors are synchronous 400s: only media can be primary, only
+        // LAN-opt-in services have a LAN bind to flip.
+        if kind == "primary" && !MEDIA_SERVICES.contains(&s.as_str()) {
+            return err(400, format!(
+                "{s} cannot be the primary media server; expected one of: {}",
+                MEDIA_SERVICES.join(", ")
+            ));
+        }
+        if kind == "lan" && !crate::stack::LAN_OPT_IN_SERVICES.contains(&s.as_str()) {
+            return err(400, format!(
+                "{s} has no LAN bind to toggle; LAN access applies to: {}",
+                crate::stack::LAN_OPT_IN_SERVICES.join(", ")
+            ));
+        }
     }
     let install_dir = app.install_dir.clone();
-    // Restore: typed confirmation + bare filename only, both checked
-    // before any job exists. The filename is resolved inside
-    // <install>/backups/ by the job; a path here is refused, never
-    // silently basename'd into a different archive than typed.
+    // Typed confirmation + bare filename checked before any job; a path is
+    // refused, never basename'd into a different archive than typed.
     let restore_file = if kind == "restore" {
         if confirm.as_deref() != Some("restore") {
             return err(400, "Type restore to confirm restoring a backup over the current install. Media files are never deleted.");
@@ -600,11 +560,8 @@ fn action(body: &[u8]) -> Reply {
         None
     };
     if kind == "podman-migrate" && confirm.as_deref() != Some(nyams_podman::PAUSE_PROCESS_CONFIRM) {
-        // Explicit typed confirmation, checked before any job
-        // exists: migrate stops every rootless container the user
-        // owns, so a bare click / replayed request must not run it.
-        // The job additionally re-probes the pause-process failure
-        // class before running anything (stack::podman_migrate_recovery).
+        // Typed confirmation before any job: migrate stops every rootless
+        // container, so a bare click/replay must not run it. Job re-probes first.
         return (
             400,
             JSON,
@@ -620,8 +577,7 @@ fn action(body: &[u8]) -> Reply {
         );
     }
     if kind == "destroy" {
-        // Typed confirmation, checked before any job exists: the
-        // service name, or "nyams" for the whole stack.
+        // Confirmation = service name, or "nyams" for the whole stack.
         let expected = service.as_deref().unwrap_or("nyams");
         if confirm.as_deref() != Some(expected) {
             return (
@@ -646,6 +602,8 @@ fn action(body: &[u8]) -> Reply {
         "stop" => format!("Stop {target}"),
         "restart" => format!("Restart {target}"),
         "toggle" => format!("{} {}", if enabled == Some(false) { "Disable" } else { "Enable" }, target),
+        "primary" => format!("Make {target} primary"),
+        "lan" => format!("LAN access {target}"),
         "backup" => "Back up now".to_string(),
         "restore" => format!("Restore {}", restore_file.as_deref().unwrap_or("backup")),
         "update" => format!("Update {target}"),
@@ -655,18 +613,14 @@ fn action(body: &[u8]) -> Reply {
         _ => return err(400, format!("unknown action kind {kind:?}")), // parse-checked
     };
 
-    // Single-mutator gate + install lock BEFORE spawning: a second
-    // action (or a CLI operation) while one runs is 409, never a
-    // parallel thread/process on the same install.
+    // Gate + install lock BEFORE spawning: concurrent mutator/CLI is 409.
     let guard = match try_acquire_job(&label, &install_dir) {
         Ok(guard) => guard,
         Err(b) => return job_busy_reply(b),
     };
 
-    // Background job: bounded-stack thread + activity-ring records.
-    // The dashboard handler thread must never block on podman
-    // (bounded conn pool); the guard moves into the job and clears
-    // the gate on completion or panic.
+    // Bounded-stack job thread; handler never blocks on podman. Guard moves
+    // into the job and clears the gate on completion or panic.
     let job_kind = kind.clone();
     let job_service = service.clone();
     let job_label = label.clone();
@@ -683,19 +637,21 @@ fn action(body: &[u8]) -> Reply {
                     return;
                 }
             };
-            // Record only the outcome: the ring is append-only, a
-            // "running" row would stay "running" forever.
+            // Record outcome only: a "running" row would stay running forever.
             let services: Vec<String> = job_service.iter().cloned().collect();
             let result = match job_kind.as_str() {
                 "start" => crate::stack::start(&app, &services),
                 "stop" => crate::stack::stop(&app, &services),
                 "restart" => crate::stack::restart(&app, &services),
-                // enabled=None means flip the current setting.
+                // `enabled=None` flips current setting.
                 "toggle" => toggle(&app, job_service.as_deref().unwrap_or_default(), enabled),
+                "primary" => {
+                    set_primary(&app, job_service.as_deref().unwrap_or_default())
+                }
+                "lan" => toggle_lan(&app, job_service.as_deref().unwrap_or_default(), enabled),
                 "backup" => crate::backup_ops::backup(&app, None, false, false, None),
-                // Bare filename (validated above) inside <install>/backups/;
-                // yes=true because the typed "restore" confirmation in the
-                // request is the confirmation — there is no terminal here.
+                // Bare filename in `<install>/backups/`; typed "restore" is the
+                // confirmation (no terminal here).
                 "restore" => {
                     let file = app
                         .install_dir
@@ -704,16 +660,14 @@ fn action(body: &[u8]) -> Reply {
                     crate::backup_ops::restore(&app, &file, true)
                 }
                 "update" => crate::update::update(&app, &services),
-                // Apply saved configuration: regenerate + up + reconcile
-                // (stack::start does all three).
+                // Regenerate + up + reconcile via `stack::start`.
                 "configure" => crate::stack::start(&app, &[]),
-                // Confirmed in the request; re-probes the failure
-                // class, migrates, then starts the nyams stack.
+                // Re-probes failure class, migrates, starts the stack.
                 "podman-migrate" => crate::stack::podman_migrate_recovery(&app),
                 "destroy" => destroy(&app, job_service.as_deref()),
                 _ => Err("unknown action".to_string()), // checked above
             };
-            // update::update records its own outcome; don't double-record.
+            // update records its own outcome; do not double-record.
             if job_kind != "update" {
                 match result {
                     Ok(summary) => {
@@ -729,65 +683,619 @@ fn action(body: &[u8]) -> Reply {
             JSON,
             json!({"ok": true, "kind": kind, "service": service, "label": label}).to_string(),
         ),
-        // Spawn failure drops the closure (and guard): gate cleared.
+        // Spawn failure drops closure+guard: gate cleared.
         Err(e) => err(500, format!("could not start job thread: {e}")),
     }
 }
 
-/// Media servers share one selection (`MEDIA_SERVICE`) plus one
-/// enable flag (`MEDIA_SERVER_ENABLED`) that belongs to the
-/// *selected* server only. Toggling must therefore compare service
-/// identity, not just the flag: disabling a non-selected server must
-/// never write the flag (that disabled the running selected server),
-/// and enabling a different server must remove the old one's
-/// container or it zombies on, holding its port, invisible to the
-/// state catalog (which only shows the selected server).
-const MEDIA_SERVICES: [&str; 4] = ["jellyfin", "emby", "plex", "silo"];
+/// Enabled-set + primary: media is a category, not a radio group. ONE
+/// canonical spelling written (`MEDIA_SERVERS_ENABLED` +
+/// `PRIMARY_MEDIA_SERVER` + `*_ENABLED`); `stack::enabled_set` is the single
+/// resolver. Legacy `ENABLED_SERVICES` never written: read-migrated,
+/// stripped on save. `MEDIA_SERVICE` is only the derived rollback mirror.
+/// Toggling one service never touches another's membership/container.
+const MEDIA_SERVICES: &[&str] = crate::stack::MEDIA_SERVERS;
+const SET_SERVICES: &[&str] = crate::stack::BUILTIN_SERVICES;
 
-#[derive(Debug, PartialEq, Eq)]
-enum MediaToggle {
-    /// Select + enable this server, remove every other media
-    /// container, then start it (unless external).
-    Enable,
-    /// This server is selected: clear the enable flag, remove it.
-    DisableSelected,
-    /// Another server is selected: never touch the enable flag or
-    /// the selected server; only remove this server's own
-    /// (zombie) containers, if any.
-    DisableUnselected,
-}
-
-fn media_toggle_plan(
-    service: &str,
-    selected: &str,
-    media_enabled: bool,
-    enabled: Option<bool>,
-) -> MediaToggle {
-    let is_selected = service == selected;
-    // A bare flip enables anything that is not the selected,
-    // enabled server (switching to it), and disables the selected,
-    // enabled one.
-    let want = enabled.unwrap_or(!(is_selected && media_enabled));
-    match (want, is_selected) {
-        (true, _) => MediaToggle::Enable,
-        (false, true) => MediaToggle::DisableSelected,
-        (false, false) => MediaToggle::DisableUnselected,
+/// Idle RAM estimate (MB) for catalog warning only; mirrored in
+/// `ui/app.js` MEDIA_CATALOG — keep in sync.
+fn media_ram_estimate_mb(service: &str) -> u64 {
+    match service {
+        "jellyfin" | "emby" => 700,
+        "ferrofin" => 250,
+        "plex" => 900,
+        "silo" => 400,
+        _ => 0,
     }
 }
 
-fn other_media_services(service: &str) -> Vec<&'static str> {
-    MEDIA_SERVICES
-        .into_iter()
-        .filter(|s| *s != service)
+/// Warn at 3+ media servers or estimates over a quarter of host RAM;
+/// `None` ordinarily — an always-on warning is noise.
+fn media_ram_warning(services: &BTreeSet<String>, host_bytes: Option<u64>) -> Option<String> {
+    let media: Vec<&str> = MEDIA_SERVICES
+        .iter()
+        .copied()
+        .filter(|m| services.contains(*m))
+        .collect();
+    if media.len() < 2 {
+        return None;
+    }
+    let est_mb: u64 = media.iter().map(|m| media_ram_estimate_mb(m)).sum();
+    let over_share = host_bytes
+        .filter(|h| *h > 0)
+        .is_some_and(|h| est_mb * 1024 * 1024 * 4 > h);
+    if media.len() < 3 && !over_share {
+        return None;
+    }
+    let host_note = match host_bytes.filter(|h| *h > 0) {
+        Some(h) => format!(
+            " of {:.1} GB host RAM ({}%)",
+            h as f64 / 1e9,
+            est_mb * 1024 * 1024 * 100 / h
+        ),
+        None => String::new(),
+    };
+    Some(format!(
+        "RAM warning: {} media servers enabled ({}) idle at roughly \
+         {est_mb} MB combined{host_note}, and transcoding spikes well \
+         above idle — on a small host, disable the ones you do not use.",
+        media.len(),
+        media.join(", ")
+    ))
+}
+
+fn host_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = meminfo
+        .lines()
+        .find(|l| l.starts_with("MemTotal:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+/// Canonical catalog order for stable .env/UI rendering.
+fn canonical_set(services: &BTreeSet<String>) -> Vec<String> {
+    SET_SERVICES
+        .iter()
+        .filter(|name| services.contains(**name))
+        .map(|name| name.to_string())
         .collect()
 }
 
-/// Services riding gluetun's network namespace under this config:
-/// qBittorrent always (under `USE_VPN`), Prowlarr/SABnzbd only when
-/// routed. Mirrors compose rendering / `stack::vpn_tenants`, but
-/// keyed on the routing flags alone — a disabled or external
-/// tenant's leftover local container is still stranded in the
-/// netns and must be removed, even though it is not restarted.
+#[derive(Debug, PartialEq, Eq)]
+struct SetPlan {
+    services: BTreeSet<String>,
+    declared_primary: Option<String>,
+    want: bool,
+    changed: bool,
+}
+
+/// Toggle membership: enabling media never disables/de-primaries another;
+/// first enabled becomes declared primary. Disabling the declared primary
+/// re-declares the fallback in the same write (primary must be in-set);
+/// data/mirror kept, re-primarying is one explicit action.
+fn plan_set_toggle(
+    current: &crate::stack::EnabledSet,
+    service: &str,
+    enabled: Option<bool>,
+) -> SetPlan {
+    let want = enabled.unwrap_or(!current.contains(service));
+    let mut services = current.services.clone();
+    if want {
+        services.insert(service.to_string());
+    } else {
+        services.remove(service);
+    }
+    let mut declared_primary = current.declared_primary.clone();
+    if want && MEDIA_SERVICES.contains(&service) && declared_primary.is_none() {
+        declared_primary = Some(service.to_string());
+    }
+    if declared_primary
+        .as_deref()
+        .is_some_and(|declared| !services.contains(declared))
+    {
+        declared_primary = MEDIA_SERVICES
+            .iter()
+            .find(|m| services.contains(**m))
+            .map(|m| m.to_string());
+    }
+    SetPlan {
+        changed: services != current.services
+            || declared_primary != current.declared_primary,
+        services,
+        declared_primary,
+        want,
+    }
+}
+
+/// Declare primary, enabling if needed (Seerr/Bazarr follow a running server).
+fn plan_primary(current: &crate::stack::EnabledSet, service: &str) -> SetPlan {
+    let mut services = current.services.clone();
+    services.insert(service.to_string());
+    SetPlan {
+        changed: services != current.services
+            || current.declared_primary.as_deref() != Some(service),
+        services,
+        declared_primary: Some(service.to_string()),
+        want: true,
+    }
+}
+
+/// Effective primary: declared if enabled, else legacy if enabled, else
+/// first enabled media server in canonical order.
+fn effective_primary(
+    services: &BTreeSet<String>,
+    declared_primary: Option<&str>,
+    legacy_selection: &str,
+) -> Option<String> {
+    if let Some(declared) = declared_primary {
+        if services.contains(declared) {
+            return Some(declared.to_string());
+        }
+    }
+    if services.contains(legacy_selection) {
+        return Some(legacy_selection.to_string());
+    }
+    MEDIA_SERVICES
+        .iter()
+        .find(|m| services.contains(**m))
+        .map(|m| m.to_string())
+}
+
+/// Canonical patch, the only spelling written: media set (`none` if empty)
+/// and effective primary (`none` if empty) + non-media booleans.
+/// `MEDIA_SERVER_ENABLED`/`MEDIA_SERVICE` are derived mirrors, not a second set.
+fn canonical_set_patch(
+    services: &BTreeSet<String>,
+    declared_primary: Option<&str>,
+    legacy_selection: &str,
+) -> Value {
+    let mut patch = serde_json::Map::new();
+    let effective = effective_primary(services, declared_primary, legacy_selection);
+    let media_service = effective
+        .clone()
+        .or_else(|| declared_primary.map(str::to_string))
+        .unwrap_or_else(|| legacy_selection.to_string());
+    patch.insert("MEDIA_SERVICE".into(), json!(media_service));
+    patch.insert(
+        "MEDIA_SERVER_ENABLED".into(),
+        json!(MEDIA_SERVICES.iter().any(|m| services.contains(*m))),
+    );
+    let media: Vec<&str> = MEDIA_SERVICES
+        .iter()
+        .copied()
+        .filter(|m| services.contains(*m))
+        .collect();
+    patch.insert(
+        "MEDIA_SERVERS_ENABLED".into(),
+        json!(if media.is_empty() {
+            "none".to_string()
+        } else {
+            media.join(",")
+        }),
+    );
+    patch.insert(
+        "PRIMARY_MEDIA_SERVER".into(),
+        json!(effective.unwrap_or_else(|| "none".to_string())),
+    );
+    for service in SET_SERVICES.iter().filter(|s| !MEDIA_SERVICES.contains(s)) {
+        patch.insert(
+            format!("{}_ENABLED", service.to_ascii_uppercase()),
+            json!(services.contains(*service)),
+        );
+    }
+    Value::Object(patch)
+}
+
+/// Legacy key folded in memory so a save cannot write it back.
+fn app_migrated(app: &App) -> Result<App, String> {
+    let mut cfg = app.cfg.clone();
+    crate::stack::migrate_legacy_enabled_services(&mut cfg)?;
+    Ok(App {
+        cfg,
+        install_dir: app.install_dir.clone(),
+        env_path: app.env_path.clone(),
+        podman: app.podman.clone(),
+    })
+}
+
+/// Planned set in canonical fields, legacy stripped — even an invalid
+/// legacy set is healed by an explicit toggle/primary/save.
+fn app_with_plan(app: &App, plan: &SetPlan) -> Result<App, String> {
+    for service in &plan.services {
+        if !SET_SERVICES.contains(&service.as_str()) {
+            return Err(format!(
+                "enabled set entry {service:?} is not a known built-in service"
+            ));
+        }
+    }
+    let mut cfg = app.cfg.clone();
+    cfg.unknown
+        .retain(|(key, _, _)| key != "ENABLED_SERVICES" && key != "PRIMARY_MEDIA_SERVER");
+    let media: Vec<nyams_config::MediaServer> = MEDIA_SERVICES
+        .iter()
+        .filter(|m| plan.services.contains(**m))
+        .filter_map(|m| nyams_config::MediaServer::from_name(m))
+        .collect();
+    let primary = effective_primary(
+        &plan.services,
+        plan.declared_primary.as_deref(),
+        &app.cfg.media_service,
+    )
+    .and_then(|name| nyams_config::MediaServer::from_name(&name));
+    cfg.set_media_servers(media, primary)?;
+    cfg.media_server_enabled = MEDIA_SERVICES.iter().any(|m| plan.services.contains(*m));
+    for (name, field) in [
+        ("sonarr", &mut cfg.sonarr_enabled),
+        ("radarr", &mut cfg.radarr_enabled),
+        ("lidarr", &mut cfg.lidarr_enabled),
+        ("bazarr", &mut cfg.bazarr_enabled),
+        ("prowlarr", &mut cfg.prowlarr_enabled),
+        ("qbittorrent", &mut cfg.qbittorrent_enabled),
+        ("sabnzbd", &mut cfg.sabnzbd_enabled),
+        ("flaresolverr", &mut cfg.flaresolverr_enabled),
+        ("seerr", &mut cfg.seerr_enabled),
+        ("unpackerr", &mut cfg.unpackerr_enabled),
+        ("recyclarr", &mut cfg.recyclarr_enabled),
+    ] {
+        *field = plan.services.contains(name);
+    }
+    Ok(App {
+        cfg,
+        install_dir: app.install_dir.clone(),
+        env_path: app.env_path.clone(),
+        podman: app.podman.clone(),
+    })
+}
+
+/// Persist via `configure::save_json` with canonical patch spliced in;
+/// plan re-resolved first so an invalid set writes nothing.
+fn save_set(app: &App, plan: &SetPlan) -> Result<String, String> {
+    let next = app_with_plan(app, plan)?;
+    let resolved = crate::stack::enabled_set(&next.cfg)?;
+    if resolved.services != plan.services {
+        return Err(format!(
+            "planned enabled set {:?} did not resolve as planned ({:?}); nothing was saved",
+            canonical_set(&plan.services),
+            canonical_set(&resolved.services)
+        ));
+    }
+    let patch = canonical_set_patch(
+        &plan.services,
+        plan.declared_primary.as_deref(),
+        &app.cfg.media_service,
+    );
+    crate::configure::save_json(&next, patch.to_string().as_bytes())
+}
+
+/// External services run nothing locally; for media only the external
+/// primary is external, secondaries run locally.
+fn service_runs_locally(app: &App, service: &str) -> bool {
+    if MEDIA_SERVICES.contains(&service) {
+        return match crate::stack::enabled_set(&app.cfg) {
+            Ok(set) => set.local_media_servers(&app.cfg).contains(&service),
+            Err(_) => false,
+        };
+    }
+    let config: Value =
+        serde_json::from_str(&crate::configure::config_json(app)).unwrap_or(Value::Null);
+    config
+        .get(format!("{}_MODE", service.to_ascii_uppercase()).as_str())
+        .and_then(Value::as_str)
+        != Some("external")
+}
+
+/// Invalid set reported in-band (`_enabled_set_error`), never a 500
+/// blanking the settings form.
+fn inject_set(value: &mut Value, app: &App) {
+    match crate::stack::enabled_set(&app.cfg) {
+        Ok(set) => {
+            let media = set.media_servers();
+            value["MEDIA_SERVERS_ENABLED"] = json!(if media.is_empty() {
+                "none".to_string()
+            } else {
+                media.join(",")
+            });
+            value["PRIMARY_MEDIA_SERVER"] =
+                json!(set.declared_primary.clone().unwrap_or_default());
+            value["_primary_media_server"] = json!(set.primary_media);
+            value["_legacy_enabled_services_present"] =
+                json!(set.legacy_enabled_services_present);
+            value["_enabled_set_warnings"] = json!(set.warnings);
+        }
+        Err(e) => {
+            value["MEDIA_SERVERS_ENABLED"] = json!("");
+            value["PRIMARY_MEDIA_SERVER"] = json!("");
+            value["_primary_media_server"] = Value::Null;
+            value["_legacy_enabled_services_present"] = json!(true);
+            value["_enabled_set_error"] = json!(e);
+        }
+    }
+    // Legacy spelling never emitted, even if configure still names it.
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("ENABLED_SERVICES");
+    }
+}
+
+fn config_json_with_set(app: &App) -> String {
+    let raw = crate::configure::config_json(app);
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+        return raw;
+    };
+    if value.get("error").is_some() {
+        return raw;
+    }
+    inject_set(&mut value, app);
+    value.to_string()
+}
+
+/// Parsed set change: exactly one spelling — canonical `media` (media only)
+/// or legacy `full` (read-migrated, never written). `primary`: `None` keep,
+/// `Some(None)` clear, `Some(Some(name))` declare.
+#[derive(Debug, PartialEq, Eq)]
+struct SetChange {
+    media: Option<BTreeSet<String>>,
+    full: Option<BTreeSet<String>>,
+    primary: Option<Option<String>>,
+}
+
+/// Split submission into configure body + optional set change. Read-only
+/// underscore fields stripped; unknown names error (never silently dropped
+/// into a smaller set); disagreeing spellings error, never dual-write.
+fn split_config_submission(
+    body: &[u8],
+) -> Result<(Value, Option<SetChange>), String> {
+    let mut value: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err("expected a JSON object of KEY: value settings".into());
+    };
+    for key in [
+        "_primary_media_server",
+        "_enabled_services_explicit",
+        "_legacy_enabled_services_present",
+        "_enabled_set_warnings",
+        "_enabled_set_error",
+    ] {
+        obj.remove(key);
+    }
+    let media_raw = obj.remove("MEDIA_SERVERS_ENABLED");
+    let legacy_raw = obj.remove("ENABLED_SERVICES");
+    let primary_raw = obj.remove("PRIMARY_MEDIA_SERVER");
+    if media_raw.is_none() && legacy_raw.is_none() && primary_raw.is_none() {
+        return Ok((value, None));
+    }
+    let media = match &media_raw {
+        None => None,
+        Some(raw) => {
+            let Some(raw) = raw.as_str() else {
+                return Err(
+                    "MEDIA_SERVERS_ENABLED must be a comma-separated string".into(),
+                );
+            };
+            let mut set = BTreeSet::new();
+            for entry in raw.split(',') {
+                let name = entry.trim().to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                if name == "none" {
+                    if raw.split(',').filter(|e| !e.trim().is_empty()).count() > 1 {
+                        return Err(
+                            "MEDIA_SERVERS_ENABLED=none (no media servers) \
+                             cannot be combined with service names"
+                                .into(),
+                        );
+                    }
+                    continue;
+                }
+                if !MEDIA_SERVICES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "MEDIA_SERVERS_ENABLED entry {entry:?} is not a media \
+                         server; allowed: {} (non-media services use their \
+                         *_ENABLED booleans)",
+                        MEDIA_SERVICES.join(", ")
+                    ));
+                }
+                set.insert(name);
+            }
+            Some(set)
+        }
+    };
+    let full = match &legacy_raw {
+        None => None,
+        Some(raw) => {
+            let Some(raw) = raw.as_str() else {
+                return Err("ENABLED_SERVICES must be a comma-separated string".into());
+            };
+            Some(crate::stack::parse_legacy_enabled_services(raw).map_err(|e| {
+                format!("{e} (legacy key: send MEDIA_SERVERS_ENABLED instead)")
+            })?)
+        }
+    };
+    if let (Some(media), Some(full)) = (&media, &full) {
+        let legacy_media: BTreeSet<String> = full
+            .iter()
+            .filter(|name| MEDIA_SERVICES.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        if &legacy_media != media {
+            return Err(
+                "conflicting enabled sets: ENABLED_SERVICES (legacy) and \
+                 MEDIA_SERVERS_ENABLED disagree on the media servers; \
+                 send only MEDIA_SERVERS_ENABLED (the canonical key)"
+                    .into(),
+            );
+        }
+    }
+    let primary = match &primary_raw {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) if raw.trim().is_empty() || raw.trim() == "none" => {
+            Some(None)
+        }
+        Some(Value::String(raw)) => {
+            let name = raw.trim().to_ascii_lowercase();
+            if !MEDIA_SERVICES.contains(&name.as_str()) {
+                return Err(format!(
+                    "PRIMARY_MEDIA_SERVER={raw:?} is not a media server; \
+                     expected one of: {}",
+                    MEDIA_SERVICES.join(", ")
+                ));
+            }
+            Some(Some(name))
+        }
+        Some(_) => return Err("PRIMARY_MEDIA_SERVER must be a string".into()),
+    };
+    Ok((value, Some(SetChange { media, full, primary })))
+}
+
+/// Apply set change + form in one `save_json` call: .env written once,
+/// canonical spelling only.
+fn save_config_with_set(app: &App, body: &[u8]) -> Result<String, String> {
+    let (mut form, set_change) = split_config_submission(body)?;
+    let Some(change) = set_change else {
+        // Still migrate legacy in memory so this save cannot write it back.
+        let migrated = app_migrated(app)?;
+        let saved = crate::configure::save_json(&migrated, form.to_string().as_bytes())?;
+        return Ok(inject_set_into_saved(app, saved));
+    };
+    let current = crate::stack::enabled_set(&app.cfg)?;
+    let mut services = if let Some(full) = &change.full {
+        full.clone()
+    } else if let Some(media) = &change.media {
+        // Canonical media set leaves non-media membership untouched.
+        let mut services: BTreeSet<String> = current
+            .services
+            .iter()
+            .filter(|name| !MEDIA_SERVICES.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        services.extend(media.iter().cloned());
+        services
+    } else {
+        current.services.clone()
+    };
+    // Explicit *_ENABLED booleans adjust non-media membership instead of
+    // being overwritten by the set patch.
+    if let Some(form_obj) = form.as_object() {
+        for service in SET_SERVICES.iter().filter(|s| !MEDIA_SERVICES.contains(s)) {
+            let key = format!("{}_ENABLED", service.to_ascii_uppercase());
+            match form_obj.get(&key) {
+                None => {}
+                Some(Value::Bool(on)) => {
+                    if *on {
+                        services.insert(service.to_string());
+                    } else {
+                        services.remove(*service);
+                    }
+                }
+                Some(_) => return Err(format!("{key} must be a boolean")),
+            }
+        }
+    }
+    let declared_primary = match &change.primary {
+        None => current.declared_primary.clone(),
+        Some(primary) => primary.clone(),
+    };
+    // Naming a primary enables it; a primary left outside the set
+    // re-declares the fallback.
+    if let Some(primary) = &declared_primary {
+        services.insert(primary.clone());
+    }
+    let declared_primary = declared_primary.filter(|p| services.contains(p)).or_else(|| {
+        MEDIA_SERVICES
+            .iter()
+            .find(|m| services.contains(**m))
+            .map(|m| m.to_string())
+    });
+    let plan = SetPlan {
+        changed: true,
+        services,
+        declared_primary,
+        want: true,
+    };
+    let next = app_with_plan(app, &plan)?;
+    crate::stack::enabled_set(&next.cfg)?;
+    // Canonical patch wins over stale MEDIA_SERVICE; explicit dormant
+    // toggle MEDIA_SERVER_ENABLED is respected, not overwritten.
+    let form_has_dormant_toggle = form
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("MEDIA_SERVER_ENABLED"));
+    if let (Some(form_obj), Value::Object(patch)) = (
+        form.as_object_mut(),
+        canonical_set_patch(
+            &plan.services,
+            plan.declared_primary.as_deref(),
+            &app.cfg.media_service,
+        ),
+    ) {
+        for (key, value) in patch {
+            if key == "MEDIA_SERVER_ENABLED" && form_has_dormant_toggle {
+                continue;
+            }
+            form_obj.insert(key, value);
+        }
+    }
+    let saved = crate::configure::save_json(&next, form.to_string().as_bytes())?;
+    Ok(inject_set_into_saved(app, saved))
+}
+
+/// Re-inject set fields from disk, so response shows what persisted.
+fn inject_set_into_saved(app: &App, saved: String) -> String {
+    let Ok(fresh) = App::load() else {
+        return saved;
+    };
+    if fresh.install_dir != app.install_dir {
+        return saved;
+    }
+    let mut value: Value = match serde_json::from_str(&saved) {
+        Ok(v) => v,
+        Err(_) => return saved,
+    };
+    inject_set(&mut value, &fresh);
+    value.to_string()
+}
+
+/// LAN flip from current `LAN_SERVICES` (empty = media/Seerr defaults).
+/// Test-only; live path resolves effective set first.
+#[cfg(test)]
+fn plan_lan_toggle(
+    raw: &str,
+    service: &str,
+    enabled: Option<bool>,
+) -> Result<(BTreeSet<String>, bool), String> {
+    plan_lan_toggle_from(crate::stack::parse_lan_services(raw)?, service, enabled)
+}
+
+/// From an already-effective LAN set, so flipping one service never
+/// materializes opt-ins for disabled media/Seerr.
+fn plan_lan_toggle_from(
+    mut lan: BTreeSet<String>,
+    service: &str,
+    enabled: Option<bool>,
+) -> Result<(BTreeSet<String>, bool), String> {
+    if !crate::stack::LAN_OPT_IN_SERVICES.contains(&service) {
+        return Err(format!(
+            "{service} has no LAN bind to toggle; LAN access applies to: {}",
+            crate::stack::LAN_OPT_IN_SERVICES.join(", ")
+        ));
+    }
+    let want = enabled.unwrap_or(!lan.contains(service));
+    if want {
+        lan.insert(service.to_string());
+    } else {
+        lan.remove(service);
+    }
+    Ok((lan, want))
+}
+
+/// Gluetun netns tenants: qBittorrent always under USE_VPN, Prowlarr/
+/// SABnzbd only when routed. Keyed on routing flags alone — a disabled/
+/// external tenant's leftover container is still stranded and must go.
 fn vpn_tenants(config: &Value) -> Vec<&'static str> {
     let mut tenants = vec!["qbittorrent"];
     if config["USE_PROWLARR_VPN"].as_bool() == Some(true) {
@@ -799,9 +1307,7 @@ fn vpn_tenants(config: &Value) -> Vec<&'static str> {
     tenants
 }
 
-/// Tenants to bring back (direct, no VPN) after gluetun is
-/// disabled: enabled and local. Disabled/external tenants are
-/// removed but not restarted.
+/// Tenants to restart direct after gluetun off: enabled + local only.
 fn tenant_restarts(config: &Value, tenants: &[&str]) -> Vec<String> {
     tenants
         .iter()
@@ -820,19 +1326,15 @@ fn tenant_restarts(config: &Value, tenants: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Removal order when disabling gluetun: tenants first, gluetun
-/// last. Removing gluetun first strands its tenants in the dead
-/// network namespace (still "running", downloads broken/unrouted).
+/// Tenants first, gluetun last: removing gluetun first strands tenants
+/// in the dead netns ("running", downloads unrouted).
 fn gluetun_disable_order<'a>(tenants: &[&'a str]) -> Vec<&'a str> {
     tenants.iter().copied().chain(["gluetun"]).collect()
 }
 
-/// Stop + remove every nyams-managed container for `service`
-/// (label-verified, by ID — works whether or not the regenerated
-/// compose still contains the service, and clears duplicates).
-/// Already-gone is success (0 removed); any list/remove failure is
-/// an `Err`, never discarded: a disable that leaves the container
-/// running must not report success.
+/// Stop+remove every managed container for `service` (label-verified, by
+/// ID, clears duplicates). Already-gone is success; failures are Err —
+/// a disable leaving it running must not report success.
 fn remove_service_containers(app: &App, service: &str) -> Result<usize, String> {
     let containers = app
         .podman
@@ -869,29 +1371,36 @@ fn remove_services(app: &App, services: &[&str]) -> Result<usize, String> {
     Ok(removed)
 }
 
-/// Enable/disable one service: flip its `*_ENABLED` setting through
-/// `configure::save_json` (validates + regenerates compose), then
-/// start it or stop/remove its container. Wiring reconcile rides
-/// along with `stack::start`.
-///
-/// Dependents are never stranded: disabling gluetun removes its
-/// netns tenants first and recreates the enabled local ones
-/// without VPN; switching media server removes the old media
-/// container before starting the new one; disabling a
-/// non-selected media server touches neither the selected server
-/// nor its enable flag. Repeating a gluetun/media/disable toggle
-/// that is already in the requested config state still heals
-/// containers (removes zombies, recreates stranded tenants), so a
-/// retry after a partial failure converges instead of reporting a
-/// false "already done".
+/// Flip canonical membership, then start or stop/remove only its own
+/// container; reconcile rides with `stack::start`. Dependents never
+/// stranded (gluetun tenants removed first, enabled local ones recreated
+/// without VPN). Media toggles independently; disabling primary keeps
+/// data/choice, Seerr/Bazarr fall back. Repeating the current state
+/// still heals (zombies/stranded tenants), so retries converge.
 fn toggle(app: &App, service: &str, enabled: Option<bool>) -> Result<String, String> {
     if service == "watchtower" {
-        // Removed, not toggleable: saving forces WATCHTOWER_ENABLED=
-        // false, regenerates compose without it, and removes the
-        // legacy container. Never `stack::start` it (it is no longer
-        // in compose, so that would only error).
+        // Watchtower removed, not toggleable: force off, regenerate without it,
+        // remove legacy container; never `stack::start` it. Strip it from a
+        // hand-written ENABLED_SERVICES (invalid, would brick set resolution).
+        let mut healed = App {
+            cfg: app.cfg.clone(),
+            install_dir: app.install_dir.clone(),
+            env_path: app.env_path.clone(),
+            podman: app.podman.clone(),
+        };
+        for (key, value, _) in &mut healed.cfg.unknown {
+            if key == "ENABLED_SERVICES" {
+                *value = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.eq_ignore_ascii_case("watchtower"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+        }
+        crate::stack::migrate_legacy_enabled_services(&mut healed.cfg)?;
         let saved = crate::configure::save_json(
-            app,
+            &healed,
             json!({"WATCHTOWER_ENABLED": false}).to_string().as_bytes(),
         )?;
         let note = serde_json::from_str::<Value>(&saved)
@@ -911,23 +1420,13 @@ fn toggle(app: &App, service: &str, enabled: Option<bool>) -> Result<String, Str
         return Err(format!("cannot read current configuration: {error}"));
     }
     match service {
-        "jellyfin" | "emby" | "plex" | "silo" => toggle_media(app, service, &config, enabled),
         "gluetun" => toggle_gluetun(app, &config, enabled),
-        "sonarr" | "radarr" | "lidarr" | "prowlarr" | "bazarr" | "qbittorrent" | "sabnzbd"
-        | "flaresolverr" | "seerr" | "unpackerr" | "recyclarr" => {
-            // Keys are <SERVICE>_ENABLED; leak-free lookup via config_json.
-            let key = format!("{}_ENABLED", service.to_ascii_uppercase());
-            let current = config.get(key.as_str()).and_then(Value::as_bool).ok_or_else(|| {
-                format!("{service} has no enable setting in the current configuration")
-            })?;
-            let external = config
-                .get(format!("{}_MODE", service.to_ascii_uppercase()).as_str())
-                .and_then(Value::as_str)
-                == Some("external");
-            toggle_with_key(app, service, &key, current, enabled, external)
+        builtin if SET_SERVICES.contains(&builtin) => {
+            let current = crate::stack::enabled_set(&app.cfg)?;
+            let plan = plan_set_toggle(&current, builtin, enabled);
+            apply_set_plan(app, builtin, &plan)
         }
         custom => {
-            // Custom service: CUSTOM_SERVICES_DISABLED is the switch.
             let disabled: Vec<String> = config["CUSTOM_SERVICES_DISABLED"]
                 .as_str()
                 .unwrap_or_default()
@@ -946,87 +1445,147 @@ fn toggle(app: &App, service: &str, enabled: Option<bool>) -> Result<String, Str
                 }
                 next.sort();
                 let body = json!({"CUSTOM_SERVICES_DISABLED": next.join(",")}).to_string();
-                crate::configure::save_json(app, body.as_bytes())?;
+                crate::configure::save_json(&app_migrated(app)?, body.as_bytes())?;
             }
             finish_toggle(custom, want, false)
         }
     }
 }
 
-fn toggle_media(
-    app: &App,
-    service: &str,
-    config: &Value,
-    enabled: Option<bool>,
-) -> Result<String, String> {
-    let selected = config["MEDIA_SERVICE"].as_str().unwrap_or("jellyfin");
-    let media_enabled = config["MEDIA_SERVER_ENABLED"].as_bool().unwrap_or(true);
-    let external = config["MEDIA_SERVER_MODE"].as_str() == Some("external");
-    match media_toggle_plan(service, selected, media_enabled, enabled) {
-        MediaToggle::Enable => {
-            if !(selected == service && media_enabled) {
-                // Enabling a media server selects it as MEDIA_SERVICE.
-                let patch = json!({"MEDIA_SERVER_ENABLED": true, "MEDIA_SERVICE": service});
-                crate::configure::save_json(app, patch.to_string().as_bytes())?;
+/// Persist, reload, start (enabled+local) or remove only its container.
+/// Other services are never removed/restarted/de-primaried by one toggle.
+fn apply_set_plan(app: &App, service: &str, plan: &SetPlan) -> Result<String, String> {
+    // Save even if unchanged: materializes canonical keys on legacy installs
+    // and regenerates compose from healed config on retry.
+    save_set(app, plan)?;
+    let app = App::load()?;
+    let set = crate::stack::enabled_set(&app.cfg)?;
+    let primary_note = if MEDIA_SERVICES.contains(&service) {
+        match (&set.primary_media, plan.want) {
+            (Some(primary), true) if primary == service => {
+                format!(" {service} is the primary media server (Seerr/Bazarr follow it).")
             }
-            // Reload: save_json wrote a new .env; act on the new config.
-            let app = App::load()?;
-            // Remove the previous media container(s) BEFORE starting:
-            // jellyfin/emby share port 8096, and any leftover zombie
-            // holds its port invisibly. Failure aborts the start —
-            // config already switched, retrying the toggle heals.
-            let removed = remove_services(&app, &other_media_services(service)).map_err(|e| {
-                format!(
-                    "{service} is now the selected media server, but the previous media \
-                     container could not be removed, so {service} was not started (the old \
-                     container may still hold its port): {e}; toggle {service} on again to retry"
-                )
-            })?;
-            let removed_note = if removed > 0 {
-                format!("Removed {removed} previous media container(s). ")
+            (Some(primary), true) => {
+                format!(" {primary} stays primary (Seerr/Bazarr follow it).")
+            }
+            (Some(primary), false) => format!(
+                " {primary} is now primary (Seerr/Bazarr follow it); {service} \
+                 keeps its data and can be re-enabled alongside it."
+            ),
+            (None, false) => {
+                " No media server is enabled; Seerr/Bazarr have nothing to follow.".into()
+            }
+            (None, true) => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let ram_note = if plan.want {
+        media_ram_warning(&plan.services, host_memory_bytes())
+            .map(|w| format!(" {w}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if plan.want && service_runs_locally(&app, service) {
+        let output = crate::stack::start(&app, &[service.to_string()]).map_err(|e| {
+            format!(
+                "{service} is enabled in config, but starting it failed: {e}; \
+                 toggle {service} on again to retry"
+            )
+        })?;
+        return Ok(format!("{output}{primary_note}{ram_note}"));
+    }
+    let removed = remove_service_containers(&app, service).map_err(|e| {
+        format!(
+            "{service} is {} in config, but its container could not be removed \
+             and may still be running: {e}; toggle {service} again to retry",
+            if plan.want { "enabled (external)" } else { "disabled" }
+        )
+    })?;
+    if plan.want {
+        Ok(format!(
+            "{service} enabled (external; no local container to start); \
+             removed {removed} local container(s).{primary_note}{ram_note}"
+        ))
+    } else {
+        Ok(format!(
+            "{service} disabled; removed {removed} container(s).{primary_note}"
+        ))
+    }
+}
+
+/// Declare primary (enabling if needed) and heal it for Seerr/Bazarr
+/// rewiring; other media keep running as secondaries.
+fn set_primary(app: &App, service: &str) -> Result<String, String> {
+    if !MEDIA_SERVICES.contains(&service) {
+        return Err(format!(
+            "{service} cannot be the primary media server; expected one of: {}",
+            MEDIA_SERVICES.join(", ")
+        ));
+    }
+    let current = crate::stack::enabled_set(&app.cfg)?;
+    let plan = plan_primary(&current, service);
+    apply_set_plan(app, service, &plan)
+}
+
+/// Flip LAN bind, recreate if enabled+local; disabled/external just
+/// records the choice. LAN admin UIs get the plaintext warning here.
+fn toggle_lan(app: &App, service: &str, enabled: Option<bool>) -> Result<String, String> {
+    let current_set = crate::stack::enabled_set(&app.cfg)?;
+    let effective = crate::stack::effective_lan_services(&app.cfg, &current_set)?;
+    let (lan, want) = plan_lan_toggle_from(effective, service, enabled)?;
+    let value = if lan.is_empty() {
+        "none".to_string()
+    } else {
+        crate::stack::LAN_OPT_IN_SERVICES
+            .iter()
+            .filter(|name| lan.contains(**name))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    crate::configure::save_json(
+        &app_migrated(app)?,
+        json!({ "LAN_SERVICES": value }).to_string().as_bytes(),
+    )?;
+    let admin_note = if want && crate::stack::LAN_ADMIN_SERVICES.contains(&service) {
+        format!(
+            " Warning: {service} is an admin UI now reachable on the LAN over \
+             plaintext HTTP; anyone on the network can reach its login page."
+        )
+    } else {
+        String::new()
+    };
+    let app = App::load()?;
+    let set = crate::stack::enabled_set(&app.cfg)?;
+    if set.contains(service) && service_runs_locally(&app, service) {
+        let output = crate::stack::start(&app, &[service.to_string()]).map_err(|e| {
+            format!(
+                "{service} LAN access is {} in config, but recreating it on the \
+                 new bind failed: {e}; toggle LAN again to retry",
+                if want { "on" } else { "off" }
+            )
+        })?;
+        Ok(format!(
+            "{service} is now {}.\n{output}{admin_note}",
+            if want {
+                "reachable on the LAN (plaintext HTTP)"
             } else {
-                String::new()
-            };
-            if external {
-                return Ok(format!(
-                    "{removed_note}{service} selected as the external media server; \
-                     no local container to start"
-                ));
+                "loopback-only"
             }
-            let output = crate::stack::start(&app, &[service.to_string()])
-                .map_err(|e| format!("{removed_note}starting {service} failed: {e}"))?;
-            Ok(format!("{removed_note}{output}"))
-        }
-        MediaToggle::DisableSelected => {
-            if media_enabled {
-                let patch = json!({"MEDIA_SERVER_ENABLED": false});
-                crate::configure::save_json(app, patch.to_string().as_bytes())?;
+        ))
+    } else {
+        Ok(format!(
+            "{service} LAN access {} saved; it applies when {service} next \
+             starts (currently {}).{admin_note}",
+            if want { "on" } else { "off" },
+            if set.contains(service) {
+                "external"
+            } else {
+                "disabled"
             }
-            let app = App::load()?;
-            let removed = remove_service_containers(&app, service).map_err(|e| {
-                format!(
-                    "{service} is disabled in config, but its container could not be \
-                     removed and may still be running: {e}; toggle {service} off again to retry"
-                )
-            })?;
-            Ok(format!("{service} disabled; removed {removed} container(s)"))
-        }
-        MediaToggle::DisableUnselected => {
-            // Never save MEDIA_SERVER_ENABLED here: the flag belongs
-            // to `selected`, and writing it disabled the running
-            // selected server. Only this service's own zombie
-            // containers are removed.
-            let removed = remove_service_containers(app, service).map_err(|e| {
-                format!(
-                    "{service} is not the selected media server ({selected} is) and was \
-                     left untouched in config, but its container could not be removed: {e}"
-                )
-            })?;
-            Ok(format!(
-                "{service} is not the selected media server ({selected} is), so {selected} \
-                 was left untouched; removed {removed} {service} container(s)"
-            ))
-        }
+        ))
     }
 }
 
@@ -1040,13 +1599,11 @@ fn toggle_gluetun(
     if want {
         if !current {
             let patch = json!({"USE_VPN": true});
-            crate::configure::save_json(app, patch.to_string().as_bytes())?;
+            crate::configure::save_json(&app_migrated(app)?, patch.to_string().as_bytes())?;
         }
         let app = App::load()?;
-        // Naming gluetun makes stack::start expand to its netns
-        // tenants and force-recreate them into the new namespace.
-        // Runs even when already on, so a retry after a partial
-        // failure cannot leave tenants running unrouted.
+        // Naming gluetun expands to netns tenants, force-recreated into the new
+        // namespace. Runs even when already on, healing unrouted tenants.
         let output = crate::stack::start(&app, &["gluetun".to_string()]).map_err(|e| {
             format!(
                 "VPN is on in config, but starting gluetun and recreating its tenants \
@@ -1055,16 +1612,13 @@ fn toggle_gluetun(
         })?;
         return Ok(format!("VPN enabled.\n{output}"));
     }
-    // Disable: expand to dependents. Tenants are removed first and
-    // gluetun last (see gluetun_disable_order); enabled local
-    // tenants are then recreated without VPN. Runs even when
-    // already off, healing tenants stranded by an earlier partial
-    // disable instead of claiming "already disabled".
+    // Tenants first, gluetun last; enabled local tenants recreated without
+    // VPN. Runs even when already off, healing stranded tenants.
     let tenants = vpn_tenants(config);
     let restarts = tenant_restarts(config, &tenants);
     if current {
         let patch = json!({"USE_VPN": false});
-        crate::configure::save_json(app, patch.to_string().as_bytes())?;
+        crate::configure::save_json(&app_migrated(app)?, patch.to_string().as_bytes())?;
     }
     let app = App::load()?;
     let order = gluetun_disable_order(&tenants);
@@ -1103,37 +1657,13 @@ fn toggle_gluetun(
     ))
 }
 
-fn toggle_with_key(
-    app: &App,
-    service: &str,
-    key: &str,
-    current: bool,
-    enabled: Option<bool>,
-    external: bool,
-) -> Result<String, String> {
-    let want = enabled.unwrap_or(!current);
-    if want == current && want && !external {
-        return Ok(format!("{service} is already enabled"));
-    }
-    if want != current {
-        let mut patch = serde_json::Map::new();
-        patch.insert(key.to_string(), json!(want));
-        crate::configure::save_json(app, Value::Object(patch).to_string().as_bytes())?;
-    }
-    // Already-disabled still goes through finish_toggle: removing a
-    // leftover container is the heal, not a false "already disabled".
-    finish_toggle(service, want, external)
-}
-
 fn finish_toggle(service: &str, want: bool, external: bool) -> Result<String, String> {
-    // Reload: save_json wrote a new .env; act on the new config.
     let app = App::load()?;
     if want && !external {
         return crate::stack::start(&app, &[service.to_string()]);
     }
-    // Disabled, or external (no local container is ever desired):
-    // remove any local container and propagate failure instead of
-    // discarding it and reporting success over a running container.
+    // Disabled/external: remove local container, propagate failure rather
+    // than report success over a running container.
     let removed = remove_service_containers(&app, service).map_err(|e| {
         format!(
             "{service} is {} in config, but its container could not be removed and may \
@@ -1151,20 +1681,11 @@ fn finish_toggle(service: &str, want: bool, external: bool) -> Result<String, St
     }
 }
 
-/// Destroy one service (disable + remove container + delete only its
-/// `config/<svc>` and `data/<svc>` dirs) or the whole stack
-/// (containers+volumes down, config/data dirs deleted; `.env` and
-/// media are kept, so the dashboard login survives).
-/// Typed confirmation is checked in `action` before this runs.
-///
-/// Same guards as CLI destroy, minus media deletion: ownership
-/// validation, media-overlap refusal (the UI promise "media files
-/// are never deleted" must hold even when MEDIA_DIRECTORY lives
-/// under install/config or install/data), and verified container
-/// teardown — a missing compose file or a failed service removal
-/// must never become "success" with config/data deleted under a
-/// running container. Every failure before the deletion step
-/// deletes nothing.
+/// Destroy one service (container + only its config/data dirs) or whole
+/// stack (down + dirs deleted; .env/media kept, login survives).
+/// Confirmation checked in `action`. Guards: ownership, media-overlap
+/// refusal ("media never deleted" even under install/config|data),
+/// verified teardown. Failures before deletion delete nothing.
 fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
     match service {
         Some(service) => {
@@ -1172,30 +1693,25 @@ fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
                 .iter()
                 .map(|base| app.install_dir.join(base).join(service))
                 .collect();
-            // Refuse before disabling anything: media overlap, or a
-            // symlinked/non-directory stored-data dir we would
-            // otherwise silently skip and call deleted.
+            // Refuse first: media overlap, or symlinked/non-directory data dir we
+            // would otherwise silently skip and call deleted.
             crate::destroy::ensure_media_outside_deletion(app, &dirs)?;
             for dir in &dirs {
                 crate::destroy::ensure_deletable_dir(dir, "service data directory")?;
             }
-            // Disable first; a toggle failure aborts with data intact
-            // (its error used to be discarded here).
+            // Disable first; toggle failure aborts with data intact.
             toggle(app, service, Some(false)).map_err(|e| {
                 format!("disabling {service} failed: {e}; its stored data was not deleted")
             })?;
-            // Reload config from THIS install's .env (toggle saved
-            // it), never App::load()'s env-resolved install.
+            // Reload THIS install's .env, never App::load()'s env-resolved install.
             let app = reload_same_install(app).map_err(|e| {
                 format!(
                     "{service} was disabled, but reloading its configuration \
                      failed: {e}; its stored data was not deleted"
                 )
             })?;
-            // Proof, not a discarded compose-rm result: no managed
-            // container for the service may remain (a survivor is
-            // removed by verified ID; still-present/unverifiable
-            // refuses the deletion).
+            // Proof no managed container remains (survivor removed by verified ID;
+            // still-present/unverifiable refuses deletion).
             let note = crate::destroy::ensure_service_container_gone(&app, service)?;
             let mut removed = Vec::new();
             for dir in &dirs {
@@ -1217,9 +1733,7 @@ fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
             Ok(out)
         }
         None => {
-            // Same ownership guard as CLI destroy: never destroy
-            // containers for an install dir that does not look like
-            // a nyams install.
+            // Ownership guard: never destroy for a non-nyams-looking install dir.
             crate::destroy::validate(app, false)?;
             let dirs: Vec<std::path::PathBuf> = ["config", "data"]
                 .iter()
@@ -1229,9 +1743,8 @@ fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
             for dir in &dirs {
                 crate::destroy::ensure_deletable_dir(dir, "stack data directory")?;
             }
-            // A directory named podman-compose.yml would survive the
-            // remove_file below and strand a broken install; refuse
-            // up front instead of discarding that failure.
+            // A directory named podman-compose.yml would survive remove_file and
+            // strand a broken install; refuse up front.
             let compose = app.compose_path();
             if let Ok(md) = std::fs::symlink_metadata(&compose) {
                 if md.is_dir() {
@@ -1243,9 +1756,7 @@ fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
                     ));
                 }
             }
-            // Verified teardown: missing compose + containers still
-            // running (or podman unverifiable) refuses here, with
-            // config/data untouched.
+            // Missing compose + containers running/unverifiable refuses, data intact.
             let summary = crate::destroy::verified_destroy_containers(app).map_err(|e| {
                 format!("{e}\ndashboard destroy aborted; config/data were not deleted")
             })?;
@@ -1270,10 +1781,8 @@ fn destroy(app: &App, service: Option<&str>) -> Result<String, String> {
     }
 }
 
-/// Reload `app`'s config from its own `.env`, keeping the same
-/// install dir and podman client. `App::load()` resolves the
-/// install from the process environment and could silently switch
-/// installs mid-operation.
+/// Reload from own `.env`, same install/podman client: `App::load()` could
+/// silently switch installs mid-operation.
 fn reload_same_install(app: &App) -> Result<App, String> {
     let cfg = nyams_config::Config::load(&app.env_path).map_err(|e| e.to_string())?;
     Ok(App {
@@ -1336,8 +1845,7 @@ mod tests {
 
     #[test]
     fn malformed_service_is_never_the_whole_stack() {
-        // The audit repro: every non-string service must 400, for
-        // destroy above all — never degrade to None = whole stack.
+        // Every non-string service must 400, destroy above all: never None=whole stack.
         for body in [
             r#"{"kind":"destroy","service":123,"confirm":"nyams"}"#,
             r#"{"kind":"destroy","service":true,"confirm":"nyams"}"#,
@@ -1347,27 +1855,21 @@ mod tests {
             r#"{"kind":"start","service":123}"#,
             r#"{"kind":"stop","service":["sonarr"]}"#,
             r#"{"kind":"update","service":1.5}"#,
-            // enabled as string used to flip instead of setting.
             r#"{"kind":"toggle","service":"sonarr","enabled":"false"}"#,
             r#"{"kind":"toggle","service":"sonarr","enabled":0}"#,
-            // confirm/file type confusion.
             r#"{"kind":"destroy","service":"sonarr","confirm":123}"#,
             r#"{"kind":"restore","confirm":"restore","file":123}"#,
-            // Fields that do not apply are rejected, not ignored.
             r#"{"kind":"backup","service":"sonarr"}"#,
             r#"{"kind":"configure","service":"sonarr"}"#,
             r#"{"kind":"restore","service":"sonarr","confirm":"restore","file":"x.tar.gz"}"#,
             r#"{"kind":"start","enabled":true}"#,
             r#"{"kind":"start","confirm":"nyams"}"#,
-            // podman-migrate is unscoped (stops ALL rootless
-            // containers): service/enabled/file must not dress it
-            // up as a per-service action.
+            // podman-migrate is unscoped: fields must not dress it as per-service.
             r#"{"kind":"podman-migrate","service":"sonarr","confirm":"migrate"}"#,
             r#"{"kind":"podman-migrate","enabled":true,"confirm":"migrate"}"#,
             r#"{"kind":"podman-migrate","file":"x.tar.gz","confirm":"migrate"}"#,
             r#"{"kind":"podman-migrate","confirm":123}"#,
             r#"{"kind":"start","bogus":1}"#,
-            // Missing/typed kind, non-object bodies, required service.
             r#"{"service":"sonarr"}"#,
             r#"{"kind":123}"#,
             r#"["start"]"#,
@@ -1379,7 +1881,6 @@ mod tests {
         ] {
             assert_eq!(status(body), 400, "{body}");
         }
-        // Overlong service name: capped before it can bloat .env.
         let long = format!(r#"{{"kind":"toggle","service":"{}"}}"#, "a".repeat(65));
         assert_eq!(status(&long), 400);
     }
@@ -1399,8 +1900,7 @@ mod tests {
             br#"{"kind":"restore","confirm":"restore","file":"nyams-backup-1.tar.gz"}"#
         )
         .is_ok());
-        // podman-migrate parses only in its confirm-only shape; the
-        // confirm *value* is enforced in action() before any job.
+        // Confirm value enforced in action(), before any job.
         let migrate = parse_action(br#"{"kind":"podman-migrate","confirm":"migrate"}"#).unwrap();
         assert_eq!(migrate.service, None);
         assert_eq!(migrate.confirm.as_deref(), Some(nyams_podman::PAUSE_PROCESS_CONFIRM));
@@ -1417,8 +1917,7 @@ mod tests {
 
     #[test]
     fn job_gate_is_exclusive_and_clears_on_drop_and_panic() {
-        // Unique install dir: the gate is process-global and the
-        // file lock is real, so this test owns both for its run.
+        // Unique dir: gate is process-global, file lock is real.
         let dir = std::env::temp_dir().join(format!(
             "nyams-job-gate-test-{}",
             std::process::id()
@@ -1433,8 +1932,7 @@ mod tests {
         }
         assert_eq!(busy("Destroy stack").0, 409);
         drop(guard);
-        // Panic inside the job thread must not wedge the gate or
-        // keep the install lock held against the CLI.
+        // Panic in job thread must not wedge gate or hold install lock.
         let guard = try_acquire_job("Update stack", &dir).unwrap();
         let _ = std::thread::spawn(move || {
             let _guard = guard;
@@ -1443,11 +1941,8 @@ mod tests {
         .join();
         drop(try_acquire_job("Start stack", &dir).unwrap());
 
-        // A CLI operation holding the install lock (simulated by a
-        // direct flock — per-open-description, so this conflicts
-        // exactly as another process would) makes a dashboard job
-        // a synchronous 409 naming the holder, and the refusal
-        // leaves the in-process gate unclaimed.
+        // CLI-held install lock (direct flock conflicts as another process would)
+        // makes a job a synchronous 409 naming the holder, gate unclaimed.
         let cli = InstallLock::try_acquire(&dir, "nyams update").unwrap();
         match try_acquire_job("Start stack", &dir) {
             Err(b) => {
@@ -1462,72 +1957,324 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn media_toggle_compares_service_identity() {
-        use MediaToggle::*;
-        // Audit repro: MEDIA_SERVICE=jellyfin (enabled), disabling
-        // plex must not write MEDIA_SERVER_ENABLED — that flag is
-        // jellyfin's, and writing it disabled the running server.
-        assert_eq!(
-            media_toggle_plan("plex", "jellyfin", true, Some(false)),
-            DisableUnselected
-        );
-        // Same when the selected server is disabled: still not
-        // plex's flag to write.
-        assert_eq!(
-            media_toggle_plan("plex", "jellyfin", false, Some(false)),
-            DisableUnselected
-        );
-        // Disabling the selected server is the real disable.
-        assert_eq!(
-            media_toggle_plan("jellyfin", "jellyfin", true, Some(false)),
-            DisableSelected
-        );
-        assert_eq!(
-            media_toggle_plan("jellyfin", "jellyfin", false, Some(false)),
-            DisableSelected
-        );
-        // Enabling any server selects it (switch), selected or not.
-        assert_eq!(
-            media_toggle_plan("plex", "jellyfin", true, Some(true)),
-            Enable
-        );
-        assert_eq!(
-            media_toggle_plan("jellyfin", "jellyfin", false, Some(true)),
-            Enable
-        );
-        // Bare flips: selected+enabled turns off; everything else
-        // turns on (switching selection where needed).
-        assert_eq!(media_toggle_plan("jellyfin", "jellyfin", true, None), DisableSelected);
-        assert_eq!(media_toggle_plan("jellyfin", "jellyfin", false, None), Enable);
-        assert_eq!(media_toggle_plan("plex", "jellyfin", true, None), Enable);
-        assert_eq!(media_toggle_plan("plex", "jellyfin", false, None), Enable);
-    }
-
-    #[test]
-    fn media_switch_removes_every_other_media_container() {
-        // The zombie set: enabling one server removes all others,
-        // including a same-port predecessor (jellyfin/emby: 8096).
-        assert_eq!(other_media_services("emby"), vec!["jellyfin", "plex", "silo"]);
-        assert_eq!(other_media_services("jellyfin"), vec!["emby", "plex", "silo"]);
-        for service in MEDIA_SERVICES {
-            assert!(!other_media_services(service).contains(&service));
-            assert_eq!(other_media_services(service).len(), MEDIA_SERVICES.len() - 1);
+    fn set_of(names: &[&str], declared: Option<&str>) -> crate::stack::EnabledSet {
+        crate::stack::EnabledSet {
+            services: names.iter().map(|n| n.to_string()).collect(),
+            primary_media: effective_primary(
+                &names.iter().map(|n| n.to_string()).collect(),
+                declared,
+                "jellyfin",
+            ),
+            declared_primary: declared.map(str::to_string),
+            explicit: true,
+            warnings: Vec::new(),
+            legacy_enabled_services_present: false,
         }
     }
 
     #[test]
+    fn media_toggle_is_set_membership_not_xor() {
+        // Enabling Plex keeps Jellyfin enabled and primary.
+        let current = set_of(&["jellyfin", "sonarr"], Some("jellyfin"));
+        let plan = plan_set_toggle(&current, "plex", Some(true));
+        assert!(plan.want && plan.changed);
+        assert_eq!(canonical_set(&plan.services), vec!["jellyfin", "plex", "sonarr"]);
+        assert_eq!(plan.declared_primary.as_deref(), Some("jellyfin"));
+
+        // Disabling a secondary touches neither primary nor rest of set.
+        let both = set_of(&["jellyfin", "plex", "sonarr"], Some("jellyfin"));
+        let plan = plan_set_toggle(&both, "plex", Some(false));
+        assert_eq!(canonical_set(&plan.services), vec!["jellyfin", "sonarr"]);
+        assert_eq!(plan.declared_primary.as_deref(), Some("jellyfin"));
+
+        // Disabling primary re-declares fallback in the same write.
+        let plan = plan_set_toggle(&both, "jellyfin", Some(false));
+        assert_eq!(canonical_set(&plan.services), vec!["plex", "sonarr"]);
+        assert_eq!(plan.declared_primary.as_deref(), Some("plex"));
+        assert_eq!(
+            effective_primary(&plan.services, plan.declared_primary.as_deref(), "jellyfin")
+                .as_deref(),
+            Some("plex")
+        );
+
+        let none = set_of(&["sonarr"], None);
+        let plan = plan_set_toggle(&none, "silo", None);
+        assert_eq!(plan.declared_primary.as_deref(), Some("silo"));
+        let plan = plan_set_toggle(&both, "plex", None);
+        assert!(!plan.want);
+        assert!(!plan.services.contains("plex"));
+        let plan = plan_set_toggle(&both, "plex", Some(true));
+        assert!(!plan.changed);
+    }
+
+    #[test]
+    fn primary_enables_and_declares_without_disabling_others() {
+        let current = set_of(&["jellyfin", "sonarr"], Some("jellyfin"));
+        let plan = plan_primary(&current, "plex");
+        assert_eq!(canonical_set(&plan.services), vec!["jellyfin", "plex", "sonarr"]);
+        assert_eq!(plan.declared_primary.as_deref(), Some("plex"));
+        let current = set_of(&["jellyfin", "plex"], Some("plex"));
+        assert!(!plan_primary(&current, "plex").changed);
+    }
+
+    #[test]
+    fn canonical_patch_follows_the_set() {
+        let services: BTreeSet<String> =
+            ["plex", "sonarr"].iter().map(|n| n.to_string()).collect();
+        let patch = canonical_set_patch(&services, Some("jellyfin"), "jellyfin");
+        assert!(patch.get("ENABLED_SERVICES").is_none(), "{patch}");
+        assert_eq!(patch["MEDIA_SERVICE"], json!("plex"));
+        assert_eq!(patch["MEDIA_SERVER_ENABLED"], json!(true));
+        assert_eq!(patch["SONARR_ENABLED"], json!(true));
+        assert_eq!(patch["RADARR_ENABLED"], json!(false));
+        assert_eq!(patch["MEDIA_SERVERS_ENABLED"], json!("plex"));
+        assert_eq!(patch["PRIMARY_MEDIA_SERVER"], json!("plex"));
+        let services: BTreeSet<String> = ["sonarr"].iter().map(|n| n.to_string()).collect();
+        let patch = canonical_set_patch(&services, Some("plex"), "jellyfin");
+        assert_eq!(patch["MEDIA_SERVICE"], json!("plex"));
+        assert_eq!(patch["MEDIA_SERVER_ENABLED"], json!(false));
+        assert_eq!(patch["MEDIA_SERVERS_ENABLED"], json!("none"));
+        assert_eq!(patch["PRIMARY_MEDIA_SERVER"], json!("none"));
+    }
+
+    #[test]
+    fn lan_toggle_is_per_service() {
+        let (lan, want) = plan_lan_toggle("", "jellyfin", None).unwrap();
+        assert!(!want && !lan.contains("jellyfin") && lan.contains("seerr"));
+        let (lan, want) = plan_lan_toggle("", "sonarr", Some(true)).unwrap();
+        assert!(want && lan.contains("sonarr") && lan.contains("jellyfin"));
+        // Explicit none differs from absent/default.
+        let (lan, want) = plan_lan_toggle("none", "plex", Some(true)).unwrap();
+        assert!(want && lan.len() == 1 && lan.contains("plex"));
+        assert!(plan_lan_toggle("", "unpackerr", Some(true)).is_err());
+        assert!(plan_lan_toggle("", "gluetun", Some(true)).is_err());
+    }
+
+    #[test]
+    fn ram_warning_only_when_media_set_is_heavy() {
+        let one: BTreeSet<String> = ["jellyfin"].iter().map(|n| n.to_string()).collect();
+        assert!(media_ram_warning(&one, Some(4_000_000_000)).is_none());
+        let two: BTreeSet<String> =
+            ["jellyfin", "ferrofin"].iter().map(|n| n.to_string()).collect();
+        assert!(media_ram_warning(&two, Some(12_000_000_000)).is_none());
+        let warn = media_ram_warning(&two, Some(2_000_000_000)).unwrap();
+        assert!(warn.contains("RAM warning") && warn.contains("950 MB"), "{warn}");
+        let three: BTreeSet<String> = ["jellyfin", "plex", "silo"]
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert!(media_ram_warning(&three, None).is_some());
+    }
+
+    #[test]
+    fn config_submission_splits_set_keys_strictly() {
+        let (form, change) = split_config_submission(
+            br#"{"TZ":"UTC","MEDIA_SERVERS_ENABLED":"jellyfin,plex","PRIMARY_MEDIA_SERVER":"plex","_primary_media_server":"jellyfin"}"#,
+        )
+        .unwrap();
+        assert_eq!(form, json!({"TZ": "UTC"}));
+        let change = change.unwrap();
+        assert_eq!(
+            canonical_set(change.media.as_ref().unwrap()),
+            vec!["jellyfin", "plex"]
+        );
+        assert!(change.full.is_none());
+        assert_eq!(change.primary, Some(Some("plex".to_string())));
+        // MEDIA_VAAPI is a plain form key: rides through untouched.
+        let (form, change) = split_config_submission(
+            br#"{"MEDIA_VAAPI":"off","MEDIA_SERVERS_ENABLED":"jellyfin","PRIMARY_MEDIA_SERVER":"jellyfin"}"#,
+        )
+        .unwrap();
+        assert_eq!(form, json!({"MEDIA_VAAPI": "off"}));
+        assert!(change.is_some());
+        let (form, change) =
+            split_config_submission(br#"{"MEDIA_VAAPI":"on"}"#).unwrap();
+        assert_eq!(form, json!({"MEDIA_VAAPI": "on"}));
+        assert!(change.is_none());
+        let (_, change) =
+            split_config_submission(br#"{"MEDIA_SERVERS_ENABLED":"none"}"#).unwrap();
+        assert!(change.unwrap().media.unwrap().is_empty());
+        let (_, change) = split_config_submission(br#"{"TZ":"UTC"}"#).unwrap();
+        assert!(change.is_none());
+        // Legacy full set parses, read-migrated, never written back.
+        let (_, change) = split_config_submission(
+            br#"{"ENABLED_SERVICES":"jellyfin,plex,sonarr","PRIMARY_MEDIA_SERVER":"plex"}"#,
+        )
+        .unwrap();
+        let change = change.unwrap();
+        assert_eq!(
+            canonical_set(change.full.as_ref().unwrap()),
+            vec!["jellyfin", "plex", "sonarr"]
+        );
+        // Agreeing spellings accepted; disagreeing is a conflict, never merged.
+        assert!(split_config_submission(
+            br#"{"ENABLED_SERVICES":"plex,sonarr","MEDIA_SERVERS_ENABLED":"plex"}"#
+        )
+        .is_ok());
+        let err = split_config_submission(
+            br#"{"ENABLED_SERVICES":"jellyfin,sonarr","MEDIA_SERVERS_ENABLED":"plex"}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting"), "{err}");
+        for body in [
+            &br#"{"ENABLED_SERVICES":"jellyfin,watchtower"}"#[..],
+            br#"{"ENABLED_SERVICES":"gluetun"}"#,
+            br#"{"ENABLED_SERVICES":"banana"}"#,
+            br#"{"ENABLED_SERVICES":42}"#,
+            br#"{"MEDIA_SERVERS_ENABLED":"sonarr"}"#,
+            br#"{"MEDIA_SERVERS_ENABLED":"none,plex"}"#,
+            br#"{"MEDIA_SERVERS_ENABLED":42}"#,
+            br#"{"PRIMARY_MEDIA_SERVER":"sonarr"}"#,
+        ] {
+            assert!(split_config_submission(body).is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn set_write_round_trips_through_config_load() {
+        // Persisted .env reloads with ONE spelling, never ENABLED_SERVICES.
+        let root = std::env::temp_dir()
+            .join(format!("nyams-dash-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("nyams");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        std::fs::write(install.join(".env"), "PUID=1000\nPGID=1000\n").unwrap();
+        let mut cfg =
+            nyams_config::Config::defaults(&nyams_config::DefaultsCtx::detect());
+        cfg.media_directory = root.join("media");
+        cfg.install_directory = install.clone();
+        cfg.tz = "UTC".into();
+        cfg.puid = 1000;
+        cfg.pgid = 1000;
+        let app = App {
+            env_path: install.join(".env"),
+            podman: nyams_podman::Podman::for_install(install.clone())
+                .with_binary("/nonexistent/podman-nyams-test"),
+            cfg,
+            install_dir: install.clone(),
+        };
+        let plan = SetPlan {
+            services: ["plex", "sonarr"].iter().map(|n| n.to_string()).collect(),
+            declared_primary: Some("plex".into()),
+            want: true,
+            changed: true,
+        };
+        save_set(&app, &plan).unwrap();
+        let env = std::fs::read_to_string(&app.env_path).unwrap();
+        assert!(!env.contains("ENABLED_SERVICES"), "{env}");
+        assert!(env.contains("MEDIA_SERVERS_ENABLED="), "{env}");
+        let loaded = nyams_config::Config::load(&app.env_path).unwrap();
+        let set = crate::stack::enabled_set(&loaded).unwrap();
+        assert_eq!(canonical_set(&set.services), vec!["plex", "sonarr"]);
+        assert_eq!(set.primary_media.as_deref(), Some("plex"));
+
+        let app2 = App { cfg: loaded, ..App {
+            env_path: app.env_path.clone(),
+            podman: app.podman.clone(),
+            cfg: nyams_config::Config::defaults(&nyams_config::DefaultsCtx::detect()),
+            install_dir: install,
+        } };
+        let current = crate::stack::enabled_set(&app2.cfg).unwrap();
+        let plan = plan_set_toggle(&current, "plex", Some(false));
+        assert_eq!(plan.declared_primary, None);
+        save_set(&app2, &plan).unwrap();
+        let env = std::fs::read_to_string(&app2.env_path).unwrap();
+        assert!(!env.contains("ENABLED_SERVICES"), "{env}");
+        let loaded = nyams_config::Config::load(&app2.env_path).unwrap();
+        let set = crate::stack::enabled_set(&loaded).unwrap();
+        assert_eq!(canonical_set(&set.services), vec!["sonarr"]);
+        assert_eq!(set.primary_media, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn config_api_canonical_only_and_legacy_submission_migrates() {
+        let root = std::env::temp_dir()
+            .join(format!("nyams-dash-canonical-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("nyams");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        std::fs::write(install.join(".env"), "PUID=1000\nPGID=1000\n").unwrap();
+        let mut cfg =
+            nyams_config::Config::defaults(&nyams_config::DefaultsCtx::detect());
+        cfg.media_directory = root.join("media");
+        cfg.install_directory = install.clone();
+        cfg.tz = "UTC".into();
+        cfg.puid = 1000;
+        cfg.pgid = 1000;
+        cfg.sonarr_enabled = true;
+        cfg.seerr_enabled = true;
+        let app = App {
+            env_path: install.join(".env"),
+            podman: nyams_podman::Podman::for_install(install.clone())
+                .with_binary("/nonexistent/podman-nyams-test"),
+            cfg,
+            install_dir: install.clone(),
+        };
+        let body: Value = serde_json::from_str(&config_json_with_set(&app)).unwrap();
+        assert_eq!(body["MEDIA_SERVERS_ENABLED"], json!("jellyfin"));
+        assert_eq!(body["PRIMARY_MEDIA_SERVER"], json!("jellyfin"));
+        assert_eq!(body["_primary_media_server"], json!("jellyfin"));
+        assert!(body.get("ENABLED_SERVICES").is_none(), "{body}");
+
+        // Media key leaves non-media membership untouched.
+        save_config_with_set(
+            &app,
+            br#"{"MEDIA_SERVERS_ENABLED":"jellyfin,plex","PRIMARY_MEDIA_SERVER":"plex"}"#,
+        )
+        .unwrap();
+        let env = std::fs::read_to_string(&app.env_path).unwrap();
+        assert!(!env.contains("ENABLED_SERVICES"), "{env}");
+        let loaded = nyams_config::Config::load(&app.env_path).unwrap();
+        let set = crate::stack::enabled_set(&loaded).unwrap();
+        assert_eq!(set.media_servers(), vec!["jellyfin", "plex"]);
+        assert_eq!(set.primary_media.as_deref(), Some("plex"));
+        assert!(set.contains("sonarr") && set.contains("seerr"), "{set:?}");
+
+        // Legacy POST read-migrated, persisted canonically.
+        let app2 = App {
+            cfg: loaded,
+            env_path: app.env_path.clone(),
+            podman: app.podman.clone(),
+            install_dir: install,
+        };
+        save_config_with_set(
+            &app2,
+            br#"{"ENABLED_SERVICES":"emby,radarr","PRIMARY_MEDIA_SERVER":"emby"}"#,
+        )
+        .unwrap();
+        let env = std::fs::read_to_string(&app2.env_path).unwrap();
+        assert!(!env.contains("ENABLED_SERVICES"), "{env}");
+        let loaded = nyams_config::Config::load(&app2.env_path).unwrap();
+        let set = crate::stack::enabled_set(&loaded).unwrap();
+        assert_eq!(canonical_set(&set.services), vec!["emby", "radarr"]);
+        assert_eq!(set.primary_media.as_deref(), Some("emby"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn primary_and_lan_actions_parse_strictly() {
+        let ok = parse_action(br#"{"kind":"primary","service":"plex"}"#).unwrap();
+        assert_eq!(ok.kind, "primary");
+        assert!(parse_action(br#"{"kind":"primary","service":"plex","enabled":true}"#).is_err());
+        assert!(parse_action(br#"{"kind":"primary"}"#).is_err());
+        let ok = parse_action(br#"{"kind":"lan","service":"sonarr","enabled":true}"#).unwrap();
+        assert_eq!(ok.enabled, Some(true));
+        assert!(parse_action(br#"{"kind":"lan","service":"sonarr","enabled":"yes"}"#).is_err());
+    }
+
+    #[test]
     fn gluetun_disable_expands_to_tenants_first() {
-        // qBittorrent always rides gluetun; prowlarr/sabnzbd only
-        // when routed.
         let plain = json!({"USE_PROWLARR_VPN": false, "USE_SABNZBD_VPN": false});
         assert_eq!(vpn_tenants(&plain), vec!["qbittorrent"]);
         let routed = json!({"USE_PROWLARR_VPN": true, "USE_SABNZBD_VPN": true});
         assert_eq!(vpn_tenants(&routed), vec!["qbittorrent", "prowlarr", "sabnzbd"]);
         let prowlarr_only = json!({"USE_PROWLARR_VPN": true});
         assert_eq!(vpn_tenants(&prowlarr_only), vec!["qbittorrent", "prowlarr"]);
-        // Tenants are removed before gluetun, never stranded in
-        // its dead network namespace.
+        // Tenants removed before gluetun, never stranded in dead netns.
         assert_eq!(
             gluetun_disable_order(&vpn_tenants(&routed)),
             vec!["qbittorrent", "prowlarr", "sabnzbd", "gluetun"]
@@ -1550,8 +2297,7 @@ mod tests {
             "SABNZBD_ENABLED": false,
             "SABNZBD_MODE": "local",
         });
-        // External prowlarr and disabled sabnzbd containers are
-        // removed with the tenants but never restarted locally.
+        // External/disabled tenants removed, never restarted locally.
         assert_eq!(
             tenant_restarts(&config, &vpn_tenants(&config)),
             vec!["qbittorrent".to_string()]
@@ -1571,7 +2317,6 @@ mod tests {
                 "sabnzbd".to_string()
             ]
         );
-        // Nothing enabled: gluetun disable restarts nothing.
         let none = json!({"QBITTORRENT_ENABLED": false});
         assert!(tenant_restarts(&none, &vpn_tenants(&none)).is_empty());
     }
@@ -1608,8 +2353,7 @@ mod tests {
             install_dir: install,
         };
         if let Some(json) = ps_json {
-            // Substitute this install's project/install-id into the
-            // canned ps output; legacy-project ps is empty.
+            // Substitute project/install-id into canned ps; legacy ps is empty.
             let json = json
                 .replace("@PROJECT@", app.podman.project_name())
                 .replace(
@@ -1639,8 +2383,7 @@ mod tests {
 
     #[test]
     fn dashboard_destroy_missing_compose_running_container_deletes_nothing() {
-        // S1-2 repro: `rm podman-compose.yml`, dashboard Destroy,
-        // containers still up — config/data must survive.
+        // Missing compose + containers up: config/data must survive Destroy.
         let (app, root) = destroy_test_app("missing-compose", "", Some(RUNNING_SONARR));
         assert!(!app.compose_path().exists());
         let err = destroy(&app, None).unwrap_err();
@@ -1663,9 +2406,7 @@ mod tests {
 
     #[test]
     fn dashboard_destroy_media_under_config_or_data_refused() {
-        // The UI promises media is never deleted; media under
-        // install/config (whole) or config/<svc> (per-service)
-        // must refuse before anything is touched.
+        // Media under install/config or config/<svc> must refuse before touching anything.
         let (app, _root) = destroy_test_app("media-config", "config/media", None);
         let err = destroy(&app, None).unwrap_err();
         assert!(err.contains("media"), "{err}");

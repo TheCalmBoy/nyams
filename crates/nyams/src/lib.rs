@@ -1,6 +1,5 @@
 #![allow(clippy::too_many_arguments)]
-//! Nyams integration crate: wires config/compose/podman/arr/dashboard/
-//! backup/doctor/cli into one binary. See CODEMAP.md.
+//! Nyams integration crate. See CODEMAP.md.
 pub mod app;
 pub mod autostart;
 pub mod backup_ops;
@@ -25,13 +24,11 @@ use std::path::{Component, Path, PathBuf};
 use nyams_config::{Config, DefaultsCtx};
 use nyams_podman::Podman;
 
-/// Shared context for every command / API handler.
-///
-/// Invariant: `install_dir`, `env_path`'s parent, and
-/// `cfg.install_directory` are always the same directory — the one
-/// resolved by [`App::resolve_install_dir`] and the one `.env` was
-/// actually loaded from. Nothing downstream may re-derive a different
-/// install dir from `INSTALL_DIRECTORY` in `.env`.
+/// Shared context for every command / API handler. Invariant:
+/// `install_dir`, `env_path`'s parent, and `cfg.install_directory`
+/// are the one directory resolved by [`App::resolve_install_dir`]
+/// (where `.env` was loaded from); nothing downstream may re-derive
+/// a different install dir from `INSTALL_DIRECTORY` in `.env`.
 pub struct App {
     pub cfg: Config,
     pub install_dir: PathBuf,
@@ -40,18 +37,13 @@ pub struct App {
 }
 
 impl App {
-    /// Resolve the install directory, once, for every entry point
-    /// (`load`, doctor's corrupt-config fallback, shell completion):
-    /// a non-empty `$NYAMS_INSTALL_DIR` wins, else `~/.config/nyams`.
-    ///
-    /// Empty values count as unset — an empty `NYAMS_INSTALL_DIR` or
-    /// `HOME` must never silently become a relative `.config/nyams`
-    /// (or a bare `.env` / `podman-compose.yml`) under the CWD, which
-    /// is how doctor/completion used to diagnose a different install
-    /// than every other command. Relative values are absolutized
-    /// against the CWD so the systemd unit pin, detached dashboard
-    /// spawn, and later invocations from another directory all keep
-    /// pointing at the same install.
+    /// Resolve the install directory once for every entry point
+    /// (`load`, doctor fallback, completion): non-empty
+    /// `$NYAMS_INSTALL_DIR`, else `~/.config/nyams`. Empty = unset —
+    /// it must never become a CWD-relative path (doctor/completion
+    /// used to diagnose a different install that way). Relative
+    /// values are absolutized so the systemd pin / detached spawn /
+    /// later invocations keep pointing at the same install.
     pub fn resolve_install_dir(
         nyams_install_dir: Option<OsString>,
         home: Option<OsString>,
@@ -87,7 +79,6 @@ impl App {
         Ok(absolutize(&dir, cwd.as_deref()))
     }
 
-    /// Install dir: $NYAMS_INSTALL_DIR, else ~/.config/nyams.
     /// Loads .env (missing = defaults, corrupt = error, never silent).
     pub fn load() -> Result<App, String> {
         Self::load_from(
@@ -103,14 +94,11 @@ impl App {
         let install_dir = Self::resolve_install_dir(nyams_install_dir, home)?;
         let env_path = install_dir.join(".env");
         let mut cfg = Config::load(&env_path).map_err(|e| e.to_string())?;
-        // `INSTALL_DIRECTORY` in .env is a mirror of where the install
-        // lives, never a redirect: the config default is always
-        // ~/.config/nyams, so honouring it here silently discarded a
-        // NYAMS_INSTALL_DIR whose .env lacked the key (or carried the
-        // old default), loaded config from one directory, and then
-        // saved/composed/ran from another. The resolved directory —
-        // the one .env was just loaded from — wins, and the in-memory
-        // value is normalized so the next save writes it back.
+        // `INSTALL_DIRECTORY` in .env mirrors where the install lives,
+        // never a redirect: honouring it discarded a NYAMS_INSTALL_DIR
+        // whose .env lacked the key (or carried the old default) and
+        // split load from save/compose/run. The resolved dir wins;
+        // normalize in memory so the next save writes it back.
         if cfg.install_directory != install_dir
             && env_file_sets_key(&env_path, "INSTALL_DIRECTORY")
         {
@@ -140,16 +128,11 @@ impl App {
         self.install_dir.join("podman-compose.yml")
     }
 
-    /// Fallback context when `.env` is corrupt: default config, real
-    /// install dir. Only for diagnostics (`nyams doctor`) that read
-    /// the on-disk files themselves — never for commands that would
-    /// act on the default config as if it were the user's.
-    ///
-    /// Uses the exact same resolution as [`App::load`]: doctor must
-    /// diagnose the install every other command would have used,
-    /// including a non-empty `NYAMS_INSTALL_DIR`, and must refuse
-    /// (not guess a CWD-relative directory) when neither it nor
-    /// `HOME` names one.
+    /// Fallback for corrupt `.env`: default config, real install dir.
+    /// Diagnostics only (`nyams doctor` reads the on-disk files) —
+    /// never act on the default config as if it were the user's.
+    /// Same resolution as [`App::load`]; refuse rather than guess a
+    /// CWD-relative directory when nothing names an install.
     pub fn load_fallback() -> Result<App, String> {
         Self::load_fallback_from(
             std::env::var_os("NYAMS_INSTALL_DIR"),
@@ -176,10 +159,8 @@ impl App {
     }
 }
 
-/// Make `dir` absolute against `cwd` (when known) and drop `.`
-/// components. `..` is left alone: resolving it lexically would be
-/// wrong across symlinks, and the OS handles it identically for
-/// every consumer of the same path.
+/// Absolutize `dir` against `cwd`, dropping `.` components. `..`
+/// stays: lexical resolution is wrong across symlinks.
 fn absolutize(dir: &Path, cwd: Option<&Path>) -> PathBuf {
     let joined = if dir.is_absolute() {
         dir.to_path_buf()
@@ -202,16 +183,14 @@ fn absolutize(dir: &Path, cwd: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Does the `.env` at `path` actually set `key` (vs. the value coming
-/// from config defaults)? Only used to decide whether a mismatched
-/// `INSTALL_DIRECTORY` is worth warning about.
+/// Does `.env` at `path` set `key` (vs. a config default)? Decides
+/// whether a mismatched `INSTALL_DIRECTORY` is worth warning about.
 fn env_file_sets_key(path: &Path, key: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
     text.lines().any(|line| {
         let line = line.trim();
-        // The config grammar allows a leading `export `.
         let line = match line.strip_prefix("export") {
             Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
             _ => line,
@@ -260,7 +239,6 @@ mod tests {
     #[test]
     fn resolve_install_dir_env_wins_and_empties_are_unset() {
         let cwd = Path::new("/work");
-        // NYAMS_INSTALL_DIR beats HOME, always.
         assert_eq!(
             resolve(Some("/srv/nyams"), Some("/home/tester"), Some(cwd)).unwrap(),
             PathBuf::from("/srv/nyams")
@@ -301,9 +279,8 @@ mod tests {
         let custom = root.join("custom");
         let elsewhere = root.join("elsewhere");
         std::fs::create_dir_all(&custom).unwrap();
-        // The split-brain fixture: config lives in `custom`, but its
-        // .env still names the old default/elsewhere. Load, env_path,
-        // install_dir and cfg must all stay in `custom`.
+        // Split-brain fixture: .env in `custom` names elsewhere;
+        // load/env_path/install_dir/cfg must all stay in `custom`.
         std::fs::write(
             custom.join(".env"),
             format!("INSTALL_DIRECTORY={}\n", elsewhere.display()),
@@ -386,8 +363,6 @@ mod tests {
     fn load_fallback_resolves_exactly_like_load() {
         let root = tmp("fallback");
         let custom = root.join("custom");
-        // Custom dir honoured (doctor diagnoses the corrupt .env that
-        // load actually failed on, not the default install).
         let app = App::load_fallback_from(
             Some(custom.clone().into_os_string()),
             Some(root.clone().into_os_string()),
@@ -396,7 +371,6 @@ mod tests {
         assert_eq!(app.install_dir, custom);
         assert_eq!(app.env_path, custom.join(".env"));
         assert_eq!(app.cfg.install_directory, custom);
-        // Empty env var falls back to HOME, not to the CWD.
         let app = App::load_fallback_from(
             Some(OsString::new()),
             Some(root.clone().into_os_string()),
@@ -404,7 +378,6 @@ mod tests {
         .unwrap();
         assert_eq!(app.install_dir, root.join(".config/nyams"));
         assert_eq!(app.env_path, root.join(".config/nyams/.env"));
-        // Nothing names an install: error, not a guessed directory.
         assert!(App::load_fallback_from(None, None).is_err());
         assert!(App::load_fallback_from(
             Some(OsString::new()),

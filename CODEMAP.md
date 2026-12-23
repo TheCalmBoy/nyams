@@ -1,10 +1,10 @@
 # CODEMAP — nyams Rust workspace
 
-Map of the Rust rewrite (workspace version `0.2.1`, edition 2021, MIT).
-The Python implementation (`src/nyams/`, `tests/*.py`, `pyproject.toml`)
-still sits in the tree during the port; it is reference/parity source,
-not part of the Rust build. Read this file before touching a crate;
-update it when a responsibility moves.
+Map of the Rust workspace (version `0.2.9`, edition 2021, MIT).
+The old Python implementation is gone — no `src/`, `tests/*.py`,
+`pyproject.toml`, or Python CI; this tree is Rust + the `ui/` sources.
+Read this file before touching a crate; update it when a
+responsibility moves.
 
 ## Shape
 
@@ -46,7 +46,9 @@ Typed configuration; the `.env` file is the single source of truth.
   `cfg.render()`, `cfg.save(path)` (atomic, 0600, symlink-refusing,
   one-time `.env.pre-rust` backup, no-op if unchanged),
   `cfg.ensure_admin_password()`, `cfg.session_ttl_hours()`.
-  Secrets redacted in `Debug`. Dashboard defaults: host `127.0.0.1`,
+  Secrets redacted in `Debug`. `MEDIA_VAAPI=auto|on|off` (default
+  auto) + Ferrofin `:latest`/one-way-migration warnings when enabled.
+  Dashboard defaults: host `127.0.0.1`,
   port `8765`, password-only (`NYAMS_ADMIN_USERNAME` ignored + warning).
 - `src/envfile.rs` — strict dotenv-subset parser + atomic writer:
   `parse_env(text, source) -> ParseOutcome`, `Entry`, `atomic_write`.
@@ -78,7 +80,10 @@ custom-service ports must carry a loopback `host_ip` in every form).
   Invariants: explicit `networks.nyams`, no `network_mode: host`,
   loopback publishing unless LAN opt-in, identical
   `${MEDIA_DIRECTORY}:/data` in every media container, healthcheck on
-  every service, `nyams.install-id` label everywhere.
+  every service, `nyams.install-id` label everywhere. Ferrofin floats
+  on `FERROFIN_IMAGE` (`:latest`, override pin = downgrade warning);
+  Jellyfin+Ferrofin VAAPI via caller-resolved `vaapi_passthrough` /
+  `vaapi_group_add` (numeric host GIDs) — render never stats `/dev/dri`.
 - `src/yaml.rs` — hand-rolled deterministic YAML emitter (`Yaml` enum,
   BTreeMap ordering). Emit-only, byte-identical regen is a hard
   requirement (golden tests, clean diffs, no-op rewrites).
@@ -236,7 +241,11 @@ clippy pedantic. `src/lib.rs` only re-exports `pub mod doctor`.
   (media disk mandatory), inotify, PUID=0. `run_timeout` helper.
 - `src/doctor/config.rs` — env lint (duplicate/unknown/weak password,
   `.env` mode), compose drift (host-net incl. Seerr, 0.0.0.0 ports,
-  port collisions, watchtower), hardlink same-filesystem.
+  port collisions, watchtower), hardlink same-filesystem,
+  `media.ferrofin` (enabled-set aware: `:latest`/one-way-migration/
+  pre-upgrade-backup + override-pin downgrade warnings) and
+  `media.vaapi` (per-Jellyfin/Ferrofin-block `/dev/dri` + `group_add`
+  vs `MEDIA_VAAPI` auto/on/off and host `/dev/dri`).
 - `src/doctor/containers.rs` — one ps snapshot → per-container rows
   (down = FAIL, host-net/LAN = WARN).
 - `src/doctor/api.rs` — minimal loopback HTTP GET; Arr identity via
@@ -284,7 +293,7 @@ header comment); check the file before assuming it exists.
 | `backup_ops.rs` | CLI/dashboard backup/restore/destroy-data around `nyams-backup`: destination validation, stop/restart guard, verify-before-touch restore, swap + snapshot retention, legacy zip handling, typed-confirm destroy targets with path-safety refusals (`/`, `$HOME`, ancestors, symlinks, unmarked dirs). |
 | `doctor_ops.rs` | Build doctor `Ctx` (read `.env`/compose, one ps snapshot), run registry, render text/JSON, `--fix` = deterministic repairs only (regenerate + reconcile class), return exit code. |
 | `autostart.rs` | systemd user unit `nyams-dashboard.service` (`<exe> dashboard --no-browser`, MemoryMax=64M) + `ensure_dashboard` on full start; flag `NYAMS_DASHBOARD_AUTOSTART` rides in `Config::unknown`; detached-spawn fallback without systemd; best-effort, never fails `start`. |
-| `update.rs` | Pull images + restart (scoped or whole stack), record job; replaces watchtower. |
+| `update.rs` | Pull images + restart (scoped or whole stack), record job; replaces watchtower. Ferrofin guard when targeted: one-way-migration warning, image digest/id before/after, stop-if-running + `config/ferrofin` database-subset backup to `backups/ferrofin-pre-update-*` before pull (abort + restart Ferrofin on backup/pull failure). |
 | `vpn.rs` | `check-vpn`: egress IP via gluetun container exec (`podman.exec`, fixed argv only) vs host IP; exit 0 only if masked. |
 
 No tests dir in this crate yet; integration coverage is the library
@@ -345,36 +354,27 @@ Preact + htm, no bundler, no CDN at runtime. Source of truth:
 
 - `ui/app.js` — the whole app (hash routes `#/overview|services|
   activity|settings`, polls `GET /api/state` every 10 s, 401 → `/login`;
-  `DEMO` object at the top documents the expected state JSON shape:
-  `summary`, `resources`, `attention[]`, `services[]`, `jobs[]`,
-  `doctor[]`, `mediaDirectory`, `version`, `configured`).
+  no demo data — a broken API renders an honest error).
 - `ui/styles.css` — all styling (dark default, light via
   `data-theme`, toggle persisted in `localStorage`).
-- `ui/index.html` — HTML shell the build inlines into. **Missing at
-  map time** while `ui/dist/index.html` exists — restore the shell
-  before relying on rebuilds.
+- `ui/index.html` — HTML shell the build inlines into; carries the
+  `{{NONCE}}` theme script and the `const CSRF = '{{CSRF}}';`
+  hand-off the server substitutes per session.
 - `ui/vendor/` — pinned `preact.min.js` + `hooks.umd.js` (10.26.9),
   `htm.umd.js` (3.1.1); versions/hashes in `ui/vendor/SOURCE.md`.
-- `ui/build.py` — inlines css + vendor + `app.js` into the single
-  `ui/dist/index.html` that Rust embeds via `include_str!`.
+- `crates/dashboard/build.rs` — inlines css + vendor + `app.js`
+  into the single `ui/dist/index.html` that Rust embeds via
+  `include_str!` (dashboard crate and `crates/nyams` dashboard API;
+  dashboard is a dependency of `nyams`, so generation runs first).
+  It fails the build if the `{{NONCE}}`/`{{CSRF}}` placeholders, the
+  CSRF declaration, or per-script nonces are missing, or if demo/
+  personal strings creep in. Writes only when bytes change.
 
-Rebuild after editing `app.js`/`styles.css`/`index.html`:
-
-```fish
-python3 ui/build.py   # rewrites ui/dist/index.html, prints byte size
-# then rebuild the binary (cargo check/build) to re-embed it
-```
-
-Commit `ui/dist/index.html` with the source change — the binary embeds
-the dist file, not the sources. Two wiring gaps at map time:
-`crates/dashboard` still embeds `templates/dashboard.html`, not
-`ui/dist/index.html` (integration must switch the `include_str!` or
-copy dist over the template); and the dist file carries no
-`{{NONCE}}`/`{{CSRF}}` placeholders, so its inline scripts would be
-blocked by the server's `script-src 'nonce-…'` CSP and the app has no
-CSRF token to send — the shell must gain nonce attributes on every
-inline `<script>` and a CSRF hand-off (e.g. `<meta name="csrf">`)
-that `app.js` reads for POSTs. Login page stays
+`ui/dist/` is gitignored build output — never commit it. Editing
+`app.js`/`styles.css`/`index.html`/vendor is enough; the next
+`cargo check`/`build` regenerates and re-embeds the page (deleting
+`ui/dist/` is also fine, it is regenerated). UI regression tests:
+`node ui/app.test.mjs`. Login page stays
 `crates/dashboard/templates/login.html` (server-rendered, no Preact).
 
 ## Build rules
@@ -398,16 +398,16 @@ that `app.js` reads for POSTs. Login page stays
   `serde_json`, `ureq`, `flate2`, `sha2`). Full-workspace
   `cargo test` once at integration, not per edit.
 - **No fat LTO locally.** Workspace `[profile.release]` is
-  `opt-level=3, lto="thin", strip=true, panic="abort"` — keep it.
+  `opt-level=3, lto="thin", strip=true, panic="unwind"` — keep it
+  (unwind is load-bearing: `catch_unwind` isolation, see Cargo.toml).
   Don't add `lto="fat"`/`codegen-units=1` for local builds; the
   size/RAM win isn't worth the link time on this machine. Local
   `--release` is for smoke/size checks only.
 - **Release builds happen in CI**, on tag, producing the Arch package
-  users install. At map time `.github/workflows/ci.yml` +
-  `arch-package.yml` and `packaging/arch/PKGBUILD` still build the
-  Python 0.1.3 wheel — replacing them with the Rust binary
-  (workspace 0.2.1) is pending integration work; don't ship a local
-  binary as a release.
+  users install: `.github/workflows/rust.yml` (check/clippy/test on
+  main + PRs) and `arch-package.yml` + `packaging/arch/PKGBUILD`
+  (Rust binary package, clean-install smoke). There is no Python CI
+  or wheel anymore; don't ship a local binary as a release.
 - Stray per-crate `Cargo.lock` files and dashboard run artifacts
   (`crates/dashboard/{cookies,pid,server.log}`) are squad leftovers,
   not source; the workspace lockfile is the one that counts.
@@ -419,8 +419,6 @@ that `app.js` reads for POSTs. Login page stays
   `Result<String, String>` with reconcile/autostart folded in) were
   still being reconciled — the coordinator's merge decides.
 - `crates/doctor/tests/doctor.rs` imports stale `nyams_rust_impl_g`.
-- `ui/index.html` missing; dashboard embeds the old template, not
-  `ui/dist/index.html`; dist lacks CSP-nonce/CSRF placeholders.
 - `nyams-arr` has no TLS feature declared (`ureq` without rustls):
   external `https://` Arr/Prowlarr/qBit URLs need
   `tls = ["http", "ureq/rustls"]` wired in packaging.
@@ -428,4 +426,3 @@ that `app.js` reads for POSTs. Login page stays
   custom services=none (only the disabled list comes from config);
   config has no keys for those yet. `MEDIA_SERVICE=emby` is accepted
   by compose but not by the config cast (`jellyfin|silo|plex`).
-- CI/PKGBUILD still Python (see Build rules).

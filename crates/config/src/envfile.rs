@@ -6,14 +6,12 @@
 //! assign := ws* ("export" ws+)? KEY ws* '=' ws* value
 //! value  := '"' dq '"' | "'" sq "'" | unquoted
 //! ```
-//! Double-quoted: `\"` `\\` `\$` escapes, `$$` unescapes to `$`. This is
-//! the only form the writer emits (it doubles every `$`), so it is the
-//! only form where `$$` is an escape. Single-quoted and unquoted values
-//! are literal: a hand-written legacy `pa$$word` stays `pa$$word`
-//! (Python's loader collapsed it, silently changing the password).
-//! Single-quoted is also the escape hatch for a literal `${...}`.
-//! Unquoted: trimmed; ` #` starts an inline comment. Unescaped `${...}`
-//! outside single quotes is an error — no interpolation, ever.
+//! Double-quoted: `\"` `\\` `\$` escapes, `$$` unescapes to `$` — the
+//! only form the writer emits, so the only form where `$$` is an escape.
+//! Single-quoted/unquoted are literal: a legacy `pa$$word` stays intact.
+//! Single-quoted is the escape hatch for a literal `${...}`. Unquoted:
+//! trimmed, ` #` starts an inline comment. Unescaped `${...}` outside
+//! single quotes is an error — no interpolation, ever.
 
 use std::fmt;
 use std::fs;
@@ -33,17 +31,12 @@ pub struct Entry {
 #[derive(Debug, Default)]
 pub struct ParseOutcome {
     pub entries: Vec<Entry>,
-    /// Comment and unknown-key lines, verbatim, in original order.
-    /// Filled by the config layer for unknown keys; parser fills comments.
+    /// Comment/unknown-key lines verbatim, in original order.
     pub preserved: Vec<String>,
     pub errors: Vec<String>,
-    /// Non-fatal problems (duplicate key: last wins, as in Python).
     pub warnings: Vec<String>,
-    /// Keys assigned more than once, in the order the duplicate
-    /// assignment was seen (one entry per duplicate assignment).
-    /// Structured form of the duplicate warnings, so consumers
-    /// (doctor) never re-parse warning text or re-implement the
-    /// grammar to find duplicates.
+    /// Keys assigned more than once, in duplicate-seen order. Structured
+    /// so consumers (doctor) never re-parse warning text for duplicates.
     pub duplicate_keys: Vec<String>,
 }
 
@@ -95,9 +88,8 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
                 .push(format!("{source}:{lineno}: invalid key {key:?}"));
             continue;
         }
-        // Duplicate keys: last wins (Python dotenv semantics), with a
-        // warning — a legacy .env with a repeated key must not brick
-        // every command.
+        // Duplicate keys: last wins, with a warning — a legacy .env with
+        // a repeated key must not brick every command.
         let duplicate_of = seen.iter().find(|(k, _)| *k == key).map(|(_, first)| *first);
         if duplicate_of.is_none() {
             seen.push((key, lineno));
@@ -143,13 +135,10 @@ pub fn parse_env(text: &str, source: &str) -> ParseOutcome {
     out
 }
 
-/// Returns (value, literal `${` allowed). `${` is literal only where
-/// the author clearly meant it literally: single-quoted, or escaped as
-/// `$${` in double quotes (what the writer emits for a `${` value that
-/// also contains a single quote).
+/// Returns (value, literal `${` allowed). Literal only where clearly
+/// meant: single-quoted, or escaped as `$${` in double quotes.
 fn parse_value(raw: &str) -> Result<(String, bool), String> {
     if let Some(rest) = raw.strip_prefix('\'') {
-        // Single-quoted: fully literal until closing quote.
         let Some(end) = rest.find('\'') else {
             return Err("unterminated single-quoted value".into());
         };
@@ -180,10 +169,9 @@ fn parse_value(raw: &str) -> Result<(String, bool), String> {
                     None => return Err("unterminated double-quoted value".into()),
                 },
                 '$' => {
-                    // $$ -> $ (the writer doubles every $; podman-compose
-                    // does the same collapse). A lone $ stays literal, and
-                    // a lone ${ is interpolation syntax: flag it so the
-                    // caller rejects it instead of guessing.
+                    // $$ -> $ (writer doubles every $; podman-compose does
+                    // the same collapse). A lone ${ is interpolation syntax:
+                    // flag it so the caller rejects instead of guessing.
                     if matches!(chars.peek(), Some((_, '$'))) {
                         chars.next();
                     } else if matches!(chars.peek(), Some((_, '{'))) {
@@ -196,8 +184,7 @@ fn parse_value(raw: &str) -> Result<(String, bool), String> {
         }
         return Err("unterminated double-quoted value".into());
     }
-    // Unquoted: literal (no $$ collapse — see module docs); inline
-    // comment starts at whitespace + '#'.
+    // Unquoted: literal (no $$ collapse); ` #` starts a comment.
     let mut end = raw.len();
     let bytes = raw.as_bytes();
     for i in 0..bytes.len() {
@@ -218,12 +205,10 @@ fn check_trailing(rest: &str) -> Result<(), String> {
     }
 }
 
-/// Quote a value for rendering. Normally double-quoted with `$`
-/// doubled (compose + our parser collapse `$$` back to `$`). A value
-/// containing `${` is single-quoted literal when it has no single
-/// quote; with both, double-quoting still round-trips because the
-/// doubled `$` makes the `${` escaped, which the parser accepts.
-/// Only control characters are unrepresentable.
+/// Quote for rendering: double-quoted with `$` doubled (compose and our
+/// parser collapse `$$` back). A `${` value is single-quoted literal when
+/// possible; with both `${` and a single quote, double-quoting still
+/// round-trips via the escaped `$${`. Only controls are unrepresentable.
 pub fn quote_value(value: &str) -> Result<String, String> {
     if value.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
         return Err("values may not contain control characters or newlines".into());
@@ -257,8 +242,8 @@ pub fn atomic_write(path: &Path, content: &str) -> io::Result<bool> {
                 format!("refusing to write through symlinked file: {}", path.display()),
             ));
         }
-        // No-op if unchanged; only read when sizes already match, so a
-        // huge existing file is never slurped just to compare.
+        // No-op if unchanged; size check first so a huge file is never
+        // slurped just to compare.
         if meta.is_file() && meta.len() == content.len() as u64 {
             if let Ok(existing) = fs::read_to_string(path) {
                 if existing == content {

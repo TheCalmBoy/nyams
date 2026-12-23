@@ -1,7 +1,13 @@
 # nyams doctor (Rust, squad G)
 
-Std-only; sole dependency is nyams-config (itself zero-dep), for the
-schema key list — doctor keeps no copy of known .env keys. 1,175 lines incl. tests.
+Dependencies: nyams-config (itself zero-dep) for the schema key
+list — doctor keeps no copy of known .env keys — and nyams-arr
+for the shared HTTP transport (ureq, proxy bypassed, redirects
+refused), JSON (serde_json re-export) and Arr/qBittorrent
+host/login/version classification, so doctor hand-rolls no
+HTTP/JSON/classify copy that could drift from reconcile's.
+Doctor keeps only outcome wording/diagnosis; https external
+targets are still SKIPped from the host by design.
 Build: `CARGO_TARGET_DIR=~/.cache/nyams-impl-g-target cargo test --offline`
 (/tmp is a 512M tmpfs, full of swarm targets — keep target dir in $HOME.)
 
@@ -43,3 +49,11 @@ smoke run against empty install exits 1 with grouped FAIL/WARN/fix rows.
 Not yet (integration): Arr /health surfacing, download-client/mapping
 mismatch rows, Prowlarr fullSync/indexer rows, Jellyfin/Seerr/Bazarr
 probes, RSS totals, doctor --fix. Pure outcome fns are ready to extend.
+
+Media rows: `media.ferrofin` (whenever Ferrofin is in the enabled set:
+admin-password seeding, plugin/unauth-stream note, floating `:latest`
++ one-way migrations + `backups/ferrofin-pre-update-*`, image-override
+pin/downgrade warning, adoption state) and `media.vaapi` (one row per
+enabled Jellyfin/Ferrofin: `MEDIA_VAAPI` auto/on/off vs that service's
+own compose block `/dev/dri` device + `group_add` and the host's
+`/dev/dri`; invalid mode FAILs, neither enabled SKIPs).

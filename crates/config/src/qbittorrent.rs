@@ -1,28 +1,20 @@
-//! Detection of a host-local (external-mode) qBittorrent's own config,
-//! `qBittorrent.conf` (Qt QSettings INI), so start/doctor can compare what
-//! nyams' `.env` believes against what qBittorrent will actually do:
-//! WebUI username, port, bind address, and localhost-auth bypass.
+//! Detection of a host-local qBittorrent's `qBittorrent.conf` (Qt INI), so
+//! start/doctor can compare `.env` against what qBittorrent will actually
+//! do: WebUI username, port, bind address, localhost-auth bypass.
 //!
-//! Only four keys are ever extracted, all from `[Preferences]`:
-//! `WebUI\Username`, `WebUI\LocalHostAuth`, `WebUI\Port`,
-//! `WebUI\Address`. Everything else is ignored, and any key whose name
-//! contains `password` (e.g. `WebUI\Password_PBKDF2`, the legacy
-//! `WebUI\Password_ha1`) is skipped before its value is bound, copied, or
-//! formatted anywhere — the hash is never stored, returned, or logged.
-//! There is deliberately no field that could hold it.
+//! Only `WebUI\Username`, `WebUI\LocalHostAuth`, `WebUI\Port`, and
+//! `WebUI\Address` under `[Preferences]` are extracted. Any key whose name
+//! contains `password` is skipped before its value is bound, copied, or
+//! formatted anywhere — there is deliberately no field that could hold it.
 //!
-//! Semantics that are easy to get backwards: qBittorrent's "Bypass
-//! authentication for clients on localhost" checkbox is stored inverted,
-//! as `WebUI\LocalHostAuth=false`. `false` means bypass ON (no
-//! credentials needed from loopback); `true` or an absent key (the
-//! default) means authentication is required even from localhost. Use
-//! [`QbittorrentLocalConfig::bypass_localhost_auth`], not the raw field,
-//! when wording user-facing output.
+//! `WebUI\LocalHostAuth` is inverted vs the UI checkbox: `false` means
+//! bypass ON (no credentials from loopback); `true`/absent means auth is
+//! required. Use [`QbittorrentLocalConfig::bypass_localhost_auth`] for
+//! user-facing wording, not the raw field.
 //!
-//! This is best-effort diagnostics, not a strict parser: a missing,
-//! unreadable, non-regular, or oversized file is `None`, and a malformed
-//! value for one of the four keys leaves that field `None` plus a warning
-//! instead of failing the whole detection.
+//! Best-effort diagnostics, not a strict parser: missing/unreadable/
+//! non-regular/oversized file is `None`; a malformed value leaves that
+//! field `None` plus a warning instead of failing detection.
 
 use std::fs;
 use std::io::Read;
@@ -30,91 +22,62 @@ use std::path::{Path, PathBuf};
 
 use crate::envfile::MAX_FILE_BYTES;
 
-/// qBittorrent's built-in WebUI defaults, used when the conf omits a key.
 pub const QBITTORRENT_DEFAULT_WEBUI_USERNAME: &str = "admin";
 pub const QBITTORRENT_DEFAULT_WEBUI_PORT: u16 = 8080;
 pub const QBITTORRENT_DEFAULT_WEBUI_ADDRESS: &str = "*";
 
-/// The four WebUI facts extracted from a local `qBittorrent.conf`.
-/// `None` means the key was absent (or malformed — see `warnings`); use
-/// the `effective_*` accessors for qBittorrent's defaults.
+/// `None` = absent or malformed (see `warnings`); use `effective_*` for defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QbittorrentLocalConfig {
-    /// File the values were read from (for "found at …" messaging).
     pub path: PathBuf,
-    /// `WebUI\Username`, if set and non-empty.
     pub username: Option<String>,
-    /// Raw `WebUI\LocalHostAuth`. Inverted vs. the UI checkbox: `false`
-    /// is bypass-on. Prefer [`Self::bypass_localhost_auth`].
+    /// Raw `WebUI\LocalHostAuth`, inverted: `false` is bypass-on.
     pub localhost_auth: Option<bool>,
-    /// `WebUI\Port`, if set to a valid 1..=65535 port.
     pub port: Option<u16>,
-    /// `WebUI\Address` (bind address, e.g. `*` or `127.0.0.1`), if set
-    /// and non-empty.
     pub address: Option<String>,
-    /// Malformed/duplicate wanted keys, `path:line: …`. Never contains
-    /// a password value; the only values echoed are the non-secret
-    /// bool/port strings that failed to parse.
+    /// Malformed/duplicate wanted keys. Never contains a password value.
     pub warnings: Vec<String>,
 }
 
 impl QbittorrentLocalConfig {
-    /// True when qBittorrent bypasses WebUI authentication for clients
-    /// on localhost (`WebUI\LocalHostAuth=false`): no credentials are
-    /// needed from loopback. Absent key = qBittorrent default = auth
-    /// required, so this is false.
+    /// True when localhost auth is bypassed (`LocalHostAuth=false`).
+    /// Absent key = auth required, so false.
     pub fn bypass_localhost_auth(&self) -> bool {
         self.localhost_auth == Some(false)
     }
 
-    /// Username qBittorrent will expect (`admin` when unset).
     pub fn effective_username(&self) -> &str {
         self.username
             .as_deref()
             .unwrap_or(QBITTORRENT_DEFAULT_WEBUI_USERNAME)
     }
 
-    /// WebUI port qBittorrent will listen on (8080 when unset).
     pub fn effective_port(&self) -> u16 {
         self.port.unwrap_or(QBITTORRENT_DEFAULT_WEBUI_PORT)
     }
 
-    /// WebUI bind address qBittorrent will use (`*` when unset).
     pub fn effective_address(&self) -> &str {
         self.address
             .as_deref()
             .unwrap_or(QBITTORRENT_DEFAULT_WEBUI_ADDRESS)
     }
 
-    /// Does the username nyams has (e.g. `QBITTORRENT_EXTERNAL_USERNAME`)
-    /// match the one qBittorrent expects? Exact, case-sensitive, like
-    /// qBittorrent's own login check. Callers should skip the comparison
-    /// entirely when their username is empty (nothing configured yet).
+    /// Exact, case-sensitive, like qBittorrent's login check. Skip the
+    /// comparison when the configured username is empty.
     pub fn username_matches(&self, expected: &str) -> bool {
         self.effective_username() == expected
     }
 
-    /// Does the port nyams probes (e.g. from `QBITTORRENT_EXTERNAL_URL`)
-    /// match the port qBittorrent's WebUI listens on?
     pub fn port_matches(&self, expected: u16) -> bool {
         self.effective_port() == expected
     }
 }
 
-/// Candidate locations for a host-local `qBittorrent.conf`, in priority
-/// order (first readable regular file wins):
-///
-/// 1. `$XDG_CONFIG_HOME/qBittorrent/qBittorrent.conf` — only when
-///    `xdg_config_home` is absolute (the XDG spec says relative values
-///    are ignored, and Qt does so).
-/// 2. `~/.config/qBittorrent/qBittorrent.conf` — the default when
-///    `XDG_CONFIG_HOME` is unset. Still checked when XDG points
-///    elsewhere: this is diagnostics, and `path` in the result says
-///    which file actually matched.
-/// 3. `~/.var/app/org.qbittorrent.qBittorrent/config/qBittorrent/qBittorrent.conf`
-///    — the Flatpak sandbox equivalent of (2).
-///
-/// Duplicates (e.g. XDG_CONFIG_HOME == ~/.config) are removed.
+/// Candidate `qBittorrent.conf` locations, priority order (first readable
+/// regular file wins): `$XDG_CONFIG_HOME/qBittorrent/` (only when absolute
+/// — relative XDG values are ignored, as Qt does), `~/.config/qBittorrent/`
+/// (checked even when XDG points elsewhere; `path` says what matched),
+/// then the Flatpak equivalent. Duplicates removed.
 pub fn qbittorrent_conf_candidates(
     home: Option<&Path>,
     xdg_config_home: Option<&Path>,
@@ -147,18 +110,15 @@ pub fn qbittorrent_conf_candidates(
     out
 }
 
-/// Detect a host-local qBittorrent config from the process environment
-/// (`HOME`, `XDG_CONFIG_HOME`). `None` when no candidate is a readable
-/// regular file within the size cap — the normal case when qBittorrent
-/// only runs in the nyams stack, or was never run on this host.
+/// Detect from the process environment (`HOME`, `XDG_CONFIG_HOME`). `None`
+/// when no candidate is readable — the normal case when qBittorrent only
+/// runs in the nyams stack.
 pub fn detect_qbittorrent_local_config() -> Option<QbittorrentLocalConfig> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     detect_qbittorrent_local_config_in(home.as_deref(), xdg.as_deref())
 }
 
-/// [`detect_qbittorrent_local_config`] with injected paths, for tests
-/// and for callers that already resolved the user's home.
 pub fn detect_qbittorrent_local_config_in(
     home: Option<&Path>,
     xdg_config_home: Option<&Path>,
@@ -168,11 +128,9 @@ pub fn detect_qbittorrent_local_config_in(
         .find_map(|path| load_qbittorrent_local_config(path))
 }
 
-/// Load and parse one `qBittorrent.conf`. `None` when it is missing,
-/// unreadable, not a regular file (never block reading a FIFO/device),
-/// or larger than the config size cap. Invalid UTF-8 elsewhere in the
-/// file (e.g. a torrent save path) does not fail detection: decoding is
-/// lossy and the four wanted keys are ASCII-shaped.
+/// Load one `qBittorrent.conf`. `None` when missing, unreadable, not a
+/// regular file (never block on a FIFO/device), or over the size cap.
+/// Decoding is lossy: invalid UTF-8 elsewhere does not fail detection.
 pub fn load_qbittorrent_local_config(path: &Path) -> Option<QbittorrentLocalConfig> {
     if !fs::metadata(path).ok()?.is_file() {
         return None;
@@ -190,12 +148,10 @@ pub fn load_qbittorrent_local_config(path: &Path) -> Option<QbittorrentLocalConf
     Some(parse_qbittorrent_conf(&text, path))
 }
 
-/// Parse `qBittorrent.conf` text (Qt INI). Keys are honored only under
-/// `[Preferences]` or before any section header (hand-seeded files);
-/// same-named keys under other sections are ignored. Key matching is
-/// case-insensitive (hand edits), duplicate wanted keys are last-wins
-/// with a warning, and `;`/`#` comment and blank lines are skipped.
-/// Password-named keys are skipped before their value is touched.
+/// Parse Qt INI text. Keys honored only under `[Preferences]` or before
+/// any section header; matching is case-insensitive, duplicates last-wins
+/// with a warning. Password-named keys are skipped before their value
+/// is touched.
 pub fn parse_qbittorrent_conf(text: &str, path: &Path) -> QbittorrentLocalConfig {
     let mut out = QbittorrentLocalConfig {
         path: path.to_path_buf(),
@@ -206,8 +162,6 @@ pub fn parse_qbittorrent_conf(text: &str, path: &Path) -> QbittorrentLocalConfig
         warnings: Vec::new(),
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // None = before any section header (accept), Some(true) =
-    // [Preferences] (accept), Some(false) = other section (ignore).
     let mut in_preferences: Option<bool> = None;
     let mut seen: Vec<&'static str> = Vec::new();
 
@@ -228,9 +182,9 @@ pub fn parse_qbittorrent_conf(text: &str, path: &Path) -> QbittorrentLocalConfig
             continue; // not an assignment; not our file to police
         };
         let key = line[..eq].trim();
-        // Never bind, copy, or format a password value. This runs before
-        // the value slice is taken, and the allowlist below means every
-        // other unrecognized key's value is likewise never stored.
+        // Never bind/copy/format a password value; runs before the value
+        // slice is taken, and the allowlist means other keys' values are
+        // likewise never stored.
         if key.to_ascii_lowercase().contains("password") {
             continue;
         }
@@ -331,7 +285,6 @@ fn unquote(value: &str) -> String {
     out
 }
 
-/// Bound the length of a non-secret value echoed into a warning.
 fn truncate(value: &str) -> String {
     const MAX: usize = 32;
     if value.chars().count() <= MAX {

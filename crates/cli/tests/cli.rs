@@ -135,7 +135,6 @@ fn validate_services_did_you_mean() {
     let e = validate_services(&p(&["restart", "sonar"]).unwrap(), &known)
         .unwrap_err().to_string();
     assert!(e.contains("did you mean 'sonarr'"), "{e}");
-    // no compose yet: pass-through, no false rejection
     assert!(validate_services(&p(&["restart", "anything"]).unwrap(), &[]).is_ok());
     assert!(validate_services(&p(&["logs", "nope"]).unwrap(), &known).is_err());
 }
@@ -168,7 +167,6 @@ fn exit_codes() {
 
 #[test]
 fn extras_bool_eq_and_duplicates_rejected() {
-    // Extras after help/version forms are never silently ignored.
     for args in [
         vec!["-h", "extra"],
         vec!["--help", "start"],
@@ -178,7 +176,6 @@ fn extras_bool_eq_and_duplicates_rejected() {
     ] {
         assert!(p(&args).is_err(), "{args:?}");
     }
-    // Boolean flags take no =value, uniformly.
     for args in [
         vec!["dashboard", "--no-browser=x"],
         vec!["dashboard", "--open-browser=true"],
@@ -193,7 +190,6 @@ fn extras_bool_eq_and_duplicates_rejected() {
     ] {
         assert!(p(&args).is_err(), "{args:?}");
     }
-    // Duplicate value options are errors, not last-wins.
     assert!(p(&["dashboard", "--port", "1", "--port", "2"]).is_err());
     assert!(p(&["dashboard", "--port=1", "--port=2"]).is_err());
     assert!(p(&["logs", "sonarr", "--tail", "1", "--tail", "2"]).is_err());
@@ -202,7 +198,6 @@ fn extras_bool_eq_and_duplicates_rejected() {
 
 #[test]
 fn double_dash_and_tail_bounds() {
-    // `--` makes dash-named positionals possible.
     assert_eq!(
         p(&["restore", "--", "-backup.tgz"]).unwrap(),
         Command::Restore { file: "-backup.tgz".into(), yes: false }
@@ -220,7 +215,6 @@ fn double_dash_and_tail_bounds() {
         Command::Logs { service: "-weird".into(), follow: true, tail: None }
     );
     assert!(p(&["restore", "--", "a", "b"]).is_err());
-    // Tail bounds: 1..=10000.
     assert!(p(&["logs", "sonarr", "--tail", "0"]).is_err());
     assert!(p(&["logs", "sonarr", "--tail", "10001"]).is_err());
     assert!(p(&["logs", "sonarr", "--tail", "999999999"]).is_err());
@@ -234,8 +228,7 @@ fn double_dash_and_tail_bounds() {
 #[test]
 fn completions_cover_flags() {
     let bash = completion_script(Shell::Bash);
-    // logs case must be reachable (not shadowed by the service case)
-    // and offer its flags.
+    // logs case must not be shadowed by the service case.
     assert!(bash.contains("--follow --no-follow --tail"), "{bash}");
     assert!(bash.contains("--yes --media"), "{bash}");
     let fish = completion_script(Shell::Fish);
@@ -247,9 +240,7 @@ fn completions_cover_flags() {
 
 #[test]
 fn watchtower_legacy_name_validates_for_migration() {
-    // Watchtower is removed and absent from generated compose, but
-    // naming it must reach dispatch (migrate/remove/reject with the
-    // right exit code), not die as an unknown service (exit 2).
+    // Removed Watchtower: naming it reaches dispatch, not exit 2.
     let known = vec!["sonarr".to_string(), "radarr".to_string()];
     for args in [
         vec!["start", "watchtower"],
@@ -266,13 +257,11 @@ fn watchtower_legacy_name_validates_for_migration() {
             "{args:?}"
         );
     }
-    // A typo beside it is still rejected.
     assert!(validate_services(&p(&["start", "watchtower", "sonar"]).unwrap(), &known).is_err());
 }
 
 #[test]
 fn help_as_last_argument_and_empty_positionals() {
-    // Help after other arguments is help, not "unknown option".
     for args in [
         vec!["dashboard", "--port", "8765", "--help"],
         vec!["dashboard", "--no-browser", "-h"],
@@ -289,12 +278,10 @@ fn help_as_last_argument_and_empty_positionals() {
         p(&["dashboard", "--port", "8765", "--help"]).unwrap(),
         Command::Help { topic: Some("dashboard".into()) }
     );
-    // After `--`, --help is a positional name, not a flag.
     assert_eq!(
         p(&["logs", "--", "--help"]).unwrap(),
         Command::Logs { service: "--help".into(), follow: true, tail: None }
     );
-    // Empty positionals are usage errors, not podman/runtime errors.
     for args in [
         vec!["start", ""],
         vec!["status", "sonarr", ""],
@@ -306,7 +293,6 @@ fn help_as_last_argument_and_empty_positionals() {
     ] {
         assert!(p(&args).is_err(), "{args:?}");
     }
-    // Duplicate services collapse to one, order preserved.
     assert_eq!(
         p(&["restart", "sonarr", "radarr", "sonarr"]).unwrap(),
         Command::Restart { services: vec!["sonarr".into(), "radarr".into()] }
@@ -316,11 +302,9 @@ fn help_as_last_argument_and_empty_positionals() {
 #[test]
 fn help_text_matches_removed_watchtower_and_install_dir() {
     let main = help_text(None);
-    // Install-dir resolution is documented once, for every command.
     assert!(main.contains("NYAMS_INSTALL_DIR"), "{main}");
     assert!(main.contains("INSTALL_DIRECTORY"), "{main}");
     assert!(main.contains("never redirects"), "{main}");
-    // Watchtower: removed, not opt-in, update replaces it.
     assert!(main.contains("Watchtower is removed, not opt-in"), "{main}");
     assert!(main.contains("nyams update"), "{main}");
     for topic in COMMAND_NAMES {
@@ -333,15 +317,13 @@ fn help_text_matches_removed_watchtower_and_install_dir() {
     assert!(help_text(Some("doctor")).contains("removed, not opt-in"));
     assert!(help_text(Some("update")).contains("replaces Watchtower"));
     assert!(help_text(Some("start")).contains("never started"));
-    // Exit-code claims per command, not one generic blob: stop and
-    // status must not claim the start/restart reconcile exit, and
-    // status/update name their own exit-1 conditions.
+    // Per-command exit claims: stop/status must not claim the
+    // start/restart reconcile exit.
     assert!(!help_text(Some("stop")).contains("auto-reconcile failed"));
     assert!(!help_text(Some("status")).contains("auto-reconcile failed"));
     assert!(help_text(Some("status")).contains("exit 1"));
     assert!(help_text(Some("update")).contains("health gate"));
     assert!(help_text(Some("recycle")).contains("whole project"));
-    // completions is a listed command, not only an example.
     assert!(main.contains("completions    Print"), "{main}");
     assert!(main.contains("Exit codes: 0"), "{main}");
 }
@@ -354,8 +336,7 @@ fn completions_cover_short_flags_and_zsh_logs() {
     let bash = completion_script(Shell::Bash);
     assert!(bash.contains("--yes -y") || bash.contains("-y"), "{bash}");
     let zsh = completion_script(Shell::Zsh);
-    // zsh logs branch must not be shadowed by the service case:
-    // the logs case comes first and offers flags + services.
+    // zsh logs branch must not be shadowed by the service case.
     let logs_at = zsh.find("logs)").expect("zsh logs case");
     let service_at = zsh.find("start|stop|").expect("zsh service case");
     assert!(logs_at < service_at, "{zsh}");
@@ -376,4 +357,38 @@ fn readme_matches_removed_watchtower_and_install_dir() {
     ] {
         assert!(!readme.contains(stale), "README still says: {stale}");
     }
+}
+
+#[test]
+fn flag_like_value_is_missing_value_not_a_filename() {
+    // `--verify --list` used to verify a file literally named
+    // `--list`; the `=` form remains the way to name such a file.
+    for args in [
+        vec!["backup", "--verify", "--list"],
+        vec!["backup", "--verify", "--media"],
+        vec!["dashboard", "--port", "--no-browser"],
+        vec!["logs", "sonarr", "--tail", "--follow"],
+    ] {
+        let e = p(&args).unwrap_err();
+        assert!(e.0.contains("requires a value"), "{args:?}: {e}");
+    }
+    assert!(matches!(
+        p(&["backup", "--verify=--list"]).unwrap(),
+        Command::Backup { verify: Some(_), .. }
+    ));
+}
+
+#[test]
+fn suggest_prefix_and_compose_comment_and_quoted_keys() {
+    assert_eq!(suggest("dash", COMMAND_NAMES), Some("dashboard"));
+    assert_eq!(suggest("sync", COMMAND_NAMES), Some("sync-prowlarr"));
+    assert_eq!(suggest("back", COMMAND_NAMES), Some("backup"));
+    assert_eq!(suggest("jelly", &["jellyfin", "sonarr"]), Some("jellyfin"));
+    let yaml = "services: # the stack\n  sonarr:\n    image: x\n  \"radarr\":\n    image: y\n  'lidarr':\n  \"a:b\":\nnetworks:\n  nyams:\n";
+    assert_eq!(service_names_from_compose(yaml), vec!["lidarr", "radarr", "sonarr"]);
+    // No bash-completion package dependency; files complete as files.
+    let bash = completion_script(Shell::Bash);
+    assert!(bash.contains("declare -F _init_completion"), "{bash}");
+    assert!(bash.contains("compgen -f"), "{bash}");
+    assert!(!completion_script(Shell::Zsh).contains("VPN masking"));
 }

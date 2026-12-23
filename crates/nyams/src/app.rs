@@ -1,37 +1,7 @@
-//! CLI dispatch: parse argv, validate, route to the operation modules.
-//!
-//! Exit codes (nyams_cli::exit): 0 ok / cancelled-by-user, 1 runtime
-//! failure, 2 usage error (parse failure, unknown service). Runtime
-//! errors go to stderr as plain `error: <msg>` (bundled reports
-//! opening with `info:`/`warning:` notes print as-is, see
-//! `format_error`); prompts and normal output to stdout.
-//!
-//! Module contract this file dispatches against (all take `&App`
-//! first unless noted; `Ok(String)` is printed to stdout by `finish`,
-//! `Err(String)` = failure exit 1):
-//!   stack::{start,stop,restart,recycle}(&App, &[String])
-//!       -> Result<String, String>
-//!   stack::remove(&App) -> Result<String, String>  // all + networks
-//!   stack::status_text(&App, &[String]) -> Result<(String, bool), String>
-//!       // bool = every checked service is up (drives exit 0 vs 1)
-//!   stack::logs(&App, &str, follow: bool, tail: u32)
-//!       -> Result<String, String>
-//!   stack::regenerate(&App)  // not CLI-dispatched: owned by the
-//!       // configure/dashboard save path, no command maps to it
-//!   reconcile::sync_prowlarr(&App) -> Result<String, String>
-//!   dashboard_api::serve(App, port: Option<u16>, open_browser: bool)
-//!       -> Result<(), String>
-//!   autostart::{enable,disable}(&App) -> Result<String, String>
-//!   autostart::status_with_code(&App) -> (String, bool)
-//!       // bool = autostart actually enabled (drives exit 0 vs 1)
-//!   backup_ops::backup(&App, Option<PathBuf>, media: bool, list: bool,
-//!                      verify: Option<PathBuf>) -> Result<String, String>
-//!       // precedence verify > list > create lives in backup_ops
-//!   backup_ops::restore(&App, &Path, yes: bool) -> Result<String, String>
-//!   doctor_ops::doctor(&App, json: bool, fix: bool) -> i32
-//!   update::update(&App, &[String]) -> Result<String, String>
-//!   vpn::check_vpn(&App) -> Result<String, String>
-//!       // verdict is in the text; only PASS exits 0 (see dispatch)
+//! CLI dispatch: parse argv, validate, route to operation modules.
+//! Exit codes (nyams_cli::exit): 0 ok/cancelled, 1 runtime failure,
+//! 2 usage error. Errors to stderr (see `format_error`); prompts and
+//! normal output to stdout.
 //!
 //! Confirmations live here, not in the operation modules: those stay
 //! non-interactive. Cancel is always exit 0.
@@ -45,12 +15,11 @@ use crate::{
     autostart, backup_ops, dashboard_api, doctor_ops, reconcile, stack, update, vpn, App,
 };
 
-/// Run a mutating CLI operation under the inter-process install
-/// lock (see `install_lock`): a dashboard job or another CLI already
-/// mutating this install makes this command fail fast naming the
-/// holder, instead of interleaving on .env/compose/containers.
-/// Read-only commands never come through here. Internal operation
-/// functions must not re-acquire (flock conflicts with itself).
+/// Run a mutating operation under the install lock (see
+/// `install_lock`): fail fast naming the holder instead of
+/// interleaving on .env/compose/containers. Read-only commands
+/// never come through here; callees must not re-acquire (flock
+/// conflicts with itself).
 fn locked<T>(
     app: &App,
     label: &str,
@@ -110,9 +79,8 @@ fn dispatch(cmd: Command) -> i32 {
     let app = match App::load() {
         Ok(app) => app,
         Err(e) => {
-            // Doctor must diagnose a corrupt .env, not die on it:
-            // run it against the on-disk files with a fallback
-            // context, surface the load error, force exit 1, and
+            // Doctor diagnoses a corrupt .env, not dies on it:
+            // fallback context, surface load error, exit 1, and
             // never --fix from default config.
             if let Command::Doctor { json, fix } = &cmd {
                 let (json, fix) = (*json, *fix);
@@ -120,11 +88,8 @@ fn dispatch(cmd: Command) -> i32 {
                 if fix {
                     eprintln!("warning: doctor --fix skipped: config is corrupt, fix .env first");
                 }
-                // Same install-dir resolution as load: doctor must
-                // diagnose the install that failed to load, never a
-                // CWD-relative guess when NYAMS_INSTALL_DIR/HOME are
-                // empty. Unresolvable = exit 1, no diagnosis of the
-                // wrong directory dressed up as this install's.
+                // Same resolution as load: diagnose the install that
+                // failed, never a CWD guess. Unresolvable = exit 1.
                 let app = match App::load_fallback() {
                     Ok(app) => app,
                     Err(fallback_err) => {
@@ -139,13 +104,10 @@ fn dispatch(cmd: Command) -> i32 {
         }
     };
 
-    // Validate named services against the compose file on disk.
-    // No compose file (or unreadable) = empty list = accept all,
-    // per nyams_cli::validate_services pass-through semantics. The
-    // legacy name `watchtower` is always accepted there: it is no
-    // longer in the generated compose, but naming it must still reach
-    // the stack/update code that migrates/removes/rejects it with a
-    // clear message instead of dying as an unknown service.
+    // No/unreadable compose = accept all (validate_services
+    // pass-through). Legacy `watchtower` is always accepted there so
+    // naming it reaches the migrate/remove/reject code, not an
+    // unknown-service error.
     let known = compose_service_names(&app.compose_path());
     if let Err(e) = nyams_cli::validate_services(&cmd, &known) {
         eprintln!("{e}");
@@ -157,11 +119,9 @@ fn dispatch(cmd: Command) -> i32 {
         | Command::CompleteServices => unreachable!("handled above"),
 
         Command::Bare => {
-            // Start the stack if configured, then serve the dashboard
-            // in the foreground either way (first run = setup panel).
-            // Opening the dashboard anyway must not launder a failed
-            // start into exit 0: once the dashboard exits, the
-            // command still reports the start failure.
+            // Start if configured, serve dashboard either way (first
+            // run = setup panel). A failed start must not be
+            // laundered into exit 0 by the dashboard opening.
             let mut start_failed = false;
             if app.compose_path().exists() {
                 // Locked like `nyams start`; if another operation
@@ -184,8 +144,6 @@ fn dispatch(cmd: Command) -> i32 {
         }
 
         Command::Install => {
-            // Configure wizard only; the dashboard writes config,
-            // regenerates compose and starts the stack itself.
             if let Err(e) = ensure_install_dir(&app) {
                 return fail(e);
             }
@@ -215,8 +173,6 @@ fn dispatch(cmd: Command) -> i32 {
             stack::restart(&app, &services)
         })),
 
-        // Recycle = destroy + recreate containers (named ones are
-        // removed and recreated, not merely restarted).
         Command::Recycle { services } => finish(locked(&app, "nyams recycle", || {
             stack::recycle(&app, &services)
         })),
@@ -255,8 +211,7 @@ fn dispatch(cmd: Command) -> i32 {
                 println!("Cancelled.");
                 return exit::OK;
             }
-            // Media gets a second, typed confirmation. --yes skips both
-            // (documented as "skip confirmation" in the completions).
+            // Media gets a second, typed confirmation; --yes skips both.
             if media && !yes {
                 let answer = prompt("Type \"destroy\" to permanently delete the media directory: ");
                 if nyams_cli::typed_confirm(answer.as_deref(), "destroy") != Confirm::Proceed {
@@ -274,8 +229,6 @@ fn dispatch(cmd: Command) -> i32 {
         }
 
         Command::Status { services } => match stack::status_text(&app, &services) {
-            // Table always goes to stdout; exit 1 when any
-            // desired/named service is down.
             Ok((text, all_up)) => {
                 print_text(&text);
                 if all_up { exit::OK } else { exit::FAILURE }
@@ -296,7 +249,6 @@ fn dispatch(cmd: Command) -> i32 {
         })),
 
         Command::CheckVpn => match vpn::check_vpn(&app) {
-            // Exit 0 only on PASS; FAIL and UNKNOWN exit 1.
             Ok(text) => {
                 let ok = vpn::verdict_ok(&text);
                 print_text(&text);
@@ -320,12 +272,10 @@ fn dispatch(cmd: Command) -> i32 {
         }
 
         Command::Restore { file, yes } => {
-            // backup_ops owns the confirmation (it carries the
-            // runnable-config warning); --yes still prints it. The
-            // lock covers staging + prompt + swap as one operation:
-            // a second mutator must not start against the tree
-            // being swapped, and the busy message names the restore
-            // while the user is still deciding.
+            // backup_ops owns the confirmation (runnable-config
+            // warning; --yes still prints it). Lock covers staging +
+            // prompt + swap: no second mutator against the tree
+            // being swapped.
             finish(locked(&app, "nyams restore", || {
                 backup_ops::restore(&app, &file, yes)
             }))
@@ -355,7 +305,6 @@ fn dispatch(cmd: Command) -> i32 {
                 locked(&app, "nyams autostart disable", || autostart::disable(&app))
             }
             AutostartAction::Status => {
-                // Exit 0 only when autostart is actually enabled.
                 let (text, ok) = autostart::status_with_code(&app);
                 print_text(&text);
                 return if ok { exit::OK } else { exit::FAILURE };
@@ -364,7 +313,6 @@ fn dispatch(cmd: Command) -> i32 {
     }
 }
 
-/// Service names from a compose file; empty on missing/unreadable.
 fn compose_service_names(compose_path: &std::path::Path) -> Vec<String> {
     match std::fs::read_to_string(compose_path) {
         Ok(yaml) => nyams_cli::service_names_from_compose(&yaml),
@@ -372,11 +320,9 @@ fn compose_service_names(compose_path: &std::path::Path) -> Vec<String> {
     }
 }
 
-/// `__complete-services`: never load config, never error. Install
-/// dir resolution is exactly `App::load`'s (NYAMS_INSTALL_DIR wins,
-/// empty counts as unset, `INSTALL_DIRECTORY` in `.env` is not a
-/// redirect) — completion must offer the services of the install
-/// the command will actually act on. Unresolvable = no completions,
+/// `__complete-services`: never load config, never error. Same
+/// install-dir resolution as `App::load`, so completion offers the
+/// install the command will act on; unresolvable = no completions,
 /// never a CWD-relative compose file.
 fn complete_service_names() -> Vec<String> {
     complete_service_names_from(
@@ -432,21 +378,14 @@ fn fail(message: String) -> i32 {
 }
 
 /// Render a failure for stderr. Operations bundle progress notes
-/// ahead of the actual failure in one `Err` string (e.g. `nyams
-/// start`: info-level Watchtower migration note, status lines, then
-/// the reconcile failure, which states itself in the body).
-/// Prefixing the whole blob would label the first — informational —
-/// line `error:`, and prefixing the first non-note line would just
-/// move the mislabel onto a status line. So a message opening with
-/// `info:`/`warning:` lines is printed as-is; any other message
-/// gets the plain `error:` prefix as before.
+/// ahead of the failure in one `Err` string; prefixing would
+/// mislabel the first info/status line `error:`. So messages
+/// opening with `info:`/`warning:` print as-is; others get the
+/// plain `error:` prefix.
 fn format_error(message: &str) -> String {
     let first = message.lines().next().unwrap_or("").trim_start();
     if first.starts_with("info:")
         || first.starts_with("warning:")
-        // Multi-line reports state their failure in the body;
-        // prefixing would mislabel the first status/info line
-        // ("error: Containers started successfully.").
         || message.contains('\n')
     {
         message.to_string()
@@ -455,7 +394,6 @@ fn format_error(message: &str) -> String {
     }
 }
 
-/// Post-start side effects that must not fail the command.
 #[allow(dead_code)]
 fn best_effort(label: &str, result: Result<(), String>) {
     if let Err(e) = result {
@@ -470,7 +408,6 @@ fn print_text(text: &str) {
     }
 }
 
-/// Read one line from stdin; None on EOF/error (treated as cancel).
 fn prompt(message: &str) -> Option<String> {
     print!("{message}");
     let _ = std::io::stdout().flush();
@@ -481,7 +418,6 @@ fn prompt(message: &str) -> Option<String> {
     }
 }
 
-/// Default-No y/N confirmation; `--yes` skips the prompt entirely.
 fn confirm_yes_no(message: &str, yes_flag: bool) -> bool {
     if yes_flag {
         return true;
@@ -514,7 +450,6 @@ mod tests {
     #[test]
     fn bare_exit_keeps_start_failure_a_failure() {
         assert_eq!(bare_exit(false, Ok(())), exit::OK);
-        // Dashboard opened anyway and exited cleanly: still exit 1.
         assert_eq!(bare_exit(true, Ok(())), exit::FAILURE);
         assert_eq!(bare_exit(false, Err("bind failed".into())), exit::FAILURE);
         assert_eq!(bare_exit(true, Err("bind failed".into())), exit::FAILURE);
@@ -538,7 +473,6 @@ mod tests {
         )
         .unwrap();
         let home = Some(root.clone().into_os_string());
-        // NYAMS_INSTALL_DIR wins over the default install.
         assert_eq!(
             complete_service_names_from(
                 Some(custom.clone().into_os_string()),
@@ -571,12 +505,10 @@ mod tests {
         let out = format_error(msg);
         assert_eq!(out, msg);
         assert!(!out.contains("error:"), "{out}");
-        // Leading warnings keep their level too.
         assert_eq!(
             format_error("warning: compose drift\npodman up failed"),
             "warning: compose drift\npodman up failed"
         );
-        // Plain failures are prefixed exactly as before.
         assert_eq!(format_error("podman up failed"), "error: podman up failed");
         assert_eq!(
             format_error("Containers started successfully.\nreconcile failed"),

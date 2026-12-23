@@ -1,13 +1,8 @@
-//! `custom-services.yml` loading: the user's extra compose services.
+//! `custom-services.yml` loading: the user's extra compose services,
+//! parsed on every compose regeneration and merged in, so they survive
+//! start/restart/save instead of being silently orphaned.
 //!
-//! Legacy installs carry this file next to `.env`; the Rust rewrite
-//! previously regenerated compose without it, silently orphaning
-//! those containers. It is now parsed on every compose regeneration
-//! (shared `stack::compose_config`) and merged into the generated
-//! compose file, so custom services survive start/restart/save.
-//!
-//! This is a deliberately small YAML subset — the shape the Python
-//! wizard wrote and users hand-edit:
+//! A deliberately small YAML subset (the shape users hand-edit):
 //!
 //! ```yaml
 //! services:
@@ -22,29 +17,20 @@
 //!       # or list form:  - KEY=value
 //! ```
 //!
-//! Allowlist, not denylist (mirrors Python `custom_services.py`):
-//! only `image`, `container_name` (= service name), `ports`,
-//! `volumes`, `environment` keys are accepted. `privileged`,
-//! `devices`, `cap_add`, `network_mode`, `env_file`, `command`,
-//! `entrypoint`, `user`, … are rejected by name. Anchors, tags,
-//! block scalars and flow mappings are rejected with a clear error
-//! instead of being mis-parsed. Safety validation of the parsed
-//! services (loopback-only ports, volume roots, no secret
-//! interpolation) lives in the compose crate's `render`, so direct
-//! API callers get the same guarantees.
+//! Allowlist, not denylist: only `image`, `container_name` (= service
+//! name), `ports`, `volumes`, `environment`. `privileged`, `devices`,
+//! `cap_add`, `network_mode`, `env_file`, `command`, … are rejected by
+//! name; anchors/tags/block scalars/flow mappings error instead of being
+//! mis-parsed. Port/volume/interpolation safety validation also lives in
+//! compose `render`, so direct API callers get the same guarantees.
 //!
-//! Volume secret-mount defence is layered here because this module
-//! knows the on-disk layout: parsing rejects install-relative
-//! mounts of `config/` (except the service's own `config/<name>`),
-//! `data/` (except `data/<name>`), `backups/`, `.env*` and other
-//! secret-bearing files, plus any interpolation other than the
-//! `${MEDIA_DIRECTORY}`/`${INSTALL_DIRECTORY}` source root (target
-//! and suffix included — compose interpolates the whole string).
-//! Loading additionally canonicalizes existing volume sources, so a
-//! symlink inside the install/media tree cannot escape to `$HOME`,
-//! `/etc`, the podman socket dir, or back into the install's secret
-//! areas. This file can arrive via backup restore, i.e. it is not
-//! necessarily authored by the person running it.
+//! Volume defence is layered here (this module knows the on-disk layout):
+//! install-relative mounts of other services' `config/`/`data/`,
+//! `backups/`, `.env*` are rejected, as is any interpolation beyond the
+//! source root (compose interpolates the whole string). Loading
+//! canonicalizes existing sources so a symlink cannot escape to `$HOME`,
+//! `/etc`, the podman socket, or back into secret areas. This file can
+//! arrive via backup restore — not necessarily authored by its runner.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -56,19 +42,15 @@ use nyams_compose::{CustomService, PortSpec};
 const MAX_BYTES: u64 = 256 << 10;
 const ALLOWED_KEYS: &[&str] = &["image", "container_name", "ports", "volumes", "environment"];
 
-/// Load `<install_dir>/custom-services.yml`. Missing/empty file = no
-/// custom services. A present-but-invalid file is an error: starting
-/// without the user's services (orphaning their containers) must
-/// never happen silently.
+/// Missing/empty file = no custom services. Present-but-invalid is an
+/// error: starting without the user's services must never be silent.
 pub fn load_custom_services(install_dir: &Path) -> Result<Vec<CustomService>, String> {
     load_custom_services_with_media(install_dir, None)
 }
 
-/// As `load_custom_services`, plus the configured media directory so
-/// `${MEDIA_DIRECTORY}` volume sources can be canonicalized and
-/// checked for symlink escape. Callers that know the media dir
-/// (stack regeneration) should prefer this: without it, media-root
-/// symlink escapes can only be caught lexically.
+/// As `load_custom_services`, plus the media directory so media-root
+/// volume sources can be canonicalized against symlink escape. Without
+/// it, media escapes are caught only lexically.
 pub fn load_custom_services_with_media(
     install_dir: &Path,
     media_dir: Option<&Path>,
@@ -92,9 +74,8 @@ pub fn load_custom_services_with_media(
             meta.len()
         ));
     }
-    // Bounded read from the opened handle: a swap to a FIFO/huge
-    // file between the metadata check and the read cannot block or
-    // OOM the loader.
+    // Bounded read from the opened handle: a swap to a FIFO/huge file
+    // between metadata check and read cannot block or OOM the loader.
     let mut text = String::new();
     fs::File::open(&path)
         .and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text))
@@ -116,8 +97,8 @@ pub fn load_custom_services_with_media(
     Ok(services)
 }
 
-/// Every `$VAR`/`${VAR...}` reference with its byte position (`$$`
-/// is compose's escaped literal dollar and is skipped).
+/// Every `$VAR`/`${VAR...}` reference with byte position (`$$` is compose's
+/// escaped literal dollar, skipped).
 fn interpolation_refs(value: &str) -> Vec<(usize, String)> {
     let bytes = value.as_bytes();
     let mut refs = Vec::new();
@@ -150,9 +131,8 @@ fn interpolation_refs(value: &str) -> Vec<(usize, String)> {
     refs
 }
 
-/// Split `source:target[:mode]` the way compose validation does.
-/// `None` = malformed; compose render reports that precisely, this
-/// module only needs the source for secret-mount checks.
+/// Split `source:target[:mode]`; `None` = malformed (compose render
+/// reports that precisely; here only the source is needed).
 fn volume_source(volume: &str) -> Option<&str> {
     let mut parts: Vec<&str> = volume.split(':').collect();
     if matches!(
@@ -170,7 +150,6 @@ fn volume_source(volume: &str) -> Option<&str> {
     Some(parts[0])
 }
 
-/// If `source` is rooted at `${VAR}`/`$VAR`, return (var, rest).
 fn rooted_source(source: &str) -> Option<(&'static str, &str)> {
     for var in ["MEDIA_DIRECTORY", "INSTALL_DIRECTORY"] {
         for prefix in [format!("${{{var}}}"), format!("${var}")] {
@@ -184,18 +163,16 @@ fn rooted_source(source: &str) -> Option<(&'static str, &str)> {
     None
 }
 
-/// Path components with empty/`.` dropped (`..` is rejected by the
-/// caller before this is trusted).
+/// Components with empty/`.` dropped (`..` rejected by the caller).
 fn components(rest: &str) -> Vec<&str> {
     rest.split('/')
         .filter(|c| !c.is_empty() && *c != ".")
         .collect()
 }
 
-/// Install-relative volume source must not reach nyams' secrets:
-/// other services' config/data, backups (archives contain `.env`),
-/// `.env*`, or nyams' own state/compose files. A service may mount
-/// its own `config/<name>` / `data/<name>` subtree.
+/// Install-relative sources must not reach secrets: other services'
+/// config/data, backups (contain `.env`), `.env*`, state/compose files.
+/// Own `config/<name>` / `data/<name>` allowed.
 fn check_install_rest(service: &str, rest: &[&str], volume: &str) -> Result<(), String> {
     let reject = |why: &str| {
         Err(format!(
@@ -213,7 +190,7 @@ fn check_install_rest(service: &str, rest: &[&str], volume: &str) -> Result<(), 
             // Sonarr disabled/external) must not claim that
             // built-in's config/data as its "own" directory.
             const BUILTIN_DIRS: &[&str] = &[
-                "jellyfin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr",
+                "jellyfin", "ferrofin", "emby", "plex", "silo", "qbittorrent", "sabnzbd", "sonarr",
                 "radarr", "lidarr", "prowlarr", "bazarr", "flaresolverr", "seerr",
                 "unpackerr", "recyclarr", "watchtower", "gluetun",
             ];
@@ -250,15 +227,12 @@ fn check_install_rest(service: &str, rest: &[&str], volume: &str) -> Result<(), 
     Ok(())
 }
 
-/// Lexical volume checks, applied at parse time to every service
-/// (disabled ones too: a dangerous mount must fail loudly when the
-/// file is read, not when someone toggles the service on).
+/// Lexical volume checks at parse time, disabled services too: a
+/// dangerous mount fails when read, not when toggled on.
 fn validate_volume_lexical(service: &str, volume: &str) -> Result<(), String> {
-    // Compose interpolates the WHOLE volume string: the only legal
-    // reference is the media/install root at position 0. A secret
-    // in the target (`/x:/${SONARR_API_KEY}`) or suffix
-    // (`${MEDIA_DIRECTORY}/${SONARR_API_KEY}:/x`) would land in the
-    // mount path, visible in /proc/mounts and podman inspect.
+    // Compose interpolates the WHOLE volume string: only the root at
+    // position 0 is legal. A secret in target/suffix would land in the
+    // mount path, visible in /proc/mounts and inspect.
     for (pos, var) in interpolation_refs(volume) {
         let root_ok = pos == 0
             && matches!(var.as_str(), "MEDIA_DIRECTORY" | "INSTALL_DIRECTORY")
@@ -291,15 +265,10 @@ fn validate_volume_lexical(service: &str, volume: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonical form of `path`, resolving symlinks in the nearest
-/// existing ancestor when the tail does not exist yet (a volume
-/// source dir is often created by the container on first start).
-/// A dangling symlink ancestor is resolved through its target too:
-/// canonicalize fails on it, but a bind mount would still follow
-/// it (and create the target), so treating it as a plain in-tree
-/// name would let `install/mine -> /etc/…` escape. Depth-capped
-/// so a symlink loop fails closed, not a hang. Mirrors
-/// `canonical_nearest` in the compose crate's volume validation.
+/// Canonical form, resolving symlinks in the nearest existing ancestor.
+/// Dangling symlink ancestors resolve through their target: canonicalize
+/// fails on them, but a bind mount would follow (and create) the target.
+/// Depth-capped: a loop fails closed. Mirrors compose's `canonical_nearest`.
 fn canonical_nearest(path: &Path) -> PathBuf {
     fn inner(path: &Path, depth: u32) -> PathBuf {
         if depth > 40 {
@@ -344,10 +313,9 @@ fn canonical_nearest(path: &Path) -> PathBuf {
     inner(path, 0)
 }
 
-/// On-disk volume checks at load time: literal install paths get
-/// the same secret-mount rules as `${INSTALL_DIRECTORY}` ones, and
-/// existing sources are canonicalized so symlinks cannot escape
-/// their root or sneak back into the install's secret areas.
+/// On-disk checks: literal install paths get the same secret-mount rules
+/// as `${INSTALL_DIRECTORY}` ones; existing sources are canonicalized so
+/// symlinks cannot escape or sneak back into secret areas.
 fn validate_volume_on_disk(
     service: &CustomService,
     volume: &str,
@@ -357,7 +325,6 @@ fn validate_volume_on_disk(
     let Some(source) = volume_source(volume) else {
         return Ok(());
     };
-    // Named volume: no separators, no interpolation.
     if !source.contains('/') && !source.contains('$') {
         return Ok(());
     }
@@ -374,8 +341,7 @@ fn validate_volume_on_disk(
                 Some(canonical_nearest(media)),
                 "media",
             ),
-            // Media root unknown to this caller: lexical checks
-            // already ran; symlink containment needs the root.
+            // Media root unknown here: lexical checks already ran.
             None => return Ok(()),
         },
         Some(_) => unreachable!("rooted_source only yields the two roots"),
@@ -384,8 +350,8 @@ fn validate_volume_on_disk(
                 return Ok(()); // relative: compose render rejects
             }
             let literal = Path::new(source);
-            // Literal path under the install (lexically, before any
-            // symlink resolution) gets the secret-mount rules.
+            // Literal install path gets the secret-mount rules lexically,
+            // before symlink resolution.
             for base in [install_dir, install_canon.as_path()] {
                 if let Ok(rest) = literal.strip_prefix(base) {
                     let rest: Vec<&str> = rest
@@ -403,7 +369,6 @@ fn validate_volume_on_disk(
             (canonical_nearest(literal), root, "media")
         }
     };
-    // Symlink escape: the resolved source must stay under its root.
     if let Some(root) = &root_canon {
         if resolved != *root && !resolved.starts_with(root) {
             return Err(format!(
@@ -415,11 +380,9 @@ fn validate_volume_on_disk(
             ));
         }
     }
-    // Wherever it came from, a source resolving into the install
-    // must pass the secret-mount rules on its resolved rest
-    // (e.g. config/<own> symlinked to ../backups or config/sonarr).
-    // Equal to, or an ancestor of, the install dir (media root
-    // above the install) exposes the whole tree, .env included.
+    // A source resolving into the install must pass the secret-mount rules
+    // on its resolved rest (e.g. config/<own> -> ../backups). Equal to or
+    // an ancestor of the install exposes the whole tree, .env included.
     if install_canon.starts_with(&resolved) {
         return check_install_rest(&service.name, &[], volume);
     }
@@ -428,8 +391,7 @@ fn validate_volume_on_disk(
             .components()
             .map(|c| c.as_os_str().to_str().unwrap_or(""))
             .collect();
-        // Media legitimately inside the install (install/media/…)
-        // is not a secret area; check_install_rest allows it.
+        // Media legitimately inside the install is not a secret area.
         check_install_rest(&service.name, &rest, volume)?;
     }
     Ok(())
@@ -497,7 +459,6 @@ fn scalar(raw: &str, ctx: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-/// Flow list `[a, b]` or a single scalar, as list items.
 fn flow_or_scalar(raw: &str, ctx: &str) -> Result<Vec<String>, String> {
     let raw = raw.trim();
     if let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
@@ -548,8 +509,8 @@ fn parse_port(raw: &str, service: &str) -> Result<PortSpec, String> {
                 .parse::<u16>()
                 .map_err(|_| format!("{ctx}: invalid container port"))?,
         ),
-        // Bare container port: host_ip stays None and compose render
-        // rejects it (would bind 0.0.0.0) with the loopback message.
+        // Bare container port: host_ip stays None and render rejects it
+        // (would bind 0.0.0.0) with the loopback message.
         None => (first, first),
     };
     if numbers.next().is_some() {
@@ -572,14 +533,12 @@ struct RawService {
     environment: BTreeMap<String, String>,
 }
 
-/// Parse the subset described in the module docs.
 pub fn parse_custom_services(text: &str) -> Result<Vec<CustomService>, String> {
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mut services: Vec<(String, RawService)> = Vec::new();
     let mut in_services = false;
-    // Current list/map key collecting indented entries, per service.
     let mut collecting: Option<&'static str> = None;
 
     for (lineno, raw_line) in text.lines().enumerate() {
@@ -617,7 +576,6 @@ pub fn parse_custom_services(text: &str) -> Result<Vec<CustomService>, String> {
         }
 
         if indent == 2 {
-            // Service name.
             let Some(name) = content.strip_suffix(':') else {
                 return Err(format!(
                     "line {line_no}: expected a service name ending in ':'"
@@ -862,7 +820,6 @@ services:
             "${INSTALL_DIRECTORY}:/x",
             "${INSTALL_DIRECTORY}/./config:/x",
             "${MEDIA_DIRECTORY}/../config:/x",
-            // Interpolation outside the source root: target + suffix.
             "${MEDIA_DIRECTORY}/x:/${SONARR_API_KEY}",
             "${MEDIA_DIRECTORY}/${SONARR_API_KEY}:/x",
             "${MEDIA_DIRECTORY}/x:/x:${SONARR_API_KEY}",
@@ -873,8 +830,7 @@ services:
                 "must reject {volume}"
             );
         }
-        // Impersonation: a custom service named like a built-in
-        // must not claim that built-in's config as its own.
+        // A custom service named like a built-in must not claim its config.
         assert!(parse_custom_services(
             "services:\n  sonarr:\n    image: docker.io/library/nginx:latest\n    \
              volumes:\n      - \"${INSTALL_DIRECTORY}/config/sonarr:/config\"\n"
@@ -913,10 +869,8 @@ services:
         }
         fs::create_dir_all(install.join("backups")).unwrap();
         fs::create_dir_all(media.join("mine")).unwrap();
-        // Symlinks: install/mine -> outside, media/link -> outside,
-        // config/mine -> ../backups (secret area via own-name path),
-        // install/dangle -> outside/not-created (dangling: a bind
-        // mount would follow it and create the target).
+        // Symlink escapes: to outside, into secret areas via own-name
+        // path, and dangling (a bind mount would create the target).
         std::os::unix::fs::symlink(&outside, install.join("mine")).unwrap();
         std::os::unix::fs::symlink(&outside, media.join("link")).unwrap();
         fs::create_dir_all(install.join("config")).unwrap();
@@ -942,11 +896,9 @@ services:
                 "{volume}: {err}"
             );
         }
-        // Literal path into the install's backups: parse alone
-        // cannot know the install root, load must catch it.
+        // Literal backups path: only load (knows the install root) catches it.
         write(&format!("{}/backups:/x:ro", install.display()));
         assert!(load_custom_services_with_media(&install, Some(&media)).is_err());
-        // Legit media subdir loads fine.
         write("${MEDIA_DIRECTORY}/mine:/media:ro");
         assert_eq!(
             load_custom_services_with_media(&install, Some(&media))
@@ -954,8 +906,7 @@ services:
                 .len(),
             1
         );
-        // Media root above the install: mounting it exposes the
-        // whole install tree.
+        // Media root above the install exposes the whole tree.
         write("${MEDIA_DIRECTORY}:/x:ro");
         assert!(load_custom_services_with_media(&install, Some(&root)).is_err());
         let _ = fs::remove_dir_all(&root);

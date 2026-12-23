@@ -115,7 +115,6 @@ fn planted_sidecar_symlink_refused_target_untouched() {
     symlink(&important, dest.join("nyams-backup-1700000000.tar.gz.sha256")).unwrap();
     assert!(create_backup(&opts(&install, &dest)).is_err());
     assert_eq!(fs::read_to_string(&important).unwrap(), "do not truncate");
-    // Nothing published: no archive next to the planted link.
     assert!(!dest.join("nyams-backup-1700000000.tar.gz").exists());
 }
 
@@ -139,8 +138,7 @@ fn planted_archive_symlink_and_same_epoch_rerun_refused() {
 
 #[test]
 fn preflight_sparse_over_8gib_no_panic() {
-    // A sparse >8GiB file: preflight must size it without reading it
-    // (and the tar header encoding is unit-tested in the crate).
+    // Sparse >8GiB: preflight sizes it without reading it.
     let root = tmp("sparse");
     let (install, dest) = seed(&root);
     let big = install.join("big.mkv");
@@ -154,7 +152,6 @@ fn preflight_sparse_over_8gib_no_panic() {
 
 #[test]
 fn external_media_tree_included_under_media_prefix() {
-    // Default layout: media outside the install dir.
     let root = tmp("extmedia");
     let (install, dest) = seed(&root);
     let media = root.join("media");
@@ -182,7 +179,6 @@ fn external_media_tree_included_under_media_prefix() {
     );
 }
 
-/// Minimal zip writer for legacy fixtures (stored + deflate).
 fn write_zip(path: &Path, members: &[(&str, &[u8], bool)]) {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
@@ -284,15 +280,121 @@ fn legacy_zip_verify_and_extract() {
         fs::metadata(staging.join(".env")).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    // Corrupted member data fails CRC verification.
     let mut bytes = fs::read(&zip).unwrap();
     let pos = bytes.windows(4).position(|w| w == b"PUID").unwrap();
     bytes[pos] ^= 0xff;
     let bad = root.join("bad.zip");
     fs::write(&bad, &bytes).unwrap();
     assert!(verify_backup(&bad).is_err());
-    // Unsafe member path refused.
     let evil = root.join("evil.zip");
     write_zip(&evil, &[(".env", b"x", false), ("../escape", b"x", false)]);
     assert!(verify_backup(&evil).is_err());
+}
+
+#[test]
+fn backslash_filename_roundtrips_as_one_file() {
+    // `a\b` is a single Unix filename; it used to be rewritten to
+    // `a/b` in the archive, corrupting the restore layout.
+    let root = tmp("backslash"); let (install, dest) = seed(&root);
+    fs::write(install.join("a\\b.txt"), "backslash").unwrap();
+    fs::create_dir_all(install.join("a")).unwrap();
+    fs::write(install.join("a/b.txt"), "real path").unwrap();
+    let created = create_backup(&opts(&install, &dest)).unwrap();
+    let staging = root.join("staging"); fs::create_dir_all(&staging).unwrap();
+    verify_or_extract(&created.archive, Some(&staging)).unwrap();
+    assert_eq!(fs::read_to_string(staging.join("a\\b.txt")).unwrap(), "backslash");
+    assert_eq!(fs::read_to_string(staging.join("a/b.txt")).unwrap(), "real path");
+}
+
+#[test]
+fn sidecar_ignores_planted_wrong_candidate_and_preflight_catches_collision() {
+    let root = tmp("sidecar"); let (install, dest) = seed(&root);
+    let created = create_backup(&opts(&install, &dest)).unwrap();
+    // Plant at the old buggy candidate name `x.tar.tar.gz.sha256`:
+    // it must not shadow the real sidecar.
+    let planted = dest.join("nyams-backup-1700000000.tar.tar.gz.sha256");
+    fs::write(&planted, format!("{}  nyams-backup-1700000000.tar.gz\n", "0".repeat(64))).unwrap();
+    assert_eq!(sidecar_status(&created.archive).unwrap(), Some(true));
+    // Preflight (before containers stop) must surface the
+    // same-epoch collision create would hit.
+    let e = preflight_backup(&opts(&install, &dest)).unwrap_err();
+    assert!(e.to_string().contains("already exists"), "{e}");
+    fs::create_dir_all(dest.join("fake.tar.gz")).unwrap();
+    let listed = list_backups(&dest, false).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}
+
+#[test]
+fn preflight_rejects_unrepresentable_path_and_media_flag_lie() {
+    let root = tmp("preflight"); let (install, dest) = seed(&root);
+    // One component >100 bytes with no usable ustar split.
+    fs::write(install.join("x".repeat(120)), "data").unwrap();
+    let e = preflight_backup(&opts(&install, &dest)).unwrap_err();
+    assert!(e.to_string().contains("too long for ustar"), "{e}");
+    fs::remove_file(install.join("x".repeat(120))).unwrap();
+    let mut o = opts(&install, &dest);
+    o.media_root = Some(install.clone());
+    o.includes_media = false;
+    assert!(preflight_backup(&o).is_err());
+}
+
+#[test]
+fn preflight_catches_manifest_collision_overlap_and_unwritable_dest() {
+    let root = tmp("preflight2"); let (install, dest) = seed(&root);
+    // Top-level file named like the manifest: create would produce
+    // an archive that fails its own verify. Preflight refuses.
+    fs::write(install.join(MANIFEST_NAME), "user file").unwrap();
+    let e = preflight_backup(&opts(&install, &dest)).unwrap_err();
+    assert!(e.to_string().contains("collide"), "{e}");
+    assert!(create_backup(&opts(&install, &dest)).is_err());
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "nothing written");
+    fs::remove_file(install.join(MANIFEST_NAME)).unwrap();
+
+    // Non-excluded dest inside install: backups would archive themselves.
+    let inside = install.join("elsewhere");
+    fs::create_dir_all(&inside).unwrap();
+    let e = preflight_backup(&opts(&install, &inside)).unwrap_err();
+    assert!(e.to_string().contains("inside the install dir"), "{e}");
+    let excluded = install.join("backups");
+    fs::create_dir_all(&excluded).unwrap();
+    assert!(preflight_backup(&opts(&install, &excluded)).is_ok());
+
+    // Media root overlapping the install dir double-collects.
+    let mut o = opts(&install, &dest);
+    o.includes_media = true;
+    o.media_root = Some(install.clone());
+    let e = preflight_backup(&o).unwrap_err();
+    assert!(e.to_string().contains("overlaps"), "{e}");
+    let media = root.join("media");
+    fs::create_dir_all(media.join("backups")).unwrap();
+    let mut o = opts(&install, &media.join("backups"));
+    o.includes_media = true;
+    o.media_root = Some(media.clone());
+    assert!(preflight_backup(&o).is_err());
+
+    // Unwritable destination surfaces at preflight, not after the
+    // caller stops containers. (Root ignores mode bits; skip then.)
+    let ro = root.join("ro-backups");
+    fs::create_dir_all(&ro).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::File::create(ro.join("probe")).is_err() {
+        let e = preflight_backup(&opts(&install, &ro)).unwrap_err();
+        assert!(e.to_string().contains("not writable"), "{e}");
+    } else {
+        let _ = fs::remove_file(ro.join("probe"));
+    }
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn legacy_zip_backslash_member_refused() {
+    // Backslash paths aren't zip separators (Python writes '/'):
+    // crafted/foreign — refuse, don't restore flat backslash files.
+    let root = tmp("zipbackslash");
+    let zip = root.join("evil.zip");
+    write_zip(&zip, &[(".env", b"x", false), ("..\\escape", b"x", false)]);
+    assert!(verify_backup(&zip).is_err());
+    let zip2 = root.join("win.zip");
+    write_zip(&zip2, &[(".env", b"x", false), ("config\\sonarr\\config.xml", b"x", false)]);
+    assert!(verify_backup(&zip2).is_err());
 }

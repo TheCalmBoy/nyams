@@ -2,10 +2,8 @@ use super::{Outcome, Status};
 use std::fmt::Write as _;
 
 pub fn render_text(outcomes: &[Outcome], verbose: bool) -> String {
-    // SKIP rows are shown, not hidden: a configured-but-unprobed
-    // service (https external, external Arr wiring) hiding behind
-    // a clean-looking sheet is how doctor PASSed broken stacks.
-    // `verbose` is kept for call-site compatibility.
+    // SKIP rows shown: hiding unprobed services PASSed broken stacks.
+    // `verbose` kept for call-site compatibility.
     let _ = verbose;
     let mut s = String::from("nyams doctor\n");
     let mut section = None;
@@ -31,43 +29,18 @@ pub fn render_text(outcomes: &[Outcome], verbose: bool) -> String {
     s
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Stable ids for dashboard reuse: [{id,status,detail,fix}]
+/// Stable ids for dashboard reuse: [{id,status,detail,fix}], via shared serde_json.
 pub fn render_json(outcomes: &[Outcome]) -> String {
-    let mut s = String::from("[");
-    for (i, o) in outcomes.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let fix = match &o.fix {
-            Some(f) => format!("\"{}\"", json_escape(f)),
-            None => "null".to_string(),
-        };
-        let _ = write!(
-            s,
-            "{{\"id\":\"{}\",\"status\":\"{}\",\"detail\":\"{}\",\"fix\":{fix}}}",
-            json_escape(&o.id),
-            o.status.label(),
-            json_escape(&o.detail)
-        );
-    }
-    s.push(']');
-    s
+    let rows: Vec<nyams_arr::serde_json::Value> = outcomes
+        .iter()
+        .map(|o| {
+            nyams_arr::serde_json::json!({
+                "id": o.id,
+                "status": o.status.label(),
+                "detail": o.detail,
+                "fix": o.fix,
+            })
+        })
+        .collect();
+    nyams_arr::serde_json::Value::Array(rows).to_string()
 }
