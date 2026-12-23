@@ -83,16 +83,16 @@ fn escaping_symlink_skipped_inside_followed() {
 }
 
 #[test]
-fn unreadable_aborts_before_writing() {
+fn unreadable_skipped_and_reported() {
     let root = tmp("unread"); let (install, dest) = seed(&root);
     let f = install.join("config/sonarr/locked.db");
     fs::write(&f, "x").unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
     // root can still read; only assert when actually unreadable
     if fs::File::open(&f).is_err() {
-        let r = create_backup(&opts(&install, &dest));
-        assert!(r.is_err());
-        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        let c = create_backup(&opts(&install, &dest)).unwrap();
+        assert!(c.skipped_symlinks.iter().any(|s| s.contains("unreadable")), "{:?}", c.skipped_symlinks);
+        verify_backup(&c.archive).unwrap();
     }
     fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
 }
