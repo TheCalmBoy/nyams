@@ -272,6 +272,7 @@ pub(crate) fn regenerate_into(
     app: &App,
     path: &std::path::Path,
 ) -> Result<Rendered, String> {
+    let _compose_guard = super::compose_mutation_guard();
     let custom_dir = path.parent().unwrap_or(&app.install_dir);
     let rendered = nyams_compose::render(&compose_config_from(app, &app.cfg, custom_dir)?)
         .map_err(|e| e.to_string())?;

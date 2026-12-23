@@ -44,6 +44,12 @@ fn core_failure_classifier() {
          Sonarr: download client skipped: qBittorrent is disabled; root folder already present (/data/Series)\n\
          Prowlarr: skipped (Prowlarr is disabled in config)"
     ));
+    // Trial/proxy warnings never fail Apply while primary runs.
+    assert!(!report_has_core_failure(
+        "warning: trial — Scryer: not ready/login failed (HTTP 502); wiring skipped\n\
+         warning: proxy fix skipped: host proxy unreachable\n\
+         Sonarr: download client already correct"
+    ));
     assert!(report_has_core_failure("Sonarr: not ready, skipped: connection refused"));
     assert!(report_has_core_failure("Prowlarr: skipped (PROWLARR_API_KEY is not set)"));
     assert!(report_has_core_failure("Prowlarr/Radarr: skipped (RADARR_API_KEY is not set)"));

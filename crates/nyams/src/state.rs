@@ -650,8 +650,25 @@ fn build(app: &App) -> (String, bool) {
             port.map(|p| format!("http://127.0.0.1:{p}/"))
         };
 
+        // Role makes primary/trial/fallback/off unambiguous in the UI:
+        // exactly one Arr stack is primary (automation follows it),
+        // other enabled stacks are trial/fallback with data kept.
+        let role = if ["sonarr","radarr","lidarr","prowlarr","bazarr","seerr"].contains(&svc.name.as_str()) {
+            if app.cfg.primary_arr_stack == "arr" { "primary" }
+            else if svc.enabled { "fallback" } else { "off" }
+        } else if ["holyarrs","unarr","scryer"].contains(&svc.name.as_str()) {
+            if app.cfg.primary_arr_stack == svc.name { "primary" }
+            else if svc.enabled { "trial" } else { "off" }
+        } else if svc.primary {
+            "primary"
+        } else if svc.enabled {
+            "secondary"
+        } else {
+            "off"
+        };
         services.push(json!({
             "name": svc.name,
+            "role": role,
             "label": svc.label,
             "title": svc.label,
             "description": svc.description,
@@ -841,7 +858,10 @@ fn build(app: &App) -> (String, bool) {
     .collect();
     // This install's ring: reading the default dir's showed empty/stale
     // Activity for any non-default install.
-    let jobs = crate::jobs::list_in(&app.install_dir);
+    // Queued/running operations first (live queue snapshot), then the
+    // recorded history ring.
+    let mut jobs = crate::dashboard_api::operations_snapshot();
+    jobs.extend(crate::jobs::list_in(&app.install_dir));
 
     // podman cpu% is per-core: divide by host. Unknown (null), not 0, when
     // ps/stats failed; host facts stay real.
@@ -861,6 +881,58 @@ fn build(app: &App) -> (String, bool) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let n_enabled = services.iter().filter(|s| s["enabled"] == true).count();
+    let n_running_enabled = services.iter()
+        .filter(|s| s["enabled"] == true && s["state"] == "running").count();
+    // Arr stack catalog: one primary, others trial/fallback/off, with
+    // config/data presence so migration status is visible at a glance.
+    let arr_stacks: Vec<Value> = [
+        ("arr", "Original Arr", "Sonarr + Radarr + Lidarr + Prowlarr + Bazarr + Seerr", "~900 MB RAM"),
+        ("holyarrs", "HolyArrs", "All-in-one replacement", "~150 MB RAM"),
+        ("unarr", "Unarr", "Light Arr clones; keep Bazarr/Seerr", "~110 MB RAM"),
+        ("scryer", "Scryer", "Anime-first; music stays on Lidarr", "~200 MB RAM"),
+    ].iter().map(|(id, title, desc, ram)| {
+        let members: &[&str] = if *id == "arr" {
+            &["sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "seerr"]
+        } else {
+            std::slice::from_ref(id)
+        };
+        let rows: Vec<&Value> = services.iter()
+            .filter(|s| members.contains(&s["name"].as_str().unwrap_or("")))
+            .collect();
+        let enabled = if *id == "arr" {
+            rows.iter().any(|s| s["enabled"] == true)
+        } else {
+            rows.iter().any(|s| s["enabled"] == true)
+        };
+        let primary = app.cfg.primary_arr_stack == *id;
+        let role = if primary { "primary" }
+            else if enabled && *id == "arr" { "fallback" }
+            else if enabled { "trial" } else { "off" };
+        let config_present = members.iter().any(|m| {
+            app.install_dir.join("config").join(m).is_dir()
+        });
+        let running = rows.iter().filter(|s| s["state"] == "running").count();
+        let migration = if primary && config_present {
+            "Active primary — new wiring targets this stack. Enabled fallbacks keep their wiring and can still grab until switched off; their data is kept."
+        } else if primary {
+            "Primary, but no config/data yet — start it to create fresh config and wire it."
+        } else if role == "trial" {
+            "Trial side-by-side with a fresh empty library — nothing was copied from Original Arr, and original data is untouched. Make it primary when ready, or switch it off."
+        } else if role == "fallback" {
+            "Fallback — data kept; still wired and can grab until switched off. One click switches back to primary."
+        } else if config_present {
+            "Off — config/data kept on disk. Re-enabling resumes where it left off."
+        } else {
+            "Not set up — one-click trial creates fresh config and an empty library side-by-side; nothing is copied and nothing existing is touched."
+        };
+        json!({
+            "id": id, "title": title, "description": desc, "ram": ram,
+            "enabled": enabled, "primary": primary, "role": role,
+            "running": running, "members": members,
+            "configPresent": config_present, "migration": migration,
+        })
+    }).collect();
     let body = json!({
         "demo": false,
         "configured": configured,
@@ -905,7 +977,11 @@ fn build(app: &App) -> (String, bool) {
             "stopped": n_stopped,
             "external": n_external,
             "disabled": n_disabled,
+            "enabled": n_enabled,
+            "runningEnabled": n_running_enabled,
         },
+        "primaryArrStack": app.cfg.primary_arr_stack,
+        "arrStacks": arr_stacks,
         "resources": {
             "cpuPercent": cpu_percent,
             "cpuCores": cpu_cores,

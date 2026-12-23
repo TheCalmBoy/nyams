@@ -489,7 +489,7 @@ check("fix button opens confirm dialog instead of POSTing (source)",
       appJs.includes('obj.action === "podman-migrate"') &&
       appJs.includes("setConfirm(migrateConfirm(obj))") &&
       appJs.includes("confirmPayload(confirm, confirmText.trim(), file)") &&
-      appJs.includes("queued(label)"));
+      appJs.includes("queued(label, queuedResp)"));
 check("confirm dialog requires typing the expected word (source)",
       appJs.includes("confirmText.trim() !== confirm.expected") &&
       appJs.includes("to confirm</label>"));
@@ -718,6 +718,24 @@ check("settings VAAPI select wired load -> form -> save -> clean",
       appJs.includes('<option value="on">') &&
       appJs.includes('<option value="off">'));
 const stylesCss = readFileSync(join(here, "styles.css"), "utf8");
+check("arr catalog: primary/trial/fallback cards, migration steps, one-click actions",
+      appJs.includes("function ArrCatalog") &&
+      appJs.includes("Try side-by-side") &&
+      appJs.includes("Switch back to primary") &&
+      appJs.includes("migration-steps") &&
+      appJs.includes('kind: "arr-trial"') &&
+      appJs.includes('kind: "arr-primary"') &&
+      appJs.includes("config/data on disk"));
+check("hero counts running of enabled, queue chip, role badges, On/Off switch",
+      appJs.includes("enabled running") &&
+      appJs.includes("operation(s) running") &&
+      appJs.includes("function RoleBadge") &&
+      appJs.includes('s.enabled ? "On" : "Off"'));
+check("service rows wrap badges/buttons, never overflow (all viewports)",
+      stylesCss.includes(".svc-actions{flex-wrap:wrap") &&
+      stylesCss.includes(".svc-id h3{display:flex;flex-wrap:wrap") &&
+      stylesCss.includes("@media (max-width:700px)") &&
+      stylesCss.includes("@media (max-width:1180px)"));
 check("catalog styles: primary badge, LAN badge, RAM warning, rows",
       stylesCss.includes(".badge.primary") && stylesCss.includes(".badge.lan") &&
       stylesCss.includes(".ram-warn") && stylesCss.includes(".catalog-row"));

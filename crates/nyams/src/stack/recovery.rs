@@ -347,6 +347,9 @@ pub(crate) fn compose_up_recovering(
     desired: &[String],
     force_recreate: bool,
 ) -> Result<(nyams_podman::Output, Vec<String>), String> {
+    // One compose-up/recovery ladder per project at a time, even when
+    // independent service operations run in parallel.
+    let _compose_guard = super::compose_mutation_guard();
     compose_up_recovering_with_deadline(app, services, desired, force_recreate, RECOVERY_DEADLINE)
 }
 

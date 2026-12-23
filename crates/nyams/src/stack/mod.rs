@@ -67,6 +67,17 @@ pub(crate) use self::primary::{
 pub(crate) use self::recovery::{compose_up_recovering, desired_services_from_compose};
 pub use self::status::{logs, status_text};
 
+/// Serializes compose mutations (regenerate + compose up/recovery)
+/// across parallel dashboard operations on independent services:
+/// service jobs may overlap, but two compose writers/up runs on one
+/// project never do. Held only inside those phases, never across a
+/// whole operation, and never nested (regenerate and compose-up are
+/// sequential phases of start/restart).
+pub(crate) fn compose_mutation_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn podman_err(e: nyams_podman::Error) -> String {
     // Pause-process/corrupt-state class: every surface that reports
     // a podman failure (start/status/stop/logs/…) names the real

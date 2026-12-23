@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# Config-only backup policy (zero-dep crate; shared with doctor).
+nyams-config = { path = "../config" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
 

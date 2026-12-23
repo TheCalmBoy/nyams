@@ -4,7 +4,7 @@ use nyams_doctor::doctor::api::{
     qbit_outcome_for, qbit_outcome_with_login, qbit_target, qbit_target_with_probes, HttpProbe,
     HttpResponse, ARR, QBIT_WEBUI_PORT,
 };
-use nyams_doctor::doctor::config::{compose_drift, env_lint, ferrofin, known_keys, lan_bind, lan_services, parse_env, vaapi};
+use nyams_doctor::doctor::config::{backup_coverage, compose_drift, env_lint, ferrofin, known_keys, lan_bind, lan_services, parse_env, vaapi};
 use nyams_doctor::doctor::containers::states;
 use nyams_doctor::doctor::host::{disk_outcome, parse_df, podman_pause};
 use nyams_doctor::doctor::render::{render_json, render_text};
@@ -1869,4 +1869,34 @@ fn gluetun_tenant_ports_judged_by_tenant_lan_intent() {
     assert_eq!(warns.len(), 2, "{out:?}");
     assert!(warns.iter().any(|o| o.detail.contains("qbittorrent (via gluetun)")), "{out:?}");
     assert!(warns.iter().any(|o| o.detail.contains("prowlarr (via gluetun)")), "{out:?}");
+}
+
+#[test]
+fn backup_size_warns_on_oversized_archive() {
+    let root = std::env::temp_dir().join(format!("nyams-doctor-bksize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("backups")).unwrap();
+    std::fs::create_dir_all(root.join("config/jellyfin")).unwrap();
+    // Sparse 600 MiB archive: over the config-only warn threshold.
+    let f = std::fs::File::create(root.join("backups/nyams-backup-1.tar.gz")).unwrap();
+    f.set_len(600 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut c = ctx("", "", "");
+    c.install_dir = root.clone();
+    let out = backup_coverage(&c);
+    assert!(has(&out, "backup.size", Status::Warn), "{out:?}");
+    assert!(has(&out, "backup.exists", Status::Pass), "{out:?}");
+    // Small archive passes.
+    let f = std::fs::File::create(root.join("backups/nyams-backup-2.tar.gz")).unwrap();
+    f.set_len(1024).unwrap();
+    drop(f);
+    // Make the small one unambiguously newest.
+    std::thread::sleep(Duration::from_millis(20));
+    let f = std::fs::OpenOptions::new().write(true)
+        .open(root.join("backups/nyams-backup-2.tar.gz")).unwrap();
+    f.set_len(2048).unwrap();
+    drop(f);
+    let out = backup_coverage(&c);
+    assert!(has(&out, "backup.size", Status::Pass), "{out:?}");
+    let _ = std::fs::remove_dir_all(&root);
 }

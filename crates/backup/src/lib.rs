@@ -80,6 +80,11 @@ pub struct BackupOptions {
     pub nyams_version: String,
     pub epoch: u64,
     pub exclude: Vec<String>,
+    /// Config-only policy: under `config/`, drop metadata/images/
+    /// trickplay/cache/logs/transcode dirs and artwork/log/plugin-
+    /// binary files (see `nyams_config::backup_policy`). Never applied
+    /// to an explicit media tree. Databases/settings/secrets are kept.
+    pub config_only: bool,
     /// External media under `media/` prefix; `None` if in-tree/excluded.
     pub media_root: Option<PathBuf>,
 }
@@ -117,11 +122,52 @@ fn sha256_file(path: &Path) -> Result<(String, u64)> {
     Ok((hex(&h.finalize()), total))
 }
 
-/// Collect files sorted. Symlinks followed only if target stays in root;
-/// escaping/dangling in `skipped`. Unreadable aborts: partial backup
-/// claiming completeness is worst failure.
+/// Config-only exclusion for one install-relative path. Scoped to
+/// `config/<service>/...` plus install-root scratch dirs, so an
+/// in-tree media directory in a `--media` backup keeps its sidecars.
+fn config_only_excluded(rel: &str, is_dir: bool) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    match parts.first().copied() {
+        Some("transcode" | "transcoding-temp" | "sidecar-archive" | "cache" | "logs") => {
+            return true;
+        }
+        // FlareSolverr is stateless; nothing legitimate persists.
+        Some("config") if parts.get(1) == Some(&"flaresolverr") => return true,
+        Some("config") => {}
+        _ => return false,
+    }
+    // Directory components: every component of a dir, all but the
+    // last of a file. The service name itself (parts[1]) is never a
+    // policy word, so start after it when present.
+    // Service-scoped bloat dirs (generic names, only bloat there).
+    if let (Some(svc), Some(dir)) = (parts.get(1), parts.get(2)) {
+        let scoped = matches!(
+            (*svc, dir.to_ascii_lowercase().as_str()),
+            ("recyclarr", "resources")
+                | ("bazarr", "restore")
+                | ("gluetun", "servers")
+                | ("sabnzbd", "downloads")
+        );
+        if scoped {
+            return true;
+        }
+    }
+    let dir_parts = if is_dir { &parts[..] } else { &parts[..parts.len() - 1] };
+    if dir_parts.iter().skip(2).any(|part| nyams_config::backup_excluded_dir(part)) {
+        return true;
+    }
+    !is_dir
+        && parts
+            .last()
+            .is_some_and(|name| nyams_config::backup_excluded_config_file(name))
+}
+
 type Collected = (Vec<(String, PathBuf, u32)>, Vec<String>);
-fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
+
+/// Collect files sorted. Symlinks followed only if target stays in root;
+/// escaping/dangling in `skipped`. Unreadable dirs/files are skipped and
+/// reported, never silently dropped.
+fn collect(root: &Path, exclude: &[String], prefix: &str, config_only: bool) -> Result<Collected> {
     let root_canon = fs::canonicalize(root).map_err(io_err(format!("install dir {}", root.display())))?;
     let exclude_prefixes: Vec<String> = exclude.iter().map(|x| format!("{x}/")).collect();
     let mut files = Vec::new();
@@ -158,6 +204,9 @@ fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
                 continue;
             }
             let md = fs::symlink_metadata(&path).map_err(io_err(format!("stat {}", path.display())))?;
+            if config_only && config_only_excluded(&rel, md.is_dir()) {
+                continue;
+            }
             if md.file_type().is_symlink() {
                 match fs::canonicalize(&path) {
                     Ok(target) if target.starts_with(&root_canon) && target.is_file() => {
@@ -207,10 +256,10 @@ fn collect(root: &Path, exclude: &[String], prefix: &str) -> Result<Collected> {
 }
 
 fn collect_all(opts: &BackupOptions) -> Result<Collected> {
-    let (mut files, mut skipped) = collect(&opts.install_dir, &opts.exclude, "")?;
+    let (mut files, mut skipped) = collect(&opts.install_dir, &opts.exclude, "", opts.config_only)?;
     if let Some(media_root) = &opts.media_root {
         // Caller excludes install-local `media` so prefix cannot collide.
-        let (media_files, media_skipped) = collect(media_root, &[], "media")?;
+        let (media_files, media_skipped) = collect(media_root, &[], "media", false)?;
         files.extend(media_files);
         skipped.extend(media_skipped);
         files.sort_by(|a, b| a.0.cmp(&b.0));

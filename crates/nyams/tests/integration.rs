@@ -1305,6 +1305,7 @@ fn backup_opts(install: &Path, dest: &Path) -> nyams_backup::BackupOptions {
         nyams_version: "0.2.0".into(),
         epoch: 1_700_000_000,
         exclude: vec!["backups".into()],
+        config_only: false,
         media_root: None,
     }
 }

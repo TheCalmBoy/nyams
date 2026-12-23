@@ -264,6 +264,32 @@ fn sidecar_note(path: &Path) -> Result<Option<&'static str>, String> {
     }
 }
 
+/// Uncompressed size per service (`config/<svc>`), largest first,
+/// plus nyams' own files and media. Makes a bloated backup obvious
+/// at create/verify time instead of at restore time.
+fn service_size_report(m: &Manifest) -> String {
+    let mut groups: std::collections::BTreeMap<String, (u64, usize)> =
+        std::collections::BTreeMap::new();
+    for f in &m.files {
+        let mut parts = f.path.split('/');
+        let group = match (parts.next(), parts.next()) {
+            (Some("config"), Some(svc)) => svc.to_string(),
+            (Some("media"), _) => "media".to_string(),
+            _ => "nyams".to_string(),
+        };
+        let entry = groups.entry(group).or_default();
+        entry.0 = entry.0.saturating_add(f.size);
+        entry.1 += 1;
+    }
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+    let mut out = String::from("size by service (uncompressed):");
+    for (name, (bytes, count)) in rows {
+        out.push_str(&format!("\n  {name}: {} ({count} file(s))", human_size(bytes)));
+    }
+    out
+}
+
 fn manifest_summary(m: &Manifest) -> String {
     let total: u64 = manifest_total(m);
     format!(
@@ -276,7 +302,7 @@ fn manifest_summary(m: &Manifest) -> String {
         m.created_epoch,
         m.includes_media,
         m.running_services.join(", ")
-    )
+    ) + "\n" + &service_size_report(m)
 }
 
 pub fn backup(
@@ -489,6 +515,9 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
         nyams_version: nyams_cli::VERSION.to_string(),
         epoch,
         exclude,
+        // Default backup is configs/DBs/secrets only, even with
+        // --media (media tree itself keeps its sidecars).
+        config_only: true,
         media_root,
     };
     let preflight = nyams_backup::preflight_backup(&opts)
@@ -552,6 +581,9 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
 
     let mut out = format!(
         "warning: backup contains secrets (.env, API keys), mode 0600\n\
+         config-only backup: service configs, databases and secrets; \
+         metadata/images/trickplay/cache/logs/transcode excluded \
+         (re-downloaded or regenerated after restore)\n\
          backup created: {}\nsidecar: {}\n{}\nrestarted: [{}]",
         created.archive.display(),
         created.sidecar.display(),
@@ -1595,6 +1627,22 @@ mod tests {
             fs::write(dir.join("secrets/key"), "secret-canary").unwrap();
             fs::create_dir_all(dir.join("cache")).unwrap();
             fs::write(dir.join("cache/junk"), "junk").unwrap();
+            // Config-only bloat: must never reach the archive.
+            for junk in ["metadata/people/a.jpg", "images/poster.png",
+                "data/trickplay/ep.bif", "data/subtitles/ep.srt",
+                "logs/app.log", "MediaCover/1/poster.jpg",
+                "sidecar-archive/x/thumb.jpg", "Backups/db.zip",
+                "plugins/Foo/Foo.dll", "data/library.db.pre-ferrofin"] {
+                let path = dir.join(junk);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "bloat").unwrap();
+            }
+            // Keepers beside the bloat: DB, plugin config, playlists.
+            fs::create_dir_all(dir.join("data/playlists")).unwrap();
+            fs::write(dir.join("data/library.db"), "db").unwrap();
+            fs::write(dir.join("data/playlists/favs.xml"), "<playlist/>").unwrap();
+            fs::create_dir_all(dir.join("plugins/configurations")).unwrap();
+            fs::write(dir.join("plugins/configurations/Foo.xml"), "<foo/>").unwrap();
         }
         fs::write(install.join(".env"), "SECRET=canary").unwrap();
         let dest = root.join("backups");
@@ -1604,16 +1652,42 @@ mod tests {
             includes_media: false, running_services: vec![],
             nyams_version: "test".into(), epoch: 42,
             exclude: EXCLUDE_ALWAYS.iter().map(|s| s.to_string()).collect(),
+            config_only: true,
             media_root: None,
         }).unwrap();
         for svc in services {
+            // FlareSolverr is stateless: its whole config dir is excluded.
+            if svc == "flaresolverr" {
+                assert!(!created.manifest.files.iter().any(|f| f.path.starts_with("config/flaresolverr/")));
+                continue;
+            }
             assert!(created.manifest.files.iter().any(|f| f.path == format!("config/{svc}/config.xml")), "{svc} config missing");
             assert!(created.manifest.files.iter().any(|f| f.path == format!("config/{svc}/secrets/key")), "{svc} secret missing");
         }
         assert!(!created.manifest.files.iter().any(|f| f.path.contains("/cache/") && ["jellyfin","ferrofin","emby","plex","silo","holyarrs","scryer","unarr"].iter().any(|s| f.path.starts_with(&format!("config/{s}/cache")))));
+        for svc in services {
+            for junk in ["metadata/", "images/", "trickplay/", "subtitles/",
+                "logs/", "MediaCover/", "sidecar-archive/", "Backups/",
+                "Foo.dll", ".db.pre-"] {
+                assert!(!created.manifest.files.iter().any(|f|
+                    f.path.starts_with(&format!("config/{svc}/")) && f.path.contains(junk)),
+                    "{svc} bloat {junk} in backup");
+            }
+            if svc == "flaresolverr" { continue; }
+            for keep in ["data/library.db", "data/playlists/favs.xml",
+                "plugins/configurations/Foo.xml"] {
+                assert!(created.manifest.files.iter().any(|f|
+                    f.path == format!("config/{svc}/{keep}")), "{svc} {keep} missing");
+            }
+        }
+        // Size report names every service.
+        let report = service_size_report(&created.manifest);
+        for svc in services.iter().filter(|s| **s != "flaresolverr") {
+            assert!(report.contains(&format!("{svc}:")), "{svc} not in size report");
+        }
         let restored = root.join("restored"); fs::create_dir_all(&restored).unwrap();
         nyams_backup::verify_or_extract(&created.archive, Some(&restored)).unwrap();
-        for svc in services {
+        for svc in services.iter().filter(|s| **s != "flaresolverr") {
             assert_eq!(fs::read_to_string(restored.join(format!("config/{svc}/config.xml"))).unwrap(), format!("<{svc}/>"));
         }
         #[cfg(unix)]

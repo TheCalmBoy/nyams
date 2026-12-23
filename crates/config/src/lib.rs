@@ -2,6 +2,7 @@
 //! every malformed line and failed cast is reported with `path:line:key`,
 //! all at once — never a silent fall-back to defaults.
 
+mod backup_policy;
 mod config;
 mod envfile;
 mod registry;
@@ -26,4 +27,8 @@ pub use qbittorrent::{
     QBITTORRENT_DEFAULT_WEBUI_PORT, QBITTORRENT_DEFAULT_WEBUI_USERNAME,
 };
 
+pub use backup_policy::{
+    backup_excluded_config_file, backup_excluded_dir, BACKUP_EXCLUDE_CONFIG_SUFFIXES,
+    BACKUP_EXCLUDE_DIR_NAMES, BACKUP_SIZE_WARN_BYTES,
+};
 pub use proxy::{cast_proxies, cast_service_proxies, container_host, parse_proxies, parse_service_proxies, resolve_service_proxies, Proxy, NO_PROXY, PROXY_SERVICES};

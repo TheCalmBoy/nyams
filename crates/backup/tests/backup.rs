@@ -23,7 +23,7 @@ fn opts(install: &Path, dest: &Path) -> BackupOptions {
     BackupOptions { install_dir: install.into(), dest_dir: dest.into(),
         media_dir: "/media".into(), includes_media: false,
         running_services: vec!["sonarr".into()], nyams_version: "0.2.0".into(),
-        epoch: 1_700_000_000, exclude: vec!["backups".into()], media_root: None }
+        epoch: 1_700_000_000, exclude: vec!["backups".into()], config_only: false, media_root: None }
 }
 
 #[test]
@@ -411,4 +411,37 @@ fn legacy_zip_backslash_member_refused() {
     let zip2 = root.join("win.zip");
     write_zip(&zip2, &[(".env", b"x", false), ("config\\sonarr\\config.xml", b"x", false)]);
     assert!(verify_backup(&zip2).is_err());
+}
+
+#[test]
+fn config_only_excludes_bloat_but_media_keeps_sidecars() {
+    let root = tmp("cfgonly"); let (install, dest) = seed(&root);
+    for junk in ["config/jellyfin/metadata/people/a.jpg",
+        "config/jellyfin/data/trickplay/ep.bif",
+        "config/plex/Library/Application Support/Plex Media Server/Metadata/x.jpg",
+        "config/sonarr/MediaCover/1/poster.jpg",
+        "config/sonarr/logs/sonarr.log",
+        "transcode/plex/session/chunk.ts"] {
+        let path = install.join(junk);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "bloat").unwrap();
+    }
+    fs::write(install.join("config/jellyfin/data.db"), "db").unwrap();
+    let media = root.join("media");
+    fs::create_dir_all(media.join("Movie (2026)")).unwrap();
+    fs::write(media.join("Movie (2026)/poster.jpg"), "art").unwrap();
+    fs::write(media.join("Movie (2026)/movie.nfo"), "<movie/>").unwrap();
+    let mut o = opts(&install, &dest);
+    o.config_only = true;
+    o.includes_media = true;
+    o.media_root = Some(media);
+    let c = create_backup(&o).unwrap();
+    let paths: Vec<&str> = c.manifest.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"config/jellyfin/data.db"), "{paths:?}");
+    assert!(paths.contains(&"media/Movie (2026)/poster.jpg"), "{paths:?}");
+    assert!(paths.contains(&"media/Movie (2026)/movie.nfo"), "{paths:?}");
+    for junk in ["metadata/", "trickplay/", "Metadata/", "MediaCover/", "logs/", "transcode/"] {
+        assert!(!paths.iter().any(|p| p.starts_with("config/") && p.contains(junk)), "{junk} in {paths:?}");
+        assert!(!paths.iter().any(|p| p.starts_with("transcode/")), "{paths:?}");
+    }
 }

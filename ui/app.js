@@ -274,12 +274,17 @@ function normalizeState(s) {
        even if the payload still carries it. Other items stay. */
     attention: s.engineError ? attention : attention.filter(a => !isEngineAttention(a)),
     jobs: Array.isArray(s.jobs) ? s.jobs : [],
+    arrStacks: Array.isArray(s.arrStacks) ? s.arrStacks : [],
+    primaryArrStack: s.primaryArrStack || "arr",
     doctor: Array.isArray(s.doctor) ? s.doctor : [],
     summary: s.summary || {
       total: services.length,
       running: services.filter(x => x.state === "running").length,
       stopped: services.filter(x => x.state === "stopped").length,
       external: services.filter(x => x.mode === "external").length,
+      enabled: services.filter(x => x.enabled).length,
+      runningEnabled: services.filter(x => x.enabled && x.state === "running").length,
+      disabled: services.filter(x => !x.enabled).length,
     },
     resources: s.resources || {},
     machine: s.machine || null,
@@ -470,6 +475,16 @@ function setWithToggle(raw, service, on) {
   return [...known.filter(n => set.has(n)),
           ...[...set].filter(n => !known.includes(n)).sort()].join(",");
 }
+const ROLE_LABEL = { primary: "Primary", trial: "Trial", fallback: "Fallback", secondary: "Secondary", off: "Off" };
+function RoleBadge({ role }) {
+  if (!role || role === "secondary") return null;
+  return html`<span class="badge role-${role}" title=${{
+    primary: "Primary — new wiring targets this one",
+    trial: "Trial side-by-side — not taking over automation",
+    fallback: "Fallback — data kept, switch back any time",
+    off: "Off — config/data kept on disk",
+  }[role] || role}>${ROLE_LABEL[role] || role}</span>`;
+}
 function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
   /* No sample, no number: engine down / state unknown / not running
      renders "—", even if a payload carries 0s. A sampled 0% CPU on a
@@ -486,7 +501,7 @@ function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
   return html`<article class="svc">
     <div class="svc-id"><span class="mono" style=${`background:${bg};color:${monoText(bg)}`} aria-hidden="true">${s.title.slice(0, 1)}</span>
       <div style="min-width:0"><h3 title=${s.title}>${s.title}
-        ${isPrimary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
+        ${isPrimary ? html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>` : html`<${RoleBadge} role=${s.role}/>`}
         ${typeof s.lan === "boolean" && html`<span class="badge ${s.lan ? "lan" : ""}" title=${s.lan ? "Reachable on the LAN (plaintext HTTP)" : "Loopback only"}>${s.lan ? "LAN" : "Loopback"}</span>`}
         ${highRam && html`<span class="badge warn" title=${`${s.title} is using over 20% of host RAM`}>High RAM</span>`}
         </h3><p>${s.description}</p></div></div>
@@ -503,8 +518,9 @@ function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
       ${typeof s.lan === "boolean" && html`<button class="btn small ghost" disabled=${busy} aria-pressed=${s.lan}
         aria-label=${`${s.lan ? "Restrict" : "Allow"} ${s.title} ${s.lan ? "to loopback only" : "on the LAN"}`}
         onClick=${() => act("lan", s)}>${s.lan ? "LAN on" : "LAN off"}</button>`}
+      <span class="switch-wrap"><span aria-hidden="true">${s.enabled ? "On" : "Off"}</span>
       <button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled} aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`}
-        onClick=${() => act("toggle", s)}></button>
+        onClick=${() => act("toggle", s)}></button></span>
     </span></article>`;
 }
 function ServiceTable({ list, act, busy, hostBytes, engineDown }) {
@@ -515,8 +531,10 @@ function ServiceTable({ list, act, busy, hostBytes, engineDown }) {
 function Hero({ d, act, busy, score, verdict, level, doc, stoppedEnabled }) {
   const res = resourceView(d);
   const attn = dedupeAttention(d.attention);
-  const ringPct = score != null ? score : (d.summary.total ? d.summary.running / d.summary.total * 100 : 0);
-  const ringMain = score != null ? score : `${d.summary.running}/${d.summary.total}`;
+  const enabledCount = d.summary.enabled ?? d.services.filter(x => x.enabled).length;
+  const runningEnabled = d.summary.runningEnabled ?? d.summary.running;
+  const ringPct = score != null ? score : (enabledCount ? runningEnabled / enabledCount * 100 : 0);
+  const ringMain = score != null ? score : `${runningEnabled}/${enabledCount}`;
   const ringLabel = score != null ? "doctor" : "running";
   const detail = attn.length
     ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue below.`
@@ -525,14 +543,16 @@ function Hero({ d, act, busy, score, verdict, level, doc, stoppedEnabled }) {
     : "No warnings reported. Doctor results appear in Settings once checks run.";
   return html`<section class="hero" aria-label="Stack health">
     <div class="ring ${level}" style=${`--p:${ringPct}`} role="img"
-      aria-label=${score != null ? `Doctor score ${score} of 100 (${doc.pass} pass, ${doc.warn} warn, ${doc.fail} fail) — ${verdict}` : `${d.summary.running} of ${d.summary.total} services running — ${verdict}`}>
+      aria-label=${score != null ? `Doctor score ${score} of 100 (${doc.pass} pass, ${doc.warn} warn, ${doc.fail} fail) — ${verdict}` : `${runningEnabled} of ${enabledCount} enabled services running — ${verdict}`}>
       <div class="ring-in"><b>${ringMain}</b><span>${ringLabel}</span></div></div>
     <div class="hero-text"><h2>${verdict}</h2>
       <p>${detail}</p>
       <div class="chips">
-        <span class="chip"><span class="dot running"></span>${d.summary.running} running</span>
+        <span class="chip"><span class="dot running"></span>${runningEnabled}/${enabledCount} enabled running</span>
         <span class="chip"><span class="dot stopped"></span>${d.summary.stopped} stopped</span>
+        <span class="chip">${d.summary.disabled ?? 0} off (data kept)</span>
         <span class="chip"><span class="dot external"></span>${d.summary.external} external</span>
+        ${d.jobs.some(j => j.status === "queued" || j.status === "running") && html`<span class="chip">${d.jobs.filter(j => j.status === "running").length} operation(s) running · ${d.jobs.filter(j => j.status === "queued").length} queued</span>`}
         <span class="chip">Disk ${res.diskUsedPercent != null ? `${res.diskUsedPercent}% · ${fmtBytes(res.diskFreeBytes)} free` : "—"}</span>
         <span class="chip" title=${res.mem === null ? "Unknown — Podman did not report container stats" : null}>RAM ${fmtBytes(res.mem)} / ${fmtBytes(res.hostMem)}</span>
         ${doc.scored ? html`<span class="chip">Doctor ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail</span>` : ""}
@@ -563,6 +583,8 @@ function Overview({ d, act, busy }) {
   const verdict = level === "bad" ? "Needs a fix"
     : (attn.length || doc.warn) ? "Running, with warnings"
     : stoppedEnabled ? "Some services are stopped"
+    : !d.summary.enabled ? "Nothing enabled"
+    : !d.summary.runningEnabled ? "Stack is stopped"
     : d.services.length ? "All healthy" : "No services yet";
   return html`<div class="overview"><h1 tabindex="-1">Overview</h1><p class="sub">Health, fixes, services and this machine — one screen, nothing buried.</p>
   <${Hero} d=${d} act=${act} busy=${busy} score=${score} verdict=${verdict} level=${level} doc=${doc} stoppedEnabled=${stoppedEnabled}/>
@@ -735,6 +757,55 @@ function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes }) {
   </section>`;
 }
 
+
+/* Arr stack catalog: exactly one primary (automation follows it),
+   other enabled stacks are trial/fallback with data kept. One-click
+   trial side-by-side, one-click Make primary / switch back. */
+function ArrCatalog({ d, act, busy }) {
+  const stacks = d.arrStacks || [];
+  if (!stacks.length) return null;
+  const primary = stacks.find(x => x.primary);
+  const trial = stacks.find(x => x.role === "trial");
+  const step = trial ? 2 : 1;
+  const urlFor = stack => {
+    const svc = d.services.find(x => (stack.members || []).includes(x.name) && x.url);
+    return svc ? svc.url : null;
+  };
+  return html`<section class="panel arr-catalog" aria-label="Arr stacks">
+    <h2>Arr stacks <span class="badge" aria-hidden="true">primary: ${primary ? primary.title : "—"}</span></h2>
+    <p class="desc">One stack is <strong>Primary</strong> — new wiring (downloaders, indexers, requests where supported) targets it. Enabled fallback stacks keep their own wiring and can still grab until you switch them off. Trials start with a fresh empty library — nothing is copied from Original Arr.
+      Others can run as a <strong>Trial</strong> side-by-side or stay as <strong>Fallback</strong> with config/data kept.
+      Enabling a trial never touches the primary's data.</p>
+    <ol class="migration-steps" aria-label="Migration steps">
+      <li aria-current=${step === 1 ? "step" : null} class=${step > 1 ? "done" : ""}>1. Try side-by-side</li>
+      <li aria-current=${step === 2 ? "step" : null}>2. Check library + wiring</li>
+      <li>3. Make primary</li>
+      <li>4. Fallback kept — switch back any time</li>
+    </ol>
+    <div class="arr-grid">${stacks.map(stack => html`
+      <article key=${stack.id} class="arr-card ${stack.primary ? "is-primary" : ""}">
+        <div class="arr-card-head"><h3>${stack.title}</h3><${RoleBadge} role=${stack.role}/></div>
+        <p class="desc">${stack.description} · ${stack.ram}</p>
+        <p class="arr-status">
+          ${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off"}
+          · ${stack.configPresent ? "config/data on disk" : "no config/data yet"}
+        </p>
+        <p class="arr-migration">${stack.migration}</p>
+        <div class="arr-actions">
+          ${urlFor(stack) && stack.enabled && html`<a class="btn small primary" href=${urlFor(stack)} target="_blank" rel="noopener noreferrer">Open</a>`}
+          ${!stack.enabled && stack.id !== "arr" && html`<button class="btn small primary" disabled=${busy}
+            onClick=${() => act("arr-trial", stack)}>Try side-by-side</button>`}
+          ${!stack.primary && html`<button class="btn small ${stack.enabled ? "primary" : "ghost"}" disabled=${busy}
+            aria-label=${`Make ${stack.title} the primary Arr stack`}
+            onClick=${() => act("arr-primary", stack)}>${stack.id === "arr" ? "Switch back to primary" : "Make primary"}</button>`}
+          ${stack.enabled && !stack.primary && stack.id !== "arr" && html`<button class="btn small ghost" disabled=${busy}
+            aria-label=${`Switch off ${stack.title} trial`}
+            onClick=${() => act("toggle", { name: stack.id, title: stack.title, enabled: true })}>Switch off</button>`}
+        </div>
+      </article>`)}</div>
+  </section>`;
+}
+
 function Services({ d, act, busy }) {
   const [catalogCfg, setCatalogCfg] = useState(null);
   const [catalogErr, setCatalogErr] = useState("");
@@ -770,6 +841,7 @@ function Services({ d, act, busy }) {
         <option value="attention">Needs attention ${counts.attention}</option><option value="external">External ${counts.external}</option></select></div>
     <a class="btn primary" href="/configure#/settings">Edit configuration</a>
   </div>
+  <${ArrCatalog} d=${d} act=${act} busy=${busy}/>
   <${MediaCatalog} cfg=${catalogCfg} cfgErr=${catalogErr} act=${actAndReload} busy=${busy}
     hostBytes=${resourceView(d).hostMem}/>
   ${list.length ? html`<section class="panel" style="margin-top:22px"><${ServiceTable} list=${list} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/></section>`
@@ -1008,13 +1080,13 @@ function Settings({ d, act, say, reload, busy }) {
           <label class="check" key=${svc}><input type="checkbox" checked=${lanSet().has(svc)}
             onChange=${e => toggleLan(svc, e.target.checked)}/> ${label} on LAN</label>`)}
       </div>
-      <h3>Arr stack alternatives</h3>
-      <p class="desc">Run side-by-side with original Arr for trial; primary stack gets automation. Originals keep running until you disable them. HolyArrs own-metadata needs your TMDB token. Scryer uses hosted metadata (no own-key mode).</p>
+      <h3>Arr stacks: primary, trial, fallback</h3>
+      <p class="desc">Exactly one stack is <strong>Primary</strong> — new wiring targets it; enabled fallbacks can still grab until switched off. Trials start empty, nothing is copied. Checked alternatives run side-by-side as <strong>Trial</strong>; the previous primary stays <strong>Fallback</strong> with data kept. Prefer the one-click Try / Make primary cards on Services. HolyArrs own-metadata needs your TMDB token. Scryer uses hosted metadata (no own-key mode).</p>
       <div class="form-grid">
-        <label class="check"><input type="checkbox" checked=${form.HOLYARRS_ENABLED} onChange=${e => set("HOLYARRS_ENABLED", e.target.checked)}/> HolyArrs (all-in-one, ~150 MB)</label>
-        <label class="check"><input type="checkbox" checked=${form.UNARR_ENABLED} onChange=${e => set("UNARR_ENABLED", e.target.checked)}/> Unarr (light clones, ~110 MB)</label>
-        <label class="check"><input type="checkbox" checked=${form.SCRYER_ENABLED} onChange=${e => set("SCRYER_ENABLED", e.target.checked)}/> Scryer (anime-first, ~200 MB)</label>
-        <div class="field"><label for="cfg-primary-arr">Primary Arr stack</label>
+        <label class="check"><input type="checkbox" checked=${form.HOLYARRS_ENABLED} onChange=${e => set("HOLYARRS_ENABLED", e.target.checked)}/> HolyArrs trial on/off (all-in-one, ~150 MB)</label>
+        <label class="check"><input type="checkbox" checked=${form.UNARR_ENABLED} onChange=${e => set("UNARR_ENABLED", e.target.checked)}/> Unarr trial on/off (light clones, ~110 MB)</label>
+        <label class="check"><input type="checkbox" checked=${form.SCRYER_ENABLED} onChange=${e => set("SCRYER_ENABLED", e.target.checked)}/> Scryer trial on/off (anime-first, ~200 MB)</label>
+        <div class="field"><label for="cfg-primary-arr">Primary Arr stack (new wiring targets this one)</label>
           <select id="cfg-primary-arr" value=${form.PRIMARY_ARR_STACK} onChange=${e => set("PRIMARY_ARR_STACK", e.target.value)}>
             <option value="arr">Original Arr</option><option value="holyarrs">HolyArrs</option>
             <option value="unarr">Unarr</option><option value="scryer">Scryer</option></select></div>
@@ -1111,7 +1183,7 @@ function Sidebar({ d, route, warn, theme, themeName, act, busy }) {
       ${k === "overview" && warn > 0 && html`<span class="badge warn" aria-hidden="true">${warn}</span>`}
       ${k === "services" && html`<span class="badge" aria-hidden="true">${d.services.length}</span>`}</a>`)}</nav>
     <div class="side-foot">
-      <div class="side-status"><strong>${d.summary.running} of ${d.summary.total} running</strong>
+      <div class="side-status"><strong>${d.summary.runningEnabled} of ${d.summary.enabled} enabled running</strong>
         <span class="side-host">${location.host}<br/>Nyams ${d.version}</span></div>
       <div class="side-actions">
         <button class="btn small" onClick=${theme} aria-pressed=${themeName === "dark"}
@@ -1222,7 +1294,17 @@ function App() {
   /* logs updates loading -> loaded while open; showModal on an open dialog throws. */
   useEffect(() => { if (logs && logsDlg.current && !logsDlg.current.open) logsDlg.current.showModal(); }, [logs]);
 
-  const queued = label => { say(`${label} queued — the real result lands in Activity.`); refreshSoon(); };
+  const queued = (label, resp) => {
+    if (resp && resp.position > 0) {
+      const ahead = (resp.running || []).join(", ");
+      say(`${label} queued behind ${ahead || "the running operation"} — it will run automatically, result in Activity.`);
+    } else if (resp && resp.deduped) {
+      say(`${label} is already queued — result in Activity.`);
+    } else {
+      say(`${label} started — the real result lands in Activity.`);
+    }
+    refreshSoon();
+  };
 
   const backupSuggestions = () => [...new Set((d?.jobs || [])
     .flatMap(j => `${j.label || ""} ${j.detail || ""}`.match(/[\w.-]+\.tar\.gz/g) || []))];
@@ -1257,34 +1339,43 @@ function App() {
     }
     if (busy) return say("Still sending the previous action — wait for its answer first.", true);
     setBusy(true);
+    let queuedResp = null;
     try {
       const svc = obj && obj.name ? obj.name : undefined;
       const target = obj && obj.title ? obj.title : "stack";
       switch (kind) {
         case "start": case "restart": case "stop": case "update":
-          await postAction({ kind, service: svc });
+          queuedResp = await postAction({ kind, service: svc });
           setManage(null); /* close dialog so the result is visible, not stale */
-          queued(`${kind[0].toUpperCase() + kind.slice(1)} ${target}`);
+          queued(`${kind[0].toUpperCase() + kind.slice(1)} ${target}`, queuedResp);
           break;
         case "apply": /* saved configuration: regenerate + up + reconcile */
-          await postAction({ kind: "configure" });
-          queued("Apply configuration");
+          queuedResp = await postAction({ kind: "configure" });
+          queued("Apply configuration", queuedResp);
           break;
         case "backup":
-          await postAction({ kind: "backup" });
-          queued("Backup");
+          queuedResp = await postAction({ kind: "backup" });
+          queued("Backup", queuedResp);
           break;
         case "toggle":
-          await postAction({ kind: "toggle", service: svc, enabled: !obj.enabled });
-          queued(`${obj.enabled ? "Disable" : "Enable"} ${target}`);
+          queuedResp = await postAction({ kind: "toggle", service: svc, enabled: !obj.enabled });
+          queued(`${obj.enabled ? "Disable" : "Enable"} ${target}`, queuedResp);
+          break;
+        case "arr-trial":
+          queuedResp = await postAction({ kind: "arr-trial", service: obj.id });
+          queued(`Try ${obj.title} side-by-side`, queuedResp);
+          break;
+        case "arr-primary":
+          queuedResp = await postAction({ kind: "arr-primary", service: obj.id });
+          queued(`Make ${obj.title} the primary Arr stack`, queuedResp);
           break;
         case "primary":
-          await postAction({ kind: "primary", service: svc });
-          queued(`Make ${target} primary`);
+          queuedResp = await postAction({ kind: "primary", service: svc });
+          queued(`Make ${target} primary`, queuedResp);
           break;
         case "lan":
-          await postAction({ kind: "lan", service: svc, enabled: !obj.lan });
-          queued(`${target} LAN ${obj.lan ? "off (loopback only)" : "on"}`);
+          queuedResp = await postAction({ kind: "lan", service: svc, enabled: !obj.lan });
+          queued(`${target} LAN ${obj.lan ? "off (loopback only)" : "on"}`, queuedResp);
           break;
         case "logs": {
           setManage(null);
@@ -1300,20 +1391,20 @@ function App() {
         case "fix": {
           const fix = (obj && obj.fix) || "";
           if (fix === "Disable Watchtower") {
-            await postAction({ kind: "toggle", service: "watchtower", enabled: false });
-            queued("Disable Watchtower");
+            queuedResp = await postAction({ kind: "toggle", service: "watchtower", enabled: false });
+            queued("Disable Watchtower", queuedResp);
           } else if (fix === "Re-save configuration") {
             const saved = await api("/api/config", {
               method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
             });
-            await postAction({ kind: "configure" });
+            queuedResp = await postAction({ kind: "configure" });
             say(`${saved._note ? saved._note + " " : "Configuration re-saved. "}Applying it — result in Activity.`);
             refreshSoon();
           } else if (fix === "Edit configuration") {
             location.href = "/configure#/settings";
           } else if (fix === "Sync indexers") {
-            await postAction({ kind: "configure" });
-            queued("Indexer sync (reconcile on apply)");
+            queuedResp = await postAction({ kind: "configure" });
+            queued("Indexer sync (reconcile on apply)", queuedResp);
           } else if (fix === "Review storage") {
             location.hash = "#/settings";
             say("Media folder is in Settings — free space or move it, then Save and apply.");
@@ -1358,16 +1449,17 @@ function App() {
     if (confirmText.trim() !== confirm.expected)
       return setConfirmErr(`Type ${confirm.expected} exactly to confirm — nothing was sent.`);
     setBusy(true);
+    let queuedResp = null;
     setConfirmErr("");
     try {
-      await postAction(confirmPayload(confirm, confirmText.trim(), file));
+      queuedResp = await postAction(confirmPayload(confirm, confirmText.trim(), file));
       const label = confirm.kind === "destroy"
         ? `Destroy ${confirm.service || "stack"}`
         : confirm.kind === "podman-migrate"
           ? "Repair Podman (podman system migrate + start stack)"
           : `Restore ${file}`;
       setConfirm(null);
-      queued(label); /* toast + refreshSoon job polling, as usual */
+      queued(label, queuedResp); /* toast + refreshSoon job polling, as usual */
     } catch (e) {
       setConfirmErr(e.message); /* stay open with the server's own error */
     } finally { setBusy(false); }

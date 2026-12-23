@@ -18,13 +18,28 @@ fn req(t:&Arc<dyn Transport>,svc:&'static str,method:&str,url:&str,key:&str,body
 fn arr_list(v:&Value,key:&str)->Vec<Value>{v.get(key).and_then(Value::as_array).cloned().unwrap_or_default()}
 
 pub(super) fn reconcile_primary_arr(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Option<String>{
-    match app.cfg.primary_arr_stack.as_str(){
-        "holyarrs" if service_enabled(app,"holyarrs")=>Some(reconcile_holyarrs(app,desired,t)),
-        "unarr" if service_enabled(app,"unarr")=>Some("Unarr: primary; personalities wired via Arr reconcile endpoints (sonarr/radarr/lidarr/prowlarr ports +10000), Bazarr/Seerr follow Unarr".into()),
-        "scryer" if service_enabled(app,"scryer")=>Some(reconcile_scryer(app,desired,t)),
-        "arr"=>None,
-        other=>Some(format!("Primary Arr stack {other}: not enabled, wiring skipped (enable it or set PRIMARY_ARR_STACK=arr)")),
+    let primary=app.cfg.primary_arr_stack.as_str();
+    let mut lines=Vec::new();
+    match primary{
+        "holyarrs" if service_enabled(app,"holyarrs")=>lines.push(reconcile_holyarrs(app,desired,t)),
+        "unarr" if service_enabled(app,"unarr")=>lines.push("Unarr: primary; personalities wired via Arr reconcile endpoints (sonarr/radarr/lidarr/prowlarr ports +10000), Bazarr/Seerr follow Unarr".into()),
+        "scryer" if service_enabled(app,"scryer")=>lines.push(reconcile_scryer(app,desired,t)),
+        "arr"=>{},
+        other=>lines.push(format!("warning: Primary Arr stack {other} is not enabled; original Arr keeps running. Enable {other} (Try side-by-side) or set PRIMARY_ARR_STACK=arr")),
     }
+    // Trial stacks get wired too (libraries/downloaders), but their
+    // failures are warnings: they must never fail Apply/start while
+    // the primary stack is healthy.
+    if primary!="holyarrs" && service_enabled(app,"holyarrs"){
+        lines.push(format!("warning: trial — {}",reconcile_holyarrs(app,desired,t)));
+    }
+    if primary!="scryer" && service_enabled(app,"scryer"){
+        lines.push(format!("warning: trial — {}",reconcile_scryer(app,desired,t)));
+    }
+    if primary!="unarr" && service_enabled(app,"unarr"){
+        lines.push("info: Unarr trial enabled; personalities on Arr ports +10000, primary stack untouched".into());
+    }
+    if lines.is_empty(){None}else{Some(lines.join("\n"))}
 }
 
 fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->String{

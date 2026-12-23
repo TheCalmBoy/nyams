@@ -22,8 +22,11 @@
 //!   nonce + session CSRF into handler HTML before sending.
 //! - Else 404 JSON (405 for known path, wrong method).
 //!
-//! At most ONE mutating job/save at a time (second gets 409 naming it),
-//! paired with the inter-process install lock so CLI/dashboard never race.
+//! Mutating jobs/saves go through the operations queue: exclusive
+//! compose/.env mutations serialize FIFO, single-service operations
+//! run in parallel across services, and the inter-process install
+//! lock is held while the queue is non-empty so CLI/dashboard never
+//! race. Actions queue instead of 409ing behind a running operation.
 //! Every closure/job reloads `App` from disk: never act on stale config.
 
 use crate::install_lock::{InstallLock, LockError};
@@ -250,14 +253,36 @@ fn route(method: &str, path: &str, body: &[u8]) -> Reply {
             Err(e) => err(500, e),
         },
         ("POST", "/api/config") => match App::load() {
-            // Same single-mutator gate as jobs: no interleaving on .env/compose.
-            Ok(app) => match try_acquire_job("Save configuration", &app.install_dir) {
-                Ok(_guard) => match save_config_with_set(&app, body) {
-                    Ok(config) => (200, JSON, config),
-                    Err(e) => err(422, e),
-                },
-                Err(b) => job_busy_reply(b),
-            },
+            // Exclusive queue operation: waits its turn behind running
+            // operations instead of 409ing; reloads App when it runs.
+            Ok(app) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let body = body.to_vec();
+                let submitted = submit_op(
+                    "Save configuration",
+                    // Saves carry distinct bodies: never coalesce.
+                    &format!("save-config-{}", {
+                        static SAVE_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    }),
+                    OpScope::exclusive(),
+                    &app.install_dir,
+                    Box::new(move || {
+                        let result = App::load()
+                            .and_then(|app| save_config_with_set(&app, &body));
+                        let _ = tx.send(result);
+                    }),
+                );
+                match submitted {
+                    Ok(_) => match rx.recv() {
+                        Ok(Ok(config)) => (200, JSON, config),
+                        Ok(Err(e)) => err(422, e),
+                        Err(_) => err(500, "save operation did not complete"),
+                    },
+                    Err(b) => job_busy_reply(b),
+                }
+            }
             Err(e) => err(500, e),
         },
         ("GET" | "HEAD", "/api/logs") => {
@@ -306,21 +331,23 @@ fn logs(service: &str, tail: Option<&str>) -> Reply {
 /// arbitrary names into CUSTOM_SERVICES_DISABLED).
 const MAX_SERVICE_NAME_LEN: usize = 64;
 
-/// Built-in names accepted; custom services added per-install. `watchtower`
-/// stays so its legacy container can be toggled off/logs read; never started.
-const BUILTIN_SERVICES: &[&str] = &[
-    "jellyfin", "ferrofin", "emby", "plex", "silo", "gluetun", "sonarr", "radarr",
-    "lidarr", "prowlarr", "bazarr", "qbittorrent", "sabnzbd",
-    "flaresolverr", "seerr", "unpackerr", "recyclarr", "watchtower",
-];
+/// Built-in names accepted: the stack registry is the single source
+/// (a stale copy here rejected holyarrs/unarr/scryer logs/manage as
+/// "unknown service" while the catalog happily enabled them).
+/// `gluetun`/`watchtower` stay so their containers can be toggled
+/// off/logs read; watchtower is never started.
+fn is_builtin_service(name: &str) -> bool {
+    crate::stack::BUILTIN_SERVICES.contains(&name)
+        || matches!(name, "gluetun" | "watchtower")
+}
 
 fn is_known_service(name: &str, custom: &[String]) -> bool {
-    BUILTIN_SERVICES.contains(&name) || custom.iter().any(|c| c == name)
+    is_builtin_service(name) || custom.iter().any(|c| c == name)
 }
 
 /// Reject unknown service synchronously, before any job exists.
 fn require_known_service(app: &App, service: &str) -> Result<(), Reply> {
-    if BUILTIN_SERVICES.contains(&service) {
+    if is_builtin_service(service) {
         return Ok(());
     }
     let custom: Vec<String> = crate::custom_services::load_custom_services(&app.install_dir)
@@ -335,81 +362,263 @@ fn require_known_service(app: &App, service: &str) -> Result<(), Reply> {
     }
 }
 
-// Single-mutator gate: one job/save at a time, ever. Parallel mutators
-// interleaved on install/.env/compose and multiplied child trees.
-// Second gets 409 naming the running job.
+// Operations queue: dashboard actions queue instead of 409ing behind
+// a running operation (enable Ferrofin, then Make primary, just works
+// in order). Scheduling rules:
+// - Exclusive operations (compose/.env mutations: toggle, primary,
+//   lan, configure, save, backup, restore, destroy, podman-migrate,
+//   whole-stack start/stop/restart/update) run alone, FIFO. An
+//   exclusive op is also a barrier: nothing queued behind it overtakes.
+// - Single-service start/stop/restart/update run in parallel across
+//   different services; same service serializes FIFO. Compose
+//   regeneration, compose-up and reconcile serialize internally
+//   (stack::compose_mutation_guard, reconcile lock), so parallel
+//   service ops never interleave compose mutations.
+// - The inter-process install lock is held by the queue from first
+//   submission until it drains, so CLI/dashboard never race. A CLI
+//   holder at submission time is still a synchronous 409 naming it
+//   (queueing behind an unknown external operation would strand the
+//   click); dashboard-vs-dashboard always queues.
+// - Identical operations already queued coalesce into one.
 
-static JOB_GATE: Mutex<Option<String>> = Mutex::new(None);
-
-/// RAII token: clears gate + install lock on drop incl. panic unwind, so a
-/// crashed job cannot wedge the dashboard into permanent 409s.
-#[derive(Debug)]
-struct JobGuard {
-    _install_lock: InstallLock,
+/// Resource keys + exclusivity for one operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpScope {
+    keys: BTreeSet<String>,
+    exclusive: bool,
 }
 
-impl Drop for JobGuard {
-    fn drop(&mut self) {
-        *JOB_GATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+impl OpScope {
+    fn exclusive() -> Self {
+        OpScope { keys: BTreeSet::new(), exclusive: true }
+    }
+    fn service(name: &str) -> Self {
+        OpScope {
+            keys: BTreeSet::from([format!("svc:{name}")]),
+            exclusive: false,
+        }
+    }
+    fn conflicts(&self, other: &OpScope) -> bool {
+        self.exclusive || other.exclusive || !self.keys.is_disjoint(&other.keys)
     }
 }
 
-/// Why a mutator was refused: running job (named) or install lock held/failing.
+/// Scope for an action kind + optional service.
+fn op_scope(kind: &str, service: Option<&str>) -> OpScope {
+    match (kind, service) {
+        ("start" | "stop" | "restart" | "update", Some("gluetun")) => OpScope {
+            // Gluetun lifecycle recreates its VPN tenants' netns.
+            keys: ["gluetun", "qbittorrent", "prowlarr", "sabnzbd"]
+                .iter().map(|n| format!("svc:{n}")).collect(),
+            exclusive: false,
+        },
+        ("start" | "stop" | "restart" | "update", Some(svc @ ("qbittorrent" | "prowlarr" | "sabnzbd"))) => OpScope {
+            keys: [format!("svc:{svc}"), "svc:gluetun".to_string()].into_iter().collect(),
+            exclusive: false,
+        },
+        ("start" | "stop" | "restart" | "update", Some(svc)) => OpScope::service(svc),
+        _ => OpScope::exclusive(),
+    }
+}
+
+struct PendingOp {
+    id: u64,
+    label: String,
+    dedupe_key: String,
+    scope: OpScope,
+    work: Box<dyn FnOnce() + Send>,
+}
+
+struct RunningOp {
+    id: u64,
+    label: String,
+    scope: OpScope,
+}
+
+#[derive(Default)]
+struct OpQueue {
+    next_id: u64,
+    queued: std::collections::VecDeque<PendingOp>,
+    running: Vec<RunningOp>,
+    install_lock: Option<InstallLock>,
+}
+
+static OP_QUEUE: Mutex<Option<OpQueue>> = Mutex::new(None);
+
+fn op_queue() -> std::sync::MutexGuard<'static, Option<OpQueue>> {
+    OP_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Why a submission was refused: only the external install lock.
 #[derive(Debug)]
 enum JobBusy {
-    Running(String),
     Lock(LockError),
+    Full,
 }
 
 fn job_busy_reply(b: JobBusy) -> Reply {
     match b {
-        JobBusy::Running(running) => busy(&running),
-        // Lock-busy is the same 409 contract; lock-file IO failure is 500.
+        // Lock-busy is a 409 naming the CLI holder; IO failure is 500.
         JobBusy::Lock(LockError::Busy(msg)) => (
             409,
             JSON,
             json!({"ok": false, "error": msg}).to_string(),
         ),
         JobBusy::Lock(LockError::Io(msg)) => err(500, msg),
+        JobBusy::Full => err(429, "operations queue is full (64); wait for it to drain"),
     }
 }
 
-/// Own the mutator slot: in-process gate then install flock, held for the
-/// whole job/save. Lock taken before spawning, so CLI-held is a synchronous
-/// 409, not a 202 whose job then fails.
-fn try_acquire_job(label: &str, install_dir: &std::path::Path) -> Result<JobGuard, JobBusy> {
-    {
-        let mut gate = JOB_GATE.lock().unwrap_or_else(|e| e.into_inner());
-        match &*gate {
-            Some(running) => return Err(JobBusy::Running(running.clone())),
-            None => *gate = Some(label.to_string()),
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Submitted {
+    id: u64,
+    /// 0 = running now, n = n operations ahead of it.
+    position: usize,
+    deduped: bool,
+    running: Vec<String>,
+}
+
+/// Queue `work`, dispatching immediately when its scope is free.
+/// `dedupe_key` coalesces identical still-queued operations.
+fn submit_op(
+    label: &str,
+    dedupe_key: &str,
+    scope: OpScope,
+    install_dir: &std::path::Path,
+    work: Box<dyn FnOnce() + Send>,
+) -> Result<Submitted, JobBusy> {
+    let mut guard = op_queue();
+    let queue = guard.get_or_insert_with(OpQueue::default);
+    if queue.queued.len() + queue.running.len() >= 64 {
+        return Err(JobBusy::Full);
+    }
+    if queue.install_lock.is_none() {
+        // First submission owns the install lock until the queue
+        // drains; a CLI holder is a synchronous 409, never queued.
+        match InstallLock::try_acquire(install_dir, label) {
+            Ok(lock) => queue.install_lock = Some(lock),
+            Err(e) => return Err(JobBusy::Lock(e)),
         }
     }
-    match InstallLock::try_acquire(install_dir, label) {
-        Ok(install_lock) => Ok(JobGuard {
-            _install_lock: install_lock,
-        }),
-        Err(e) => {
-            // Never leave the gate claimed by a job that will not run.
-            *JOB_GATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Err(JobBusy::Lock(e))
+    // Dedupe only when no conflicting op queued after the match:
+    // enable -> disable -> enable must keep the last intent.
+    let dedupe_at = queue.queued.iter().rposition(|op| op.dedupe_key == dedupe_key)
+        .filter(|&i| !queue.queued.iter().skip(i + 1).any(|op| op.scope.conflicts(&scope)));
+    if let Some(existing) = dedupe_at.and_then(|i| queue.queued.get(i)) {
+        let position = queue
+            .queued
+            .iter()
+            .position(|op| op.id == existing.id)
+            .map(|i| i + queue.running.len())
+            .unwrap_or(0);
+        return Ok(Submitted {
+            id: existing.id,
+            position,
+            deduped: true,
+            running: queue.running.iter().map(|r| r.label.clone()).collect(),
+        });
+    }
+    queue.next_id += 1;
+    let id = queue.next_id;
+    queue.queued.push_back(PendingOp {
+        id,
+        label: label.to_string(),
+        dedupe_key: dedupe_key.to_string(),
+        scope,
+        work,
+    });
+    dispatch_locked(queue);
+    let position = if queue.running.iter().any(|r| r.id == id) {
+        0
+    } else {
+        queue
+            .queued
+            .iter()
+            .position(|op| op.id == id)
+            .map(|i| i + queue.running.len())
+            .unwrap_or(0)
+    };
+    Ok(Submitted {
+        id,
+        position,
+        deduped: false,
+        running: queue.running.iter().map(|r| r.label.clone()).collect(),
+    })
+}
+
+/// Start every queued op whose scope conflicts with nothing running
+/// and nothing queued ahead of it. Caller holds the queue lock;
+/// spawned threads re-acquire it only on completion.
+fn dispatch_locked(queue: &mut OpQueue) {
+    let mut i = 0;
+    while i < queue.queued.len() {
+        let blocked = queue
+            .running
+            .iter()
+            .any(|r| r.scope.conflicts(&queue.queued[i].scope))
+            || queue.queued.iter().take(i).any(|ahead| {
+                ahead.scope.exclusive || ahead.scope.conflicts(&queue.queued[i].scope)
+            });
+        if blocked {
+            i += 1;
+            continue;
         }
+        let op = queue.queued.remove(i).expect("index checked");
+        queue.running.push(RunningOp {
+            id: op.id,
+            label: op.label.clone(),
+            scope: op.scope.clone(),
+        });
+        let spawned = std::thread::Builder::new()
+            .name("nyams-job".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                // Panic in a job must not wedge the queue: completion
+                // (and dispatch of the next op) always runs.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op.work));
+                finish_op(op.id);
+            });
+        if spawned.is_err() {
+            // Thread spawn failure: drop the running row and keep
+            // dispatching; the op is lost but the queue is not wedged.
+            queue.running.retain(|r| r.id != op.id);
+        }
+    }
+    if queue.queued.is_empty() && queue.running.is_empty() {
+        queue.install_lock = None;
     }
 }
 
-fn busy(running: &str) -> Reply {
-    (
-        409,
-        JSON,
-        json!({
-            "ok": false, "running": running,
-            "error": format!(
-                "another operation is already running: {running}. \
-                 Wait for it to finish (see Activity), then try again."
-            ),
+fn finish_op(id: u64) {
+    let mut guard = op_queue();
+    if let Some(queue) = guard.as_mut() {
+        queue.running.retain(|r| r.id != id);
+        dispatch_locked(queue);
+    }
+}
+
+/// Queued + running operations for the Activity view (in-memory only:
+/// a crashed dashboard leaves no stale "running" rows in jobs.json).
+pub(crate) fn operations_snapshot() -> Vec<Value> {
+    let guard = op_queue();
+    let Some(queue) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Value> = queue
+        .running
+        .iter()
+        .map(|r| {
+            json!({"id": format!("op-{}", r.id), "label": r.label,
+                   "status": "running", "when": "now",
+                   "detail": "operation in progress"})
         })
-        .to_string(),
-    )
+        .collect();
+    for (i, op) in queue.queued.iter().enumerate() {
+        out.push(json!({"id": format!("op-{}", op.id), "label": op.label,
+                        "status": "queued", "when": "queued",
+                        "detail": format!("waiting: {} operation(s) ahead", i + queue.running.len())}));
+    }
+    out
 }
 
 /// Strictly typed payload: wrong-type field is 400, never silently `None`
@@ -443,7 +652,7 @@ fn parse_action(body: &[u8]) -> Result<ParsedAction, Reply> {
         "start" | "stop" | "restart" | "update" | "destroy" => (true, false, kind == "destroy", false, false),
         // toggle/lan flip membership (`enabled` omitted = flip); primary names
         // the Seerr/Bazarr server (no `enabled`: primary implies enabled).
-        "toggle" | "lan" | "primary" | "logs" => {
+        "toggle" | "lan" | "primary" | "arr-primary" | "arr-trial" | "logs" => {
             (true, matches!(kind.as_str(), "toggle" | "lan"), false, false, true)
         }
         "backup" | "configure" => (false, false, false, false, false),
@@ -513,7 +722,17 @@ fn action(body: &[u8]) -> Reply {
         Ok(app) => app,
         Err(e) => return err(500, e),
     };
-    if let Some(s) = &service {
+    if matches!(kind.as_str(), "arr-primary" | "arr-trial") {
+        let stack = service.as_deref().unwrap_or_default();
+        if !matches!(stack, "arr" | "holyarrs" | "unarr" | "scryer") {
+            return err(400, format!(
+                "{stack} is not an Arr stack; expected one of: arr, holyarrs, unarr, scryer"
+            ));
+        }
+        if kind == "arr-trial" && stack == "arr" {
+            return err(400, "the original Arr stack is the fallback; use Make primary to switch back to it");
+        }
+    } else if let Some(s) = &service {
         if let Err(reply) = require_known_service(&app, s) {
             return reply;
         }
@@ -603,6 +822,8 @@ fn action(body: &[u8]) -> Reply {
         "restart" => format!("Restart {target}"),
         "toggle" => format!("{} {}", if enabled == Some(false) { "Disable" } else { "Enable" }, target),
         "primary" => format!("Make {target} primary"),
+        "arr-primary" => format!("Make {} the primary Arr stack", arr_stack_title(&target)),
+        "arr-trial" => format!("Try {} side-by-side", arr_stack_title(&target)),
         "lan" => format!("LAN access {target}"),
         "backup" => "Back up now".to_string(),
         "restore" => format!("Restore {}", restore_file.as_deref().unwrap_or("backup")),
@@ -613,22 +834,20 @@ fn action(body: &[u8]) -> Reply {
         _ => return err(400, format!("unknown action kind {kind:?}")), // parse-checked
     };
 
-    // Gate + install lock BEFORE spawning: concurrent mutator/CLI is 409.
-    let guard = match try_acquire_job(&label, &install_dir) {
-        Ok(guard) => guard,
-        Err(b) => return job_busy_reply(b),
-    };
-
-    // Bounded-stack job thread; handler never blocks on podman. Guard moves
-    // into the job and clears the gate on completion or panic.
+    // Queue instead of rejecting behind a running operation: exclusive
+    // compose mutations serialize FIFO, single-service ops parallelize.
     let job_kind = kind.clone();
     let job_service = service.clone();
     let job_label = label.clone();
-    let spawned = std::thread::Builder::new()
-        .name("nyams-job".to_string())
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            let _guard = guard;
+    let scope = op_scope(&kind, service.as_deref());
+    let dedupe_key = format!(
+        "{kind}:{}:{enabled:?}:{}",
+        service.as_deref().unwrap_or(""),
+        restore_file.as_deref().unwrap_or("")
+    );
+    let job_install_dir = install_dir.clone();
+    let submitted = submit_op(&label, &dedupe_key, scope, &install_dir, Box::new(move || {
+            let install_dir = job_install_dir;
             let label = job_label;
             let app = match App::load() {
                 Ok(app) => app,
@@ -648,6 +867,8 @@ fn action(body: &[u8]) -> Reply {
                 "primary" => {
                     set_primary(&app, job_service.as_deref().unwrap_or_default())
                 }
+                "arr-primary" => set_arr_primary(&app, job_service.as_deref().unwrap_or_default()),
+                "arr-trial" => trial_arr_stack(&app, job_service.as_deref().unwrap_or_default()),
                 "lan" => toggle_lan(&app, job_service.as_deref().unwrap_or_default(), enabled),
                 "backup" => crate::backup_ops::backup(&app, None, false, false, None),
                 // Bare filename in `<install>/backups/`; typed "restore" is the
@@ -676,15 +897,18 @@ fn action(body: &[u8]) -> Reply {
                     Err(e) => crate::jobs::record_in(&app.install_dir, &label, "failed", &e),
                 }
             }
-        });
-    match spawned {
-        Ok(_) => (
+    }));
+    match submitted {
+        Ok(sub) => (
             202,
             JSON,
-            json!({"ok": true, "kind": kind, "service": service, "label": label}).to_string(),
+            json!({"ok": true, "kind": kind, "service": service, "label": label,
+                   "operationId": sub.id, "queued": sub.position > 0,
+                   "position": sub.position, "deduped": sub.deduped,
+                   "running": sub.running})
+            .to_string(),
         ),
-        // Spawn failure drops closure+guard: gate cleared.
-        Err(e) => err(500, format!("could not start job thread: {e}")),
+        Err(b) => job_busy_reply(b),
     }
 }
 
@@ -809,6 +1033,79 @@ fn plan_set_toggle(
         declared_primary,
         want,
     }
+}
+
+
+fn arr_stack_title(stack: &str) -> &'static str {
+    match stack {
+        "arr" => "Original Arr",
+        "holyarrs" => "HolyArrs",
+        "unarr" => "Unarr",
+        _ => "Scryer",
+    }
+}
+
+/// Enable one Arr stack in config (never disables another: fallback
+/// data and containers stay). Original Arr = its member services.
+fn enable_arr_stack_patch(stack: &str) -> Value {
+    match stack {
+        "holyarrs" => json!({"HOLYARRS_ENABLED": true}),
+        "unarr" => json!({"UNARR_ENABLED": true}),
+        "scryer" => json!({"SCRYER_ENABLED": true}),
+        _ => json!({
+            "SONARR_ENABLED": true, "RADARR_ENABLED": true,
+            "LIDARR_ENABLED": true, "PROWLARR_ENABLED": true,
+            "BAZARR_ENABLED": true, "SEERR_ENABLED": true,
+        }),
+    }
+}
+
+fn arr_stack_services(stack: &str) -> Vec<String> {
+    if stack == "arr" {
+        ["sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "seerr"]
+            .iter().map(|s| s.to_string()).collect()
+    } else {
+        vec![stack.to_string()]
+    }
+}
+
+/// One-click trial: enable + start side-by-side, primary untouched,
+/// existing stacks and data untouched.
+fn trial_arr_stack(app: &App, stack: &str) -> Result<String, String> {
+    crate::configure::save_json(
+        &app_migrated(app)?,
+        enable_arr_stack_patch(stack).to_string().as_bytes(),
+    )?;
+    let app = App::load()?;
+    let output = crate::stack::start(&app, &arr_stack_services(stack))?;
+    Ok(format!(
+        "{output}\n{} is running side-by-side as a trial. {} stays primary; \
+         no existing config or data was touched. Make {} primary when ready, \
+         or switch it off — its data is kept either way.",
+        arr_stack_title(stack),
+        arr_stack_title(&app.cfg.primary_arr_stack),
+        arr_stack_title(stack),
+    ))
+}
+
+/// One-click switch: enable + declare primary + start + reconcile.
+/// The previous primary stays enabled as fallback with data kept;
+/// switching back is the same one click.
+fn set_arr_primary(app: &App, stack: &str) -> Result<String, String> {
+    let previous = app.cfg.primary_arr_stack.clone();
+    let mut patch = enable_arr_stack_patch(stack);
+    patch["PRIMARY_ARR_STACK"] = json!(stack);
+    crate::configure::save_json(&app_migrated(app)?, patch.to_string().as_bytes())?;
+    let app = App::load()?;
+    let output = crate::stack::start(&app, &arr_stack_services(stack))?;
+    Ok(format!(
+        "{output}\n{} is now the primary Arr stack; new wiring targets it. \
+         {} stays enabled as fallback with its config/data kept — \
+         switch back any time with Make primary on {}.",
+        arr_stack_title(stack),
+        arr_stack_title(&previous),
+        arr_stack_title(&previous),
+    ))
 }
 
 /// Declare primary, enabling if needed (Seerr/Bazarr follow a running server).
@@ -940,6 +1237,9 @@ fn app_with_plan(app: &App, plan: &SetPlan) -> Result<App, String> {
         ("seerr", &mut cfg.seerr_enabled),
         ("unpackerr", &mut cfg.unpackerr_enabled),
         ("recyclarr", &mut cfg.recyclarr_enabled),
+        ("holyarrs", &mut cfg.holyarrs_enabled),
+        ("unarr", &mut cfg.unarr_enabled),
+        ("scryer", &mut cfg.scryer_enabled),
     ] {
         *field = plan.services.contains(name);
     }
@@ -1909,6 +2209,11 @@ mod tests {
     #[test]
     fn known_service_allowlist() {
         assert!(is_known_service("sonarr", &[]));
+        // Catalog alternatives must be manageable/loggable, not
+        // "unknown service" (stale duplicate list regression).
+        for svc in ["holyarrs", "unarr", "scryer", "ferrofin", "gluetun"] {
+            assert!(is_known_service(svc, &[]), "{svc}");
+        }
         assert!(is_known_service("watchtower", &[]));
         assert!(!is_known_service("not-a-service", &[]));
         assert!(is_known_service("mine", &["mine".to_string()]));
@@ -1916,44 +2221,122 @@ mod tests {
     }
 
     #[test]
-    fn job_gate_is_exclusive_and_clears_on_drop_and_panic() {
-        // Unique dir: gate is process-global, file lock is real.
+    fn operations_queue_serializes_exclusive_and_parallelizes_services() {
+        // Unique dir: queue is process-global, file lock is real.
         let dir = std::env::temp_dir().join(format!(
-            "nyams-job-gate-test-{}",
+            "nyams-op-queue-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
 
-        let guard = try_acquire_job("Destroy stack", &dir).unwrap();
-        match try_acquire_job("Back up now", &dir) {
-            Err(JobBusy::Running(running)) => assert_eq!(running, "Destroy stack"),
-            other => panic!("expected Running, got {other:?}"),
+        // Enable Ferrofin (exclusive) blocks on the test latch.
+        let o = order.clone();
+        let rx = release_rx.clone();
+        let first = submit_op(
+            "Enable ferrofin", "toggle:ferrofin:Some(true):",
+            op_scope("toggle", Some("ferrofin")), &dir,
+            Box::new(move || {
+                o.lock().unwrap().push("enable-start".into());
+                let _ = rx.lock().unwrap().recv();
+                o.lock().unwrap().push("enable-end".into());
+            }),
+        ).unwrap();
+        assert_eq!(first.position, 0);
+        // Make primary queues behind it instead of 409ing.
+        let o = order.clone();
+        let second = submit_op(
+            "Make ferrofin primary", "primary:ferrofin:None:",
+            op_scope("primary", Some("ferrofin")), &dir,
+            Box::new(move || o.lock().unwrap().push("primary".into())),
+        ).unwrap();
+        assert_eq!(second.position, 1);
+        assert_eq!(second.running, vec!["Enable ferrofin".to_string()]);
+        // Identical queued op coalesces.
+        let dup = submit_op(
+            "Make ferrofin primary", "primary:ferrofin:None:",
+            op_scope("primary", Some("ferrofin")), &dir,
+            Box::new(|| panic!("deduped op must not run")),
+        ).unwrap();
+        assert!(dup.deduped && dup.id == second.id);
+        // Snapshot shows running + queued for Activity.
+        let snap = operations_snapshot();
+        assert!(snap.iter().any(|j| j["status"] == "running" && j["label"] == "Enable ferrofin"));
+        assert!(snap.iter().any(|j| j["status"] == "queued" && j["label"] == "Make ferrofin primary"));
+        release_tx.send(()).unwrap();
+        // Wait for drain: install lock released, queue empty.
+        for _ in 0..200 {
+            if operations_snapshot().is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(busy("Destroy stack").0, 409);
-        drop(guard);
-        // Panic in job thread must not wedge gate or hold install lock.
-        let guard = try_acquire_job("Update stack", &dir).unwrap();
-        let _ = std::thread::spawn(move || {
-            let _guard = guard;
-            panic!("job blew up");
-        })
-        .join();
-        drop(try_acquire_job("Start stack", &dir).unwrap());
+        assert!(operations_snapshot().is_empty());
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["enable-start", "enable-end", "primary"],
+            "exclusive ops run FIFO, never overlapping"
+        );
 
-        // CLI-held install lock (direct flock conflicts as another process would)
-        // makes a job a synchronous 409 naming the holder, gate unclaimed.
+        // Independent services run in parallel; same service serializes.
+        let started = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (rel2_tx, rel2_rx) = std::sync::mpsc::channel::<()>();
+        let rel2_rx = Arc::new(Mutex::new(rel2_rx));
+        for svc in ["sonarr", "radarr"] {
+            let st = started.clone();
+            let rx = rel2_rx.clone();
+            let name = svc.to_string();
+            let sub = submit_op(
+                &format!("Start {svc}"), &format!("start:{svc}"),
+                op_scope("start", Some(svc)), &dir,
+                Box::new(move || {
+                    st.lock().unwrap().push(name);
+                    let _ = rx.lock().unwrap().recv();
+                }),
+            ).unwrap();
+            assert_eq!(sub.position, 0, "{svc} should start immediately");
+        }
+        // Same service again: queued behind the running sonarr op.
+        let sub = submit_op(
+            "Restart sonarr", "restart:sonarr",
+            op_scope("restart", Some("sonarr")), &dir,
+            Box::new(|| {}),
+        ).unwrap();
+        assert_eq!(sub.position, 2);
+        for _ in 0..200 {
+            if started.lock().unwrap().len() == 2 { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(started.lock().unwrap().len(), 2, "both services running in parallel");
+        let _ = rel2_tx.send(());
+        let _ = rel2_tx.send(());
+        for _ in 0..200 {
+            if operations_snapshot().is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(operations_snapshot().is_empty());
+
+        // Panic in a job must not wedge the queue or hold install lock.
+        submit_op("Boom", "boom", OpScope::exclusive(), &dir,
+                  Box::new(|| panic!("job blew up"))).unwrap();
+        for _ in 0..200 {
+            if operations_snapshot().is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(operations_snapshot().is_empty());
+
+        // CLI-held install lock: synchronous 409 naming the holder.
         let cli = InstallLock::try_acquire(&dir, "nyams update").unwrap();
-        match try_acquire_job("Start stack", &dir) {
+        match submit_op("Start stack", "start:stack", OpScope::exclusive(), &dir, Box::new(|| {})) {
             Err(b) => {
                 let (status, _, body) = job_busy_reply(b);
                 assert_eq!(status, 409);
                 assert!(body.contains("nyams update"), "{body}");
             }
-            Ok(_) => panic!("job acquired while CLI held the install lock"),
+            Ok(_) => panic!("op queued while CLI held the install lock"),
         }
         drop(cli);
-        assert!(try_acquire_job("Start stack", &dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

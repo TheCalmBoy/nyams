@@ -157,6 +157,11 @@ fn service_enabled(app: &App, service: &str) -> bool {
 pub fn report_has_core_failure(report: &str) -> bool {
     report.lines().any(|line| {
         let l = line.to_ascii_lowercase();
+        // Warnings are reported, not fatal: a trial stack or proxy
+        // warning must not fail Apply while the primary stack runs.
+        if l.starts_with("warning:") || l.starts_with("info:") {
+            return false;
+        }
         if l.contains("disabled, skipped") || l.contains("login not verified (external") {
             return false;
         }
@@ -228,6 +233,14 @@ fn clone_app(app: &App) -> App {
 /// Arr/Prowlarr in parallel, Bazarr/Seerr wiring. One line per app;
 /// never panics or fails wholesale — a dead app is its own line.
 pub fn reconcile_all(app: &App) -> String {
+    // Parallel service operations must not reconcile concurrently:
+    // API wiring mutations (and the single qBit login) serialize.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reconcile_all_locked(app)
+}
+
+fn reconcile_all_locked(app: &App) -> String {
     // Safety net for entry points that did not provision first
     // (sync-prowlarr, dashboard actions): generate/adopt local
     // service secrets before reading any API key/password. On the
