@@ -568,9 +568,11 @@ check("null stats: Machine — everywhere, no 0%/0 MB, disk unknown",
       machine(nullStats).includes("CPU unknown") &&
       machine(nullStats).includes("Disk unknown") &&
       machine(nullStats).includes("free"), machine(nullStats));
-check("null stats: summary RAM — / host, Disk —",
+check("null stats: summary RAM — / host, Disk only in status strip",
       hero(nullStats).includes("RAM") && hero(nullStats).includes("—") &&
-      hero(nullStats).includes("12 GB") && hero(nullStats).includes("Disk") &&
+      hero(nullStats).includes("12 GB") && !hero(nullStats).includes("Disk") &&
+      render(sandbox.StatusStrip, { d: nullStats }).includes("Disk") &&
+      render(sandbox.StatusStrip, { d: nullStats }).includes("Not reported") &&
       !/0\s*MB/.test(hero(nullStats)),
       hero(nullStats));
 const machineOnly = state({
@@ -694,10 +696,12 @@ check("service row: Make primary + LAN off in More menu for secondary",
 check("primary/lan action payloads wired in act()",
       appJs.includes('postAction({ kind: "primary", service: svc })') &&
       appJs.includes('postAction({ kind: "lan", service: svc, enabled: !obj.lan })'));
-check("settings edits canonical media set + primary, legacy never sent",
+check("settings round-trips canonical media set + primary read-only, legacy never sent",
       appJs.includes("MEDIA_SERVERS_ENABLED") &&
       appJs.includes("PRIMARY_MEDIA_SERVER") &&
-      appJs.includes('name="primary-media"') &&
+      !appJs.includes('name="primary-media"') &&
+      !appJs.includes("toggleMediaEnabled") &&
+      !appJs.includes("makePrimary") &&
       !appJs.includes("ENABLED_SERVICES:") &&
       !appJs.includes("f.ENABLED_SERVICES") &&
       !appJs.includes('id="cfg-service"'));
@@ -743,7 +747,7 @@ check("catalog styles: cards, RAM warning, neutral tile",
       stylesCss.includes(".ram-warn") && stylesCss.includes(".mono{width:36px"));
 
 /* ---- 9. 0.3.5 P0 surfaces: operations, plan, connections,
- * catalog badges, backup matrix, update hold/undo. Fixtures are
+ * catalog badges, backup rows, update hold/undo. Fixtures are
  * deliberately long/messy: unbroken tokens, unicode, wrong types,
  * missing fields — the shapes that broke the UI before. ---- */
 const messy = "x".repeat(500);
@@ -800,12 +804,12 @@ const jobsOnly = { jobs: [{ id: 1, label: "Update stack", status: "queued",
 const jobsOpsText = render(sandbox.OperationsPanel, { d: jobsOnly, act: () => {}, busy: false });
 check("operations absent: honest note, history listed, no cancel/retry offered",
       !sandbox.normalizeOperations(jobsOnly).reported &&
-      jobsOpsText.includes("Queue controls are not reported") &&
+      jobsOpsText.includes("Cancel and retry are not available") &&
       jobsOpsText.includes("Update stack") &&
       !jobsOpsText.includes("Cancel queued") && !jobsOpsText.includes(">Retry<"));
 check("operations absent + no jobs: honest empty state",
       render(sandbox.OperationsPanel, { d: { jobs: [] }, act: () => {}, busy: false })
-        .includes("does not report its operation queue yet"));
+        .includes("No operations yet"));
 check("operations reported empty: queue-is-empty, not an error",
       render(sandbox.OperationsPanel, { d: { operations: [], jobs: [] }, act: () => {}, busy: false })
         .includes("Queue is empty"));
@@ -846,7 +850,8 @@ check("planSteps: shapes normalized, recreate flagged destructive",
 const planText = render(sandbox.PlanPreview, { diff, plan: planFixture,
   planState: { status: "loaded" }, onPreview: () => {}, busy: false });
 check("plan preview: diff + steps + destructive badge before Apply",
-      planText.includes("Plan preview — before you apply") &&
+      planText.includes("Review changes") &&
+      planText.includes("Apply changes") &&
       planText.includes("MEDIA_DIRECTORY") && planText.includes("Recreates/removes") &&
       planText.includes("Indexer sync") && !planText.includes("hunter2-secret"));
 check("plan preview: no changes honest empty + preview button offered",
@@ -863,8 +868,11 @@ check("plan preview: backend unavailable stated, local diff still exact",
         .includes("not available from this Nyams version") &&
       sandbox.planFromState({ applyPlan: planFixture }, null) === planFixture &&
       sandbox.planFromState({}, { _plan: planFixture }) === planFixture);
-check("settings wires plan preview above Save and apply + GET /api/plan",
-      appJs.indexOf("<${PlanPreview}") < appJs.indexOf('"Save and apply"') &&
+check("settings wires review before Apply changes + GET /api/plan",
+      appJs.slice(appJs.indexOf("function Settings")).includes("<${PlanPreview}") &&
+      appJs.includes("Apply changes") &&
+      appJs.includes("Review & apply") &&
+      !appJs.includes("Save and apply") &&
       appJs.includes('api("/api/plan")'));
 
 /* connections: per-dependent grouping, honest empty */
@@ -898,7 +906,7 @@ check("connections view: plain sentence, kind label, status text, counts",
 check("connections absent: honest empty, nothing guessed",
       !sandbox.normalizeConnections({ services: [] }).reported &&
       render(sandbox.Connections, { d: { services: [] } })
-        .includes("not reported by this Nyams version yet"));
+        .includes("does not report connection wiring yet"));
 check("connections per-service dependencies honoured",
       sandbox.normalizeConnections({ services: [{ name: "sonarr", title: "Sonarr",
         dependencies: [{ provider: "Prowlarr", kind: "indexer", status: "connected" }] }] })
@@ -945,7 +953,7 @@ check("service row: dossier off the row, held is one warning word, grade in Mana
           appJs.includes("<dt>Trust</dt>") &&
           !appJs.includes("<${CatalogBadges} item=${s}/>"); })());
 
-/* backup matrix + restore dry-run */
+/* backup rows + restore dry-run */
 const backupState = {
   backupMatrix: [
     { service: `Sonarr-${messy}`, config: true, data: true, media: false,
@@ -975,18 +983,23 @@ check("normalizeBackups: includes set/object, verified tri-state",
       sandbox.normalizeBackups(backupState)[2].verified === false &&
       sandbox.normalizeBackups({}) === null);
 const backupText = render(sandbox.BackupsPanel, { d: backupState, act: () => {}, busy: false });
-check("backup matrix + archives render with dry-run buttons",
-      backupText.includes("What a backup includes, per service") &&
-      backupText.includes("Included") && backupText.includes("Excluded") &&
-      backupText.includes("Not reported") && backupText.includes("Verified") &&
-      backupText.includes("Failed") && backupText.includes("Restore dry-run") &&
+check("backups render as readable rows with dry-run buttons, no matrix wall",
+      backupText.includes("What a backup includes") &&
+      backupText.includes("Config included") &&
+      backupText.includes("data not reported") &&
+      backupText.includes("media not included") &&
+      backupText.includes("Verified") &&
+      backupText.includes("Verification failed") &&
+      backupText.includes("Restore dry-run") &&
       backupText.includes("Would overwrite") && backupText.includes("Sonarr is running") &&
-      backupText.includes(messy), backupText.slice(0, 400));
+      backupText.includes(messy) &&
+      !backupText.includes("matrix") && !backupText.includes("<table"),
+      backupText.slice(0, 400));
 check("backups absent: honest empty, backup/restore still offered",
       render(sandbox.BackupsPanel, { d: {}, act: () => {}, busy: false })
-        .includes("Backup contents are not reported") &&
+        .includes("does not report existing backups yet") &&
       render(sandbox.BackupsPanel, { d: { backups: [] }, act: () => {}, busy: false })
-        .includes("No backup archives reported yet"));
+        .includes("No backup yet"));
 check("dry-run action wired: explicit verbatim else kind+file",
       appJs.includes('kind: "restore-dry-run", file: obj.file') &&
       appJs.includes("dryRunAction"));
@@ -1013,7 +1026,7 @@ check("updates panel: held/not-held/undo, release+hold+undo buttons",
       updText.includes(messy));
 check("updates absent: honest empty, no fake hold/undo",
       render(sandbox.UpdatesPanel, { d: { services: [svc({})] }, act: () => {}, busy: false })
-        .includes("not reported by this Nyams version yet"));
+        .includes("Not available from this Nyams version yet"));
 check("update-undo confirm payload exact; hold payload wired",
       JSON.stringify(sandbox.confirmPayload(
         { kind: "update-undo", service: "sonarr" }, "undo", "")) ===
@@ -1023,7 +1036,7 @@ check("update-undo confirm payload exact; hold payload wired",
 check("settings panes mount backups + updates; activity mounts operations",
       appJs.includes("<${BackupsPanel}") && appJs.includes("<${UpdatesPanel}") &&
       appJs.includes("<${OperationsPanel}") &&
-      appJs.includes('["media", "Media & LAN"]') &&
+      appJs.includes('["media", "Media & LAN"') &&
       appJs.includes('pane === "danger"') &&
       appJs.includes("settings-nav"));
 
@@ -1032,19 +1045,19 @@ for (const [name, needle] of [
   ["op/conn/plan/backup/upd rows min-width:0", ".op-row,.conn-row,.plan-step,.backup-row,.upd-row{min-width:0}"],
   ["op/conn/plan/upd main min-width:0 + word-boundary wrap", ".op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:break-word}"],
   ["grade/migration badges never split mid-word", ".badge.grade,.badge.migration{white-space:normal;overflow-wrap:normal;word-break:normal"],
-  ["matrix cells wrap at word boundaries", ".matrix td,.matrix th{overflow-wrap:break-word;min-width:0}"],
+  ["settings rows wrap at word boundaries", ".s-t,.s-d,.pending-what span{overflow-wrap:break-word}"],
   ["diff old/new wrap", ".diff-old,.diff-new{overflow-wrap:anywhere;min-width:0}"],
 ]) check(`css: ${name}`, injectedCss.includes(needle), `missing ${needle}`);
-check("new-surface styles: stacked matrix + wrap rows at narrow widths",
+check("new-surface styles: settings cards/rows + wrap rows at narrow widths",
       stylesCss.includes("@media (max-width:700px)") &&
-      stylesCss.includes(".matrix td::before") &&
-      stylesCss.includes("attr(data-label)") &&
+      stylesCss.includes(".s-card>header") &&
+      stylesCss.includes(".pending-bar{position:fixed") &&
       stylesCss.includes(".op-row,.conn-row,.upd-row{display:grid;grid-template-columns:minmax(0,1fr) auto") &&
       stylesCss.includes(".diff-row{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr) auto minmax(0,1fr)"));
 
 /* ---- 10. 0.3.7 real-screenshot bugs + antislop ----
  * 1 sev.skip pills vs skip-link, 2 login@320 (template, checked in
- * the browser suite), 3 backup matrix scroll-not-squeeze,
+ * the browser suite), 3 backup rows instead of a matrix wall,
  * 4 raw epochs, 5 crushed badges/nav at 320, 6 connections honesty,
  * plus axe label-content-name-mismatch + light contrast. */
 const stylesCss037 = readFileSync(join(here, "styles.css"), "utf8");
@@ -1052,14 +1065,12 @@ check("bug1: skip-link scoped to a.skip, sev.skip pills stay on-screen",
       stylesCss037.includes("a.skip{position:absolute;left:-999px") &&
       !/(^|\n)\.skip\{/.test(stylesCss037) &&
       stylesCss037.includes(".sev.skip{color:var(--muted)}"));
-check("bug3: matrix scrolls at readable min-width, Note capped, short cells nowrap",
-      stylesCss037.includes(".matrix-inclusion{min-width:720px;table-layout:fixed}") &&
-      stylesCss037.includes(".matrix-archives{min-width:920px}") &&
-      stylesCss037.includes(".matrix-inclusion col.note{width:340px}") &&
-      stylesCss037.includes("table-layout:fixed") &&
-      stylesCss037.includes("white-space:nowrap}") &&
-      appJs.includes('class="matrix matrix-inclusion"') &&
-      appJs.includes('class="matrix matrix-archives"'));
+check("bug3: backups are readable rows in the 720px column, no matrix wall",
+      stylesCss037.includes(".settings-pane{max-width:720px") &&
+      stylesCss037.includes("minmax(0,720px)") &&
+      !stylesCss037.includes(".matrix") &&
+      !appJs.includes('class="matrix') &&
+      appJs.includes("What a backup includes"));
 check("bug4: fmtWhen humanises epochs, leaves counts/human text alone",
       !/^\d+$/.test(sandbox.fmtWhen(1798107456)) &&
       sandbox.fmtWhen(1798107456).includes("2026") &&
@@ -1098,7 +1109,7 @@ check("bug6: engine down = wired (config only), live reachability unknown",
 check("axe: accessible names contain visible text (nav/theme/actions)",
       appJs.includes("`Overview ${warn} need") &&
       appJs.includes('class="nav-label"') &&
-      appJs.includes("theme — switch to") &&
+      appJs.includes("theme${themeName === k") && appJs.includes('["blue", "Blue"], ["warm", "Warm"]') &&
       appJs.includes("Make primary — ${s.title}") &&
       appJs.includes("LAN on") && appJs.includes("Undo update… —") &&
       appJs.includes("Release hold") &&
@@ -1111,10 +1122,12 @@ check("antislop: flat, radius<=8 token, no glass/gradient surfaces",
       !stylesCss037.includes("backdrop-filter") &&
       !stylesCss037.includes("radial-gradient") &&
       !stylesCss037.includes("linear-gradient"));
-check("reference patterns: staged apply + queue truth labelled",
-      appJs.includes("Staged changes — not applied yet") &&
-      appJs.includes("Staged only — nothing below is applied") &&
-      appJs.includes("Queue truth:"));
+check("reference patterns: pending bar only when dirty, plain diff, three actions",
+      appJs.includes("pending-bar") &&
+      appJs.includes("dirty && !reviewOpen") &&
+      appJs.includes("Discard") && appJs.includes("Save only") &&
+      appJs.includes("Review & apply") &&
+      !appJs.includes("Queue truth:"));
 
 /* ---- 11. reference redesign: hierarchy, vocabulary, flat ---- */
 check("status vocabulary: desired vs observed, unknown-stale, external, off",
@@ -1135,17 +1148,107 @@ check("overview slim: no ring, no duplicated service table, open+stack+rail",
       !appJs.includes('class="ring') && !appJs.includes("function Hero") &&
       appJs.includes("function OpenApps") && appJs.includes("function StackPanel") &&
       !/function Overview[\s\S]*?<\$\{ServiceTable\}/.test(appJs.slice(appJs.indexOf("function Overview"), appJs.indexOf("function queueDetailView"))));
+check("overview polish: verdict banner + Stack role rows, no duplicated facts",
+      appJs.includes("summary-mark") && appJs.includes("stack-row") &&
+      appJs.includes("Find & download") && appJs.includes("kept, not primary") &&
+      !appJs.slice(appJs.indexOf("function StackSummary"),
+                   appJs.indexOf("function OpenApps")).includes("Disk ${") &&
+      stylesCss037.includes(".stack-summary.is-bad") &&
+      stylesCss037.includes(".summary-actions{display:flex"));
 check("flat tokens: no gradients, no hue tiles, neutral surfaces",
       !stylesCss037.includes("conic-gradient") &&
       !appJs.includes("const COLORS") && !appJs.includes("monoText") &&
-      stylesCss037.includes("--bg:#0d1117") && stylesCss037.includes("--surface:#151b24"));
+      stylesCss037.includes("--bg:#0d1118") && stylesCss037.includes("--surface:#131a24") && stylesCss037.includes('html[data-theme="warm"]') && stylesCss037.includes("--bg:#171310"));
+check("shelf: job sections, separate axes, status strip not cards",
+      appJs.includes("function ShelfCard") && appJs.includes("function StatusStrip") &&
+      appJs.includes("Find & download") && !appJs.includes("Migration, plainly") &&
+      appJs.includes("migration-note") &&
+      appJs.includes('label="Enabled"') && appJs.includes('label="Primary"') &&
+      appJs.includes('label="On the LAN"') &&
+      appJs.includes('t === "dark" ? "blue"') &&
+      sandbox.shelfSections({}, [{ name: "ferrofin" }, { name: "seerr" }, { name: "qbittorrent" }, { name: "zzz" }])
+        .support.map(x => x.name).join(",") === "zzz");
 check("services: stat filter tiles + grouped rows",
       appJs.includes("stat-tile") && appJs.includes("function groupServices") &&
       sandbox.groupServices([{ name: "sonarr" }, { name: "jellyfin" }, { name: "zzz" }])
         .map(g => g.label).join(",") === "Media servers,TV, movies and music,Other");
-check("settings: sub-nav panes + staged save bar, no mega-form",
-      appJs.includes("settings-layout") && appJs.includes("save-bar") &&
-      stylesCss037.includes(".settings-nav-item.selected"));
+check("settings: grouped nav + search, 720px column, pending bar, no mega-form",
+      appJs.includes("settings-layout") && appJs.includes("pending-bar") &&
+      !appJs.includes("save-bar") &&
+      appJs.includes('"Stack"') && appJs.includes('"Data"') &&
+      appJs.includes('"System"') && appJs.includes("Search settings") &&
+      stylesCss037.includes(".settings-nav-item.selected") &&
+      stylesCss037.includes("grid-template-columns:196px minmax(0,720px)"));
+
+/* ---- 12. 0.3.8 settings redesign: grouped nav, segmented LAN,
+ * pending-bar plain diff, copy rules ---- */
+check("settings panes grouped Stack/Data/System with search keywords",
+      appJs.includes('["Stack", [') && appJs.includes('["Data", [') &&
+      appJs.includes('["System", [') &&
+      (() => { const nav = appJs.slice(appJs.indexOf("const SETTINGS_PANES"));
+        const at = t => nav.indexOf(t);
+        return at('["general", "General"') < at('["media", "Media & LAN"') &&
+          at('["media", "Media & LAN"') < at('["arr", "Arr stacks"') &&
+          at('["arr", "Arr stacks"') < at('["proxies", "Proxies"') &&
+          at('["backups", "Backups"') < at('["updates", "Updates"') &&
+          at('["health", "Health"') < at('["danger", "Danger zone"'); })());
+{
+  const base = JSON.stringify({ LAN_SERVICES: "ferrofin,seerr",
+    MEDIA_DIRECTORY: "/old", USE_VPN: false, NYAMS_ADMIN_PASSWORD: "",
+    SERVICE_PROXIES: "", HOLYARRS_METADATA_MODE: "own" });
+  const plain = sandbox.plainDiff(base, { LAN_SERVICES: "ferrofin,seerr,sonarr",
+    MEDIA_DIRECTORY: "/new", USE_VPN: true, NYAMS_ADMIN_PASSWORD: "hunter2-secret",
+    SERVICE_PROXIES: "sonarr=clash", HOLYARRS_METADATA_MODE: "full" },
+    ["ferrofin", "seerr"]);
+  check("plainDiff: LAN/proxy/vpn/metadata in plain words, secret masked",
+        plain.includes("Sonarr → On the LAN") &&
+        plain.includes("Media folder → /new") &&
+        plain.includes("Downloads through VPN on") &&
+        plain.includes("Admin password changed") &&
+        plain.includes("Sonarr proxy → clash") &&
+        plain.includes("HolyArrs metadata → Hosted") &&
+        !JSON.stringify(plain).includes("hunter2-secret") &&
+        !JSON.stringify(plain).includes("LAN_SERVICES"), plain.join(" | "));
+  const back = sandbox.plainDiff(base, { ...JSON.parse(base),
+    LAN_SERVICES: "ferrofin" }, ["ferrofin", "seerr"]);
+  check("plainDiff: removing LAN reads as Loopback",
+        back.includes("Seerr → Loopback"), back.join(" | "));
+}
+check("media & LAN: segmented Loopback/On the LAN, no Enabled/Primary checkboxes",
+      appJs.includes('options=${[["loopback", "Loopback"], ["lan", "On the LAN"]]}') &&
+      appJs.includes("Who can reach each service") &&
+      appJs.includes("is your primary media server") &&
+      appJs.includes('href="#/services"') &&
+      !appJs.includes('aria-label=${`Enabled —') &&
+      !appJs.includes('aria-label=${`Primary —') &&
+      !appJs.includes('aria-label=${`LAN —'));
+check("settings cards: one-line desc + consequence footer pattern",
+      appJs.includes("function SettingCard") &&
+      appJs.includes("function SettingRow") &&
+      appJs.includes("Applying recreates containers on the new bind") &&
+      appJs.includes("files are never moved") &&
+      stylesCss037.includes(".s-card>footer"));
+check("copy rule: no meta descriptions of the UI itself",
+      !appJs.includes("Migration, plainly") &&
+      !appJs.includes("unglamorous") &&
+      !appJs.includes("Each action names its consequence") &&
+      !appJs.includes("on the shelf") &&
+      !appJs.includes("One topic at a time") &&
+      !appJs.includes("not repeated here"));
+check("no backup size guard toggle or warning in the UI",
+      !/size guard/i.test(appJs) && !/512 MiB/.test(appJs));
+check("danger zone plain: stop keeps data, destroy deletes config only",
+      appJs.includes("Stop the stack") &&
+      appJs.includes("Destroy the stack") &&
+      appJs.includes("Media files are never deleted"));
+check("plainDetail: Original Arr is not doubled",
+      sandbox.plainDetail("Original Arr fallback config.") ===
+        "Original Arr fallback config." &&
+      sandbox.plainDetail("arr is primary") === "Original Arr is primary");
+check("themes: blue + warm (+light) switchable, persisted",
+      appJs.includes('["blue", "Blue"], ["warm", "Warm"]') &&
+      stylesCss037.includes('html[data-theme="warm"]') &&
+      appJs.includes('localStorage.setItem("nyams-theme"'));
 
 /* ---- 7. generated page in sync, placeholders intact ----
  * Mirror crates/dashboard/build.rs: inline css + vendor + app.js

@@ -784,9 +784,10 @@ pub fn backup_coverage(ctx: &Ctx) -> Vec<Outcome> {
             "start the stack once, then nyams backup"));
     }
     let backups = ctx.install_dir.join("backups");
-    // Newest archive + its size: a config-only backup is configs/DBs/
-    // secrets (tens of MiB). A multi-GiB archive is a pre-config-only
-    // backup full of metadata/images; name it so it gets replaced.
+    // Newest archive + its size, reported as-is: there is no backup
+    // size guard, so size alone never warns (a genuinely huge
+    // database is legitimate). Leak prevention is the config-only
+    // exclusion policy enforced at backup time.
     let mut newest: Option<(std::time::SystemTime, u64, String)> = None;
     if let Ok(rd) = std::fs::read_dir(&backups) {
         for e in rd.flatten() {
@@ -802,14 +803,8 @@ pub fn backup_coverage(ctx: &Ctx) -> Vec<Outcome> {
     }
     let has_archive = newest.is_some();
     if let Some((_, size, name)) = &newest {
-        if *size > nyams_config::BACKUP_SIZE_WARN_BYTES {
-            out.push(Outcome::warn("backup.size", S,
-                format!("newest backup {name} is {} MiB; a config-only backup (configs/DBs/secrets) should be far smaller — this one likely contains metadata/images/trickplay", size / (1024 * 1024)),
-                "run nyams backup to create a config-only backup, verify it, then delete the oversized archive"));
-        } else {
-            out.push(Outcome::pass("backup.size", S,
-                format!("newest backup {name} is {} MiB (config-only size)", size / (1024 * 1024))));
-        }
+        out.push(Outcome::pass("backup.size", S,
+            format!("newest backup {name} is {} MiB", size / (1024 * 1024))));
     }
     // Unreadable container-owned dirs will be skipped by backup.
     let mut unreadable=Vec::new();

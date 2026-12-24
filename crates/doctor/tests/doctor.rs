@@ -1872,19 +1872,23 @@ fn gluetun_tenant_ports_judged_by_tenant_lan_intent() {
 }
 
 #[test]
-fn backup_size_warns_on_oversized_archive() {
+fn backup_size_reported_never_warns_on_oversized_archive() {
     let root = std::env::temp_dir().join(format!("nyams-doctor-bksize-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("backups")).unwrap();
     std::fs::create_dir_all(root.join("config/jellyfin")).unwrap();
-    // Sparse 600 MiB archive: over the config-only warn threshold.
+    // Sparse 600 MiB archive: past the old 512 MiB warn threshold.
+    // No size guard: reported, never warned about.
     let f = std::fs::File::create(root.join("backups/nyams-backup-1.tar.gz")).unwrap();
     f.set_len(600 * 1024 * 1024).unwrap();
     drop(f);
     let mut c = ctx("", "", "");
     c.install_dir = root.clone();
     let out = backup_coverage(&c);
-    assert!(has(&out, "backup.size", Status::Warn), "{out:?}");
+    assert!(has(&out, "backup.size", Status::Pass), "{out:?}");
+    assert!(!has(&out, "backup.size", Status::Warn), "{out:?}");
+    let size = out.iter().find(|o| o.id == "backup.size").unwrap();
+    assert!(size.detail.contains("600 MiB"), "{}", size.detail);
     assert!(has(&out, "backup.exists", Status::Pass), "{out:?}");
     // Small archive passes.
     let f = std::fs::File::create(root.join("backups/nyams-backup-2.tar.gz")).unwrap();

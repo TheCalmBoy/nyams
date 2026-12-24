@@ -1,15 +1,14 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="blue">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0b0f17">
 <title>Nyams · Overview</title>
-<script nonce="{{NONCE}}">try{var t=localStorage.getItem("nyams-theme");if(t)document.documentElement.dataset.theme=t;
-else if(matchMedia("(prefers-color-scheme: light)").matches)document.documentElement.dataset.theme="light";}catch(e){}</script>
+<script nonce="{{NONCE}}">try{var t=localStorage.getItem("nyams-theme");if(t==="dark")t="blue";if(["blue","warm","light"].includes(t))document.documentElement.dataset.theme=t;}catch(e){}</script>
 <style>
-:root{color-scheme:dark;--bg:#0d1117;--bg2:#10161f;--surface:#151b24;--surface2:#1c242f;--inset:#0a0e13;--rule:#26303d;--border-strong:#3a4656;--text:#e8edf5;--muted:#a7b3c4;--faint:#8b98ab;--accent:#7ea6ff;--accent-bg:#2456c8;--on-accent:#fff;--green:#5fd598;--amber:#f2c879;--red:#ff9d94;--danger-bg:#3a1d1a;--ok-bg:#14301f;--warn-bg:#33270f;--radius:8px;--radius-lg:12px;font-family:ui-sans-serif,system-ui,"Segoe UI",sans-serif}
+:root,html[data-theme="blue"]{color-scheme:dark;--bg:#0d1118;--bg2:#101722;--surface:#131a24;--surface2:#1c2634;--inset:#0a0e14;--rule:#223041;--border-strong:#33465e;--text:#e9eff7;--muted:#a9b7c8;--faint:#7f8fa3;--accent:#7ab5ff;--accent-bg:#1d5fc4;--on-accent:#fff;--green:#5fd598;--amber:#f2c879;--red:#ff9d94;--danger-bg:#3a1d1a;--ok-bg:#14301f;--warn-bg:#33270f;--radius:8px;--radius-lg:12px;font-family:ui-sans-serif,system-ui,"Segoe UI",sans-serif}
 html[data-theme="light"]{color-scheme:light;--bg:#f4f6f9;--bg2:#eef1f6;--surface:#fff;--surface2:#eef1f6;--inset:#fff;--rule:#d3dae4;--border-strong:#aeb9c8;--text:#172338;--muted:#4c5d76;--faint:#5b6b82;--accent:#2450b8;--accent-bg:#2450b8;--green:#14663f;--amber:#7a4d00;--red:#9c2b2b;--danger-bg:#fdeceb;--ok-bg:#e6f4ec;--warn-bg:#fbf0d9}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);line-height:1.45}
 a{color:var(--accent)}button,input,select{font:inherit;color:inherit}
@@ -336,25 +335,12 @@ dialog{max-height:92dvh;overflow:auto}
 .plan-step{padding:7px 10px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);min-width:0}
 .plan-step:last-child{border-bottom:0}
 .plan-step .badge{margin-left:0}
-.matrix-wrap{overflow-x:auto;max-width:100%;min-width:0;margin-top:12px}
-.matrix{border-collapse:collapse;width:100%;font-size:14px}
-.matrix caption{text-align:left;font-weight:650;padding:0 0 8px;overflow-wrap:anywhere}
-.matrix th,.matrix td{text-align:left;padding:8px 10px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);overflow-wrap:anywhere;min-width:0;vertical-align:top}
-.matrix thead th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em}
 .backup-file{overflow-wrap:anywhere}
 .dry-run{border:1px solid var(--rule);border-radius:12px;padding:12px 14px;margin-top:14px;min-width:0;overflow-wrap:anywhere}
 @media (max-width:700px){
   .op-row,.conn-row,.upd-row{grid-template-columns:minmax(0,1fr)}
   .op-actions,.upd-actions{justify-content:flex-start}
   .diff-row{grid-template-columns:minmax(0,1fr);gap:2px}
-  /* Matrix stacks: each cell labelled, no horizontal scroll needed */
-  .matrix-wrap{overflow-x:visible}
-  .matrix,.matrix tbody,.matrix tr,.matrix td,.matrix th{display:block;width:100%}
-  .matrix thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-  .matrix tr{border:1px solid var(--rule);border-radius:12px;padding:8px 12px;margin-bottom:10px}
-  .matrix td,.matrix th{border-bottom:0;padding:4px 0;display:grid;grid-template-columns:minmax(84px,auto) minmax(0,1fr);gap:10px}
-  .matrix td::before,.matrix th::before{content:attr(data-label);color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em;padding-top:2px}
-  .matrix td[data-label="Check"] .backup-actions{justify-content:flex-start}
 }
 @media (forced-colors:active){
   .badge.grade,.badge.migration,.op-row .sev,.conn-row .sev,.plan-preview,.dry-run{border:1px solid CanvasText}
@@ -373,7 +359,6 @@ dialog{max-height:92dvh;overflow:auto}
   button,a,label,td,th,summary,details,fieldset){min-width:0}
 .btn,nav a,.panel,.card,dialog,.arr-card,.plan-preview,.dry-run,.side-status,
 .mono,.field input,.field select,.toast,.err-banner,.ram-warn,pre.logs,
-.confirm-field input,.empty,.matrix tr,.act-detail pre{border-radius:8px}
 .badge,.pill,.chip,.sev,.migration-steps li{border-radius:6px}
 button,a,summary,input,select,label{touch-action:manipulation}
 .badge,.pill,.chip,.sev{overflow-wrap:normal;word-break:normal;hyphens:none}
@@ -382,41 +367,8 @@ button,a,summary,input,select,label{touch-action:manipulation}
   -webkit-line-clamp:none;overflow-wrap:break-word}
 .queue strong,.queue.doctor-list .what strong{overflow-wrap:break-word}
 html[data-theme="light"] .badge.warn{color:#fff}
-.num,.act-when,.feed .when,.matrix td.num{font-variant-numeric:tabular-nums}
 
-/* Backup matrix: scroll, never squeeze. The table keeps a readable
-   minimum width inside its labelled scroll region; short cells
-   (Included/Excluded/service names) never break mid-word, and the
-   Note column is capped so it cannot starve the rest. */
-.matrix-wrap{overflow-x:auto;overscroll-behavior-x:contain}
-.matrix{width:100%}
-.matrix-inclusion{min-width:720px;table-layout:fixed}
-.matrix-inclusion col.note{width:340px}
-.matrix-archives{min-width:920px}
-.matrix th,.matrix td{overflow-wrap:break-word;word-break:normal}
-.matrix-inclusion th[scope="row"],
-.matrix-inclusion td[data-label="Config"],
-.matrix-inclusion td[data-label="Data"],
-.matrix-inclusion td[data-label="Media"]{white-space:nowrap}
-.matrix td[data-label="Note"]{max-width:340px}
-.matrix-archives td[data-label="When"],
-.matrix-archives td[data-label="Size"],
-.matrix-archives td[data-label="Config"],
-.matrix-archives td[data-label="Media"],
-.matrix-archives td[data-label="Verified"]{white-space:nowrap}
-.matrix td.backup-file{overflow-wrap:anywhere;min-width:220px}
 @media (max-width:700px){
-  /* Stacked labelled rows (above) need no minimum table width. */
-  .matrix,.matrix-inclusion,.matrix-archives{min-width:0}
-  .matrix colgroup{display:none}
-  .matrix td[data-label="Note"]{max-width:none;width:auto}
-  .matrix td.backup-file{min-width:0}
-  .matrix-inclusion th[scope="row"],
-  .matrix-inclusion td[data-label="Config"],
-  .matrix-inclusion td[data-label="Data"],
-  .matrix-inclusion td[data-label="Media"],
-  .matrix-archives td[data-label="When"],
-  .matrix-archives td[data-label="Size"]{white-space:normal}
 }
 
 /* Service/catalog rows at narrow panel widths: identity gets the
@@ -464,7 +416,6 @@ html[data-theme="light"] .badge.warn{color:#fff}
   .hero-actions{grid-template-columns:1fr 1fr}
 }
 @media (forced-colors:active){
-  .matrix-wrap{border:1px solid CanvasText}
 }
 
 @media (max-width:640px){
@@ -581,7 +532,6 @@ nav a{border-radius:8px;min-height:40px}
 .settings-nav-item.selected{background:var(--surface2);color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
 .settings-nav-item .badge{margin-left:auto}
 .settings-pane{min-width:0;max-width:860px}
-.save-bar{margin-top:18px;border-top:1px solid var(--rule);padding-top:14px}
 .danger-card{border-color:var(--red)}
 .form-grid{grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
 .field input,.field select{background:var(--inset);border-radius:8px;min-height:40px}
@@ -634,6 +584,192 @@ dialog{border-radius:var(--radius-lg);box-shadow:0 16px 48px rgb(0 0 0/.5)}
   .open-row .mono{grid-area:tile}.open-id{grid-area:id}
   .open-row .status-word{grid-area:status;white-space:normal}
   .open-row .btn{grid-area:open}
+}
+
+/* Shelf themes: blue-black / Roxy blue and warm charcoal / burnt orange */
+html[data-theme="warm"]{color-scheme:dark;--bg:#171310;--bg2:#1d1712;--surface:#1e1915;--surface2:#2a231d;--inset:#120e0b;--rule:#33291f;--border-strong:#4b3b2d;--text:#f3ece2;--muted:#bcae9c;--faint:#9a8a76;--accent:#f28c4f;--accent-bg:#c65316;--on-accent:#fff;--green:#8fc97f;--amber:#e3b959;--red:#ff9d94;--danger-bg:#3a1d1a;--ok-bg:#1e2d1a;--warn-bg:#2e2410}
+.theme-switch{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--rule);border-radius:10px;overflow:hidden}
+.theme-switch button{min-height:44px;border:0;border-right:1px solid var(--rule);background:var(--surface);color:var(--muted);cursor:pointer;font-weight:600;padding:6px 2px}
+.theme-switch button:last-child{border-right:0}.theme-switch button[aria-pressed="true"]{background:var(--accent-bg);color:var(--on-accent)}
+.status-strip{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--rule);border-radius:var(--radius);background:var(--surface);margin:0 0 22px;overflow:hidden}
+.status-strip .strip-item{flex:1 1 170px;padding:12px 16px;border-right:1px solid var(--rule);min-width:0}
+.status-strip .strip-item:last-child{border-right:0}.strip-item span{display:block;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+.strip-item strong{display:block;margin-top:2px;overflow-wrap:anywhere}.strip-item a{font-size:13px}
+.strip-item.warn strong{color:var(--amber)}.strip-item.bad strong{color:var(--red)}
+.shelf-section{margin:0 0 30px}.shelf-head{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--border-strong);padding-bottom:8px;margin-bottom:14px}
+.shelf-head h2{margin:0;font-size:19px}.shelf-head p{margin:0;color:var(--muted);flex:1;min-width:0}.shelf-head .count{color:var(--faint);font-size:13px;white-space:nowrap}
+.shelf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:14px}
+.shelf-card{background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius-lg);padding:16px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.shelf-card.is-primary{border-color:var(--accent)}.shelf-card.is-off{opacity:.78}
+.shelf-card-head{display:flex;gap:11px;align-items:flex-start;min-width:0}.shelf-card-head h3{margin:0;font-size:16px;overflow-wrap:anywhere}
+.shelf-card-head .kind{color:var(--muted);font-size:13px}.shelf-card-head .status-word{margin-left:auto;text-align:right}
+.shelf-desc{margin:0;color:var(--muted);font-size:14px}.shelf-meta{margin:0;color:var(--faint);font-size:13px;overflow-wrap:anywhere}
+.migration-note{border:1px solid var(--rule);border-radius:8px;padding:9px 11px;background:var(--inset);font-size:13px;color:var(--muted)}
+.migration-note strong{display:block;color:var(--text);font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-bottom:2px}
+.axis-rows{display:grid;gap:2px;border-top:1px solid var(--rule);padding-top:8px;margin-top:auto}
+.axis-row{display:flex;align-items:center;gap:10px;min-height:44px}.axis-row .axis-label{width:82px;flex:none;font-weight:650;font-size:13.5px}
+.axis-row .axis-value{flex:1;min-width:0;color:var(--muted);font-size:13.5px;overflow-wrap:anywhere}
+.shelf-actions{display:flex;gap:8px;flex-wrap:wrap}.shelf-actions .btn{flex:1;justify-content:center}
+@media(max-width:700px){.status-strip .strip-item{flex-basis:45%;border-bottom:1px solid var(--rule)}.shelf-head{flex-wrap:wrap}}
+
+.shelf-card-head>div{flex:1}.shelf-card-head .status-word{flex:none;font-size:12.5px;white-space:normal}
+.side-actions{flex-wrap:wrap}.theme-switch{flex:1 1 150px;min-width:0}
+
+.side-actions{flex-direction:column}.side-actions>.btn{width:100%;justify-content:center}
+
+.theme-switch{flex:none;height:44px}
+
+/* ---- Overview polish: verdict banner + Stack role rows ----
+   Needs-a-fix is a slim severity banner (mark + verdict + one
+   detail line + inline actions), not a tall panel whose height is
+   set by a tower of stacked buttons. Stack reads as role rows —
+   Watch / Find & download / Fallback — not a paragraph. */
+.stack-summary{grid-template-columns:minmax(0,1fr) auto;align-items:center;
+  gap:14px 22px;padding:14px 16px;border-left:3px solid var(--rule)}
+.stack-summary.is-bad{border-left-color:var(--red)}
+.stack-summary.is-warn{border-left-color:var(--amber)}
+.stack-summary.is-ok{border-left-color:var(--green)}
+.summary-main{display:flex;gap:13px;align-items:flex-start;min-width:0}
+.summary-mark{flex:none;width:34px;height:34px;border-radius:50%;display:grid;
+  place-items:center;font-weight:800;font-size:16px;border:1.5px solid var(--rule);
+  color:var(--muted);background:var(--surface2);margin-top:1px}
+.is-bad .summary-mark{color:var(--red);border-color:var(--red);background:var(--danger-bg)}
+.is-warn .summary-mark{color:var(--amber);border-color:var(--amber);background:var(--warn-bg)}
+.is-ok .summary-mark{color:var(--green);border-color:var(--green);background:var(--ok-bg)}
+.summary-text{min-width:0}
+.summary-text h2{display:flex;align-items:center;gap:9px;font-size:17px;margin:0 0 2px}
+.summary-text .desc{margin:0;overflow-wrap:break-word}
+.summary-text .facts{margin:7px 0 0;gap:4px 14px;font-size:12.5px;color:var(--faint)}
+.summary-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;
+  min-width:0;max-width:580px}
+.summary-actions .btn{justify-content:center;white-space:nowrap}
+@media (max-width:900px){
+  .stack-summary{grid-template-columns:1fr}
+  .summary-actions{justify-content:flex-start;max-width:none}
+}
+@media (max-width:560px){
+  .summary-actions{display:grid;grid-template-columns:1fr 1fr;width:100%}
+  .summary-actions .btn{white-space:normal}
+}
+.stack-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.stack-head h2{margin:0}
+.stack-rows{margin-top:6px}
+.stack-row{display:grid;grid-template-columns:128px minmax(0,1fr);gap:6px 14px;
+  align-items:center;padding:10px 0;
+  border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
+.stack-role{color:var(--faint);font-size:12px;font-weight:650;
+  text-transform:uppercase;letter-spacing:.06em}
+.stack-who{display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0}
+.stack-who strong{font-size:14.5px}
+.mono.small{width:28px;height:28px;border-radius:7px;font-size:12.5px}
+.primary-tag{color:var(--accent);font-size:11px;font-weight:750;
+  text-transform:uppercase;letter-spacing:.06em;white-space:nowrap}
+.stack-also{color:var(--muted);font-size:13px;overflow-wrap:break-word}
+.stack-none{color:var(--muted);font-size:13.5px}
+.stack-chip{border:1px solid var(--rule);background:var(--surface2);
+  border-radius:6px;padding:2px 9px;font-size:13px;color:var(--muted);white-space:nowrap}
+.stack-foot{display:flex;align-items:center;justify-content:space-between;
+  gap:10px 14px;flex-wrap:wrap;padding-top:12px}
+.stack-wiring{margin:0;color:var(--muted);font-size:13px;flex:1;min-width:min(240px,100%)}
+.stack-wiring span{color:var(--green);font-weight:800;margin-right:4px}
+@media (max-width:560px){
+  .stack-row{grid-template-columns:1fr;gap:4px;padding:9px 0}
+}
+@media (forced-colors:active){
+  .summary-mark,.stack-chip{border:1px solid CanvasText}
+  .stack-summary{border-left:3px solid CanvasText}
+}
+.summary-text h2 .badge{margin-left:0}
+.stack-row{grid-template-columns:142px minmax(0,1fr)}
+.stack-role{white-space:nowrap}
+@media (max-width:560px){.stack-row{grid-template-columns:1fr}}
+
+/* ---- 0.3.8 settings: grouped nav + search, 720px column, card per
+   topic, segmented Loopback/LAN, pending bar only when dirty ---- */
+.settings-layout{grid-template-columns:196px minmax(0,720px);gap:36px;padding-bottom:120px}
+.settings-pane{max-width:720px;width:100%}
+.settings-nav{gap:0}
+.settings-search{width:100%;min-height:40px;background:var(--inset);border:1px solid var(--rule);
+  border-radius:8px;padding:7px 10px;font-size:13px;margin-bottom:8px;color:var(--text)}
+.settings-search::placeholder{color:var(--faint)}
+.settings-group h3{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);
+  margin:16px 8px 6px;font-weight:700}
+.settings-nav-item{width:100%}
+.settings-nav-item>span:first-child{flex:1;min-width:0;overflow-wrap:break-word}
+.settings-nav-item.danger{color:var(--red)}
+.settings-nav-item .badge{margin-left:0}
+.dirty-dot{width:7px;height:7px;border-radius:50%;background:var(--amber);flex:none}
+.s-card{background:var(--surface);border:1px solid var(--rule);border-radius:var(--radius-lg);
+  margin-bottom:18px;overflow:hidden;min-width:0}
+.s-card>header{padding:16px 20px 4px}
+.s-card>header h2{font-size:15px;margin:0}
+.s-card>header p{color:var(--muted);font-size:13px;margin:3px 0 8px;max-width:60ch;overflow-wrap:break-word}
+.s-rows{padding:6px 20px 14px}
+.s-row{display:flex;align-items:center;gap:16px;padding:12px 0;border-top:1px solid var(--rule);flex-wrap:wrap}
+.s-row:first-child{border-top:0}
+.s-grow{flex:1 1 220px;min-width:0}
+.s-t{font-weight:600;font-size:13.5px;overflow-wrap:anywhere;display:block}
+.s-d{color:var(--muted);font-size:12.5px;margin-top:1px;max-width:56ch;overflow-wrap:break-word}
+.s-card>footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 20px;
+  border-top:1px solid var(--rule);background:var(--surface2);font-size:12.5px;color:var(--muted);
+  overflow-wrap:break-word}
+.s-sp{flex:1}
+.s-card.danger{border-color:var(--red)}
+.review-card{border-color:var(--accent)}
+.s-note{border:1px solid var(--rule);border-left:3px solid var(--accent);border-radius:8px;
+  padding:10px 14px;color:var(--muted);font-size:13px;margin:0 0 18px;background:var(--surface);
+  overflow-wrap:break-word}
+.s-note strong{color:var(--text)}
+.seg{display:flex;background:var(--inset);border:1px solid var(--rule);border-radius:8px;padding:2px;flex:none;max-width:100%}
+.seg button{background:none;border:0;border-radius:6px;padding:8px 12px;min-height:36px;font-size:12.5px;
+  font-weight:600;color:var(--muted);cursor:pointer;white-space:nowrap}
+.seg button[aria-pressed="true"]{background:var(--surface2);color:var(--text);box-shadow:inset 0 0 0 1px var(--border-strong)}
+.seg button:disabled{opacity:.5;cursor:not-allowed}
+.s-input{min-height:42px;padding:8px 12px;border:1px solid var(--rule);border-radius:8px;
+  background:var(--inset);color:var(--text);width:min(320px,100%);min-width:0}
+.s-select{width:min(220px,100%)}
+.s-actions{display:flex;gap:8px;flex-wrap:wrap}
+.s-meter-wrap{display:flex;align-items:center;gap:10px;flex:none}
+.s-meter-wrap .meter{width:140px}
+.chip.pri{color:var(--accent);border-color:var(--accent);font-weight:700}
+.chip.warn{color:var(--amber);border-color:var(--amber)}
+.pending-bar{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:40;
+  background:var(--surface2);border:1px solid var(--border-strong);border-radius:12px;
+  padding:12px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  box-shadow:0 12px 40px rgb(0 0 0/.5);max-width:min(920px,94vw)}
+.pending-what{flex:1 1 220px;min-width:0}
+.pending-what strong{display:block;font-size:13.5px}
+.pending-what span{color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.pending-bar .btn{white-space:nowrap}
+@media (max-width:1000px){
+  .settings-layout{grid-template-columns:minmax(0,1fr);gap:14px}
+  .settings-nav{display:block;position:static}
+  .settings-group{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+  .settings-group h3{flex:1 1 100%;margin:10px 8px 2px}
+  .settings-nav-item{width:auto;flex:1 1 auto;justify-content:center}
+  .settings-pane{max-width:720px}
+}
+@media (max-width:560px){
+  .s-rows{padding:6px 14px 12px}
+  .s-card>header,.s-card>footer{padding-left:14px;padding-right:14px}
+  .s-input{width:100%}
+  .s-row .seg{margin-left:auto}
+  .pending-bar{bottom:12px;justify-content:center}
+  .pending-what{flex:1 1 100%;text-align:center}
+  .s-meter-wrap .meter{width:90px}
+}
+@media (forced-colors:active){
+  .s-card,.seg,.pending-bar,.s-note{border:1px solid CanvasText}
+  .seg button[aria-pressed="true"]{border:1px solid CanvasText}
+  .dirty-dot{background:Highlight}
+}
+
+.review-card .diff-row{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) auto minmax(0,1fr)}
+.diff-row code{color:var(--faint);font-size:11.5px}
+@media (max-width:560px){
+  .pending-bar{gap:8px;padding:12px}
+  .pending-bar .btn{flex:1 1 auto;padding:8px 6px;justify-content:center}
+  .review-card .diff-row{grid-template-columns:minmax(0,1fr)}
 }
 </style>
 </head>
@@ -689,22 +825,24 @@ dialog{border-radius:var(--radius-lg);box-shadow:0 16px 48px rgb(0 0 0/.5)}
      verbatim, else {kind:"cancel-operation"|"retry-operation",
      operationId}. Without operations[], jobs[] history is listed
      with no queue-control buttons (not reported = not offered).
-   - plan/diff preview before Apply: the local config diff
-     (baseline vs form, secrets masked) is always real; backend
-     steps come from state.plan|applyPlan|planPreview or
-     GET /api/plan {steps|changes|actions:[{action,service,detail,
-     destructive}]} when present, else the panel says so.
+   - settings: grouped nav + search, cards per topic, staged
+     changes in a pending bar (Discard / Save only / Review &
+     apply); the review shows the exact local config diff
+     (baseline vs form, secrets masked) plus backend steps from
+     state.plan|applyPlan|planPreview or GET /api/plan
+     {steps|changes|actions:[{action,service,detail,
+     destructive}]} when present.
    - connections: state.connections[] (or wiring, or per-service
      connections/dependencies) {dependent,provider,kind,status,
      detail}; grouped per dependent. Absent = honest empty state.
    - catalog grade/migration badges: grade / migrationStatus (or
      migration{status,label}) on services, arrStacks, catalog[]
      entries merged by name. Absent = no badge, never a guessed grade.
-   - backup matrix: state.backups[] {file,when,sizeBytes,includes,
+   - backups: state.backups[] {file,when,sizeBytes,includes,
      verified,dryRun,dryRunAction} and/or state.backupMatrix rows
-     {service,config,data,media,note}; restore dry-run POSTs the
-     explicit dryRunAction or {kind:"restore-dry-run",file}.
-     Unreported cells render "Not reported", never a guessed tick.
+     {service,config,data,media,note} render as plain rows;
+     restore dry-run POSTs the explicit dryRunAction or
+     {kind:"restore-dry-run",file}. Unreported facts say so.
    - update hold/undo: per-service updateHeld/held/pinned and
      updateUndo{available,from,to,when} (or state.updates[]).
      Hold POSTs {kind:"update-hold",service,enabled}; undo goes
@@ -767,9 +905,9 @@ dialog .desc{white-space:pre-wrap;overflow-wrap:anywhere}
 .op-detail,.conn-detail,.plan-detail,.backup-file,.upd-detail{overflow-wrap:anywhere}
 .op-actions,.conn-actions,.backup-actions,.upd-actions{display:flex;flex-wrap:wrap;gap:8px;min-width:0;max-width:100%}
 .badge.grade,.badge.migration{white-space:normal;overflow-wrap:normal;word-break:normal;max-width:100%}
-.matrix-wrap{max-width:100%;min-width:0}
-.matrix td,.matrix th{overflow-wrap:break-word;min-width:0}
-.matrix td.backup-file{overflow-wrap:anywhere}
+.s-row,.s-grow,.pending-what{min-width:0}
+.s-t,.s-d,.pending-what span{overflow-wrap:break-word}
+.s-input{max-width:100%;min-width:0}
 .diff-old,.diff-new{overflow-wrap:anywhere;min-width:0}
 `;
 document.head.appendChild(guard);
@@ -1071,6 +1209,8 @@ function resourceView(d) {
     diskFreeBytes: Number.isFinite(diskFreeRaw) && diskFreeRaw >= 0 ? diskFreeRaw : null,
   };
 }
+const THEMES = [["blue", "Blue"], ["warm", "Warm"], ["light", "Light"]];
+const normalizeTheme = t => t === "dark" ? "blue" : THEMES.some(([k]) => k === t) ? t : "blue";
 const routes = [["overview", "Overview"], ["services", "Services"], ["connections", "Connections"], ["activity", "Activity"], ["settings", "Settings"]];
 
 function useRoute() {
@@ -1144,10 +1284,12 @@ function plainDetail(text) {
     .replace(/\bCONNECTIONS\b/g, "saved provider choices")
     .replace(/\bLAN_SERVICES\b/g, "LAN access setting")
     .replace(/\bNYAMS_IMAGE_OVERRIDES\b/g, "image override setting")
+    .replace(/Original Arr/gi, "\u0001")
     .replace(/arr-stack/gi, "Arr stack")
     .replace(/\b(holyarrs|unarr|scryer|bazarr|prowlarr|unpackerr|recyclarr|sonarr|radarr|lidarr|seerr|jellyfin|ferrofin|qbittorrent|sabnzbd|flaresolverr)\b/gi,
       m => displayName(m))
     .replace(/\barr\b/gi, "Original Arr")
+    .replace(/\u0001/g, "Original Arr")
     .replace(/^primary /, "Primary ");
 }
 
@@ -1427,10 +1569,10 @@ function OperationsPanel({ d, act, busy }) {
   const completed = items.filter(o => ["completed", "succeeded", "success"].includes(normStatus(o.status))).length;
   return html`<section class="panel ops-panel" aria-label="Operations">
     <h2>Operations ${items.length > 0 && html`<span class="badge" aria-hidden="true">${running} running · ${queued} queued</span>`}</h2>
-    ${!reported && items.length === 0 && html`<p class="desc">No operations reported. This Nyams version does not report its operation queue yet — actions you run still land in the history below with their real result.</p>`}
-    ${!reported && items.length > 0 && html`<p class="desc" role="status">Queue controls are not reported by this Nyams version, so cancel and retry are not offered here. This is the recorded history:</p>`}
+    ${!reported && items.length === 0 && html`<p class="desc">No operations yet. Actions you run will finish with their real result recorded in Activity.</p>`}
+    ${!reported && items.length > 0 && html`<p class="desc" role="status">Cancel and retry are not available from this Nyams version. Past operations and their results:</p>`}
     ${reported && items.length === 0 && html`<p class="desc">Queue is empty — nothing running or waiting.</p>`}
-    ${items.length > 0 && html`<p class="desc" role="status">Queue truth: ${running} running · ${queued} queued · ${failed} failed · ${cancelled} cancelled · ${completed} completed. Statuses are the recorded operation state, not a guess from container state.</p>`}
+    ${items.length > 0 && html`<p class="desc" role="status">${running} running · ${queued} queued · ${failed} failed · ${cancelled} cancelled · ${completed} completed.</p>`}
     ${items.length > 0 && html`<ul class="op-list">${items.map(op => {
       const { canCancel, canRetry } = reported ? operationActions(op.raw) : {};
       const st = normStatus(op.status);
@@ -1553,13 +1695,13 @@ function Connections({ d }) {
   return html`<h1 tabindex="-1">Connections</h1>
   <p class="sub">Which provider each app uses. Changes are applied by Nyams — no manual Sonarr/Radarr edits.
     To change a primary, use Services; wiring follows it automatically.</p>
-  ${!reported && html`<p class="empty">Connection wiring is not reported by this Nyams version yet. When it is, each app will list its providers here with their real status — nothing is guessed in the meantime. Wiring is still reconciled automatically on start; check Doctor in Settings for wiring problems.</p>`}
+  ${!reported && html`<p class="empty">Nyams does not report connection wiring yet. Wiring is still reconciled automatically on start; Doctor in Settings reports wiring problems.</p>`}
   ${reported && items.length === 0 && html`<p class="empty">No connections reported. No app currently depends on another app's provider, or wiring has not run yet — start the stack to reconcile it.</p>`}
   ${items.length > 0 && html`<div>
-    <p class="desc" role="status">${ok} wired in configuration · ${degraded} degraded · ${bad} failed, across ${groups.length} dependent app${groups.length === 1 ? "" : "s"}. “Wired” means the configuration points at that provider — it is not a live reachability check.</p>
+    <p class="desc" role="status">${ok} wired in configuration · ${degraded} degraded · ${bad} failed, across ${groups.length} dependent app${groups.length === 1 ? "" : "s"}. “Wired” means the app is configured to use that provider.</p>
     ${engineDown
-      ? html`<p class="ram-warn" role="alert">Podman is not responding, so live reachability is unknown and nothing below is proven working right now. These rows show configuration wiring only. Start Podman and the stack, then re-check here and on Overview.</p>`
-      : html`<p class="desc" role="status">Live state is separate: check each provider's Running/Stopped state on Overview. A wired connection to a stopped provider will not work until it is running.</p>`}
+      ? html`<p class="ram-warn" role="alert">Podman is not responding, so nothing is proven working right now — live reachability is unknown. Start Podman and the stack, then check again.</p>`
+      : html`<p class="desc" role="status">A wired connection to a stopped provider will not work until that provider is running.</p>`}
     ${attention.length > 0 && html`<section class="panel conn-group" aria-label="Connections needing attention">
       <h2>Needs attention <span class="badge warn" aria-hidden="true">${attention.length}</span></h2>
       <ul class="conn-list">${attention.map(row)}</ul></section>`}
@@ -1606,39 +1748,145 @@ function planFromState(d, cfg) {
   return firstOf(d || {}, ["plan", "applyPlan", "planPreview"])
     ?? firstOf(cfg || {}, ["_plan", "plan"]);
 }
-function PlanPreview({ diff, plan, planState, onPreview, busy }) {
+/* Settings cards: one card per topic, one-line description, rows of
+   label + what it does + control, and a footer stating what happens
+   when the change is applied. */
+function SettingCard({ title, desc, foot, danger, children }) {
+  return html`<section class="s-card ${danger ? "danger" : ""}" aria-label=${title}>
+    <header><h2>${title}</h2>${desc && html`<p>${desc}</p>`}</header>
+    <div class="s-rows">${children}</div>
+    ${foot && html`<footer>${foot}</footer>`}
+  </section>`;
+}
+function SettingRow({ title, desc, id, children }) {
+  return html`<div class="s-row"><div class="s-grow">
+      ${id ? html`<label class="s-t" for=${id}>${title}</label>`
+           : html`<div class="s-t">${title}</div>`}
+      ${desc && html`<div class="s-d">${desc}</div>`}
+    </div>${children}</div>`;
+}
+function Seg({ label, value, options, onChange, disabled }) {
+  return html`<div class="seg" role="group" aria-label=${label}>
+    ${options.map(([v, text]) => html`<button key=${v} type="button"
+      aria-pressed=${value === v} disabled=${disabled}
+      aria-label=${`${text} — ${label}`}
+      onClick=${() => onChange(v)}>${text}</button>`)}
+  </div>`;
+}
+function Switch({ label, checked, onChange, disabled }) {
+  return html`<button type="button" class="switch" role="switch"
+    aria-checked=${!!checked} aria-label=${label} disabled=${disabled}
+    onClick=${() => onChange(!checked)}></button>`;
+}
+
+/* Plain-language diff for the pending bar: what will change, in the
+   words the setting uses — never raw config keys or secret values. */
+const CONFIG_LABELS = {
+  MEDIA_DIRECTORY: "Media folder", MEDIA_VAAPI: "Hardware transcoding",
+  TZ: "Timezone", PUID: "PUID", PGID: "PGID",
+  NYAMS_DASHBOARD_HOST: "Dashboard host", NYAMS_DASHBOARD_PORT: "Dashboard port",
+  USE_VPN: "Downloads through VPN", LAN_SERVICES: "LAN access",
+  PROXIES: "Proxies", SERVICE_PROXIES: "Proxy assignments",
+  HOLYARRS_METADATA_MODE: "HolyArrs metadata",
+  HOLYARRS_TMDB_TOKEN: "HolyArrs TMDB token",
+  SCRYER_SMG_ACK: "Scryer hosted metadata",
+  NYAMS_ADMIN_PASSWORD: "Admin password",
+  QBITTORRENT_PASSWORD: "qBittorrent password",
+  MEDIA_SERVERS_ENABLED: "Media servers on/off",
+  PRIMARY_MEDIA_SERVER: "Primary media server",
+  HOLYARRS_ENABLED: "HolyArrs on/off", UNARR_ENABLED: "Unarr on/off",
+  SCRYER_ENABLED: "Scryer on/off", PRIMARY_ARR_STACK: "Primary Arr stack",
+};
+const PANE_FOR_KEY = {
+  MEDIA_DIRECTORY: "general", MEDIA_VAAPI: "general", TZ: "general",
+  PUID: "general", PGID: "general", NYAMS_DASHBOARD_HOST: "general",
+  NYAMS_DASHBOARD_PORT: "general", NYAMS_ADMIN_PASSWORD: "general",
+  QBITTORRENT_PASSWORD: "general", USE_VPN: "general",
+  LAN_SERVICES: "media", MEDIA_SERVERS_ENABLED: "media",
+  PRIMARY_MEDIA_SERVER: "media",
+  HOLYARRS_ENABLED: "arr", UNARR_ENABLED: "arr", SCRYER_ENABLED: "arr",
+  PRIMARY_ARR_STACK: "arr", HOLYARRS_METADATA_MODE: "arr",
+  HOLYARRS_TMDB_TOKEN: "arr", SCRYER_SMG_ACK: "arr",
+  PROXIES: "proxies", SERVICE_PROXIES: "proxies",
+};
+const parseServiceProxies = raw => Object.fromEntries(String(raw || "").split(",")
+  .map(e => e.trim().split("=")).filter(([k, v]) => k && v && v !== "none"));
+function plainDiff(baselineJson, form, lanDefaults) {
+  if (!form || !baselineJson) return [];
+  let base;
+  try { base = JSON.parse(baselineJson); } catch (_) { return []; }
+  const out = [];
+  for (const c of configDiff(baselineJson, form)) {
+    const label = CONFIG_LABELS[c.key] || c.key;
+    if (c.key === "LAN_SERVICES") {
+      const before = lanSetFromRaw(base.LAN_SERVICES, lanDefaults);
+      const after = lanSetFromRaw(form.LAN_SERVICES, lanDefaults);
+      for (const svc of after) if (!before.has(svc))
+        out.push(`${displayName(svc)} → On the LAN`);
+      for (const svc of before) if (!after.has(svc))
+        out.push(`${displayName(svc)} → Loopback`);
+      if (!out.length) out.push("LAN access (same services as now)");
+    } else if (c.key === "SERVICE_PROXIES") {
+      const before = parseServiceProxies(base.SERVICE_PROXIES);
+      const after = parseServiceProxies(form.SERVICE_PROXIES);
+      for (const svc of new Set([...Object.keys(before), ...Object.keys(after)]))
+        if (before[svc] !== after[svc])
+          out.push(`${displayName(svc)} proxy → ${after[svc] || "Direct"}`);
+    } else if (c.secret) {
+      out.push(`${label} changed`);
+    } else if (c.key === "USE_VPN") {
+      out.push(`Downloads through VPN ${form.USE_VPN ? "on" : "off"}`);
+    } else if (c.key === "SCRYER_SMG_ACK") {
+      out.push(`Scryer hosted metadata ${form.SCRYER_SMG_ACK ? "accepted" : "not accepted"}`);
+    } else if (c.key === "HOLYARRS_METADATA_MODE") {
+      out.push(`HolyArrs metadata → ${form.HOLYARRS_METADATA_MODE === "full" ? "Hosted" : "Own TMDB key"}`);
+    } else if (c.key === "MEDIA_VAAPI") {
+      out.push(`Hardware transcoding → ${{ auto: "Auto", on: "On", off: "Off" }[form.MEDIA_VAAPI] || form.MEDIA_VAAPI}`);
+    } else {
+      out.push(`${label} → ${c.to}`);
+    }
+  }
+  if (!out.length) out.push("Configuration changed");
+  return out;
+}
+function PlanPreview({ diff, plan, planState, onPreview, onApply, onBack,
+                       onDiscard, busy, saving }) {
   const steps = planSteps(plan);
   const planKnown = plan !== undefined && plan !== null;
-  return html`<section class="plan-preview" aria-label="Plan preview">
-    <h3>Plan preview — before you apply</h3>
-    ${diff.length === 0 && steps.length === 0 && html`<p class="desc">No unsaved changes. Edit configuration above and the exact changes will be listed here before “Save and apply” does anything.</p>`}
-    ${diff.length > 0 && html`<div><p class="desc" role="status">${diff.length} configuration change${diff.length === 1 ? "" : "s"} will be saved:</p>
-      <p class="desc">Staged only — nothing below is applied until you choose “Save and apply”.</p>
-      <ul class="diff-list">${diff.map(c => html`<li key=${c.key} class="diff-row">
-        <code>${c.key}</code>
+  return html`<section class="s-card review-card" aria-label="Review changes">
+    <header><h2>Review changes</h2>
+      <p>Applying saves these changes, then recreates containers and reconciles wiring so they take effect.</p></header>
+    <div class="s-rows">
+    ${diff.length === 0 && html`<p class="desc" role="status">No unsaved changes.</p>`}
+    ${diff.length > 0 && html`<ul class="diff-list">${diff.map(c => html`<li key=${c.key} class="diff-row">
+        <span><strong>${CONFIG_LABELS[c.key] || c.key}</strong> <code>${c.key}</code></span>
         <span class="diff-old">${c.from}</span><span aria-hidden="true">→</span>
         <span class="diff-new">${c.to}</span>
-      </li>`)}</ul></div>`}
-    ${steps.length > 0 && html`<div><p class="desc">Container and wiring steps the backend reports for this apply:</p>
+      </li>`)}</ul>`}
+    ${steps.length > 0 && html`<div><p class="desc">Containers and wiring will change like this:</p>
       <ul class="plan-list">${steps.map((s, i) => html`<li key=${i} class="plan-step">
         <div class="plan-main"><span class="badge ${s.destructive ? "warn" : ""}">${s.action}</span>
         ${s.target && html`<strong> ${s.target}</strong>`}
         ${s.destructive && html`<span class="badge warn">Recreates/removes</span>`}
         ${s.detail && html`<p class="plan-detail">${s.detail}</p>`}</div>
       </li>`)}</ul></div>`}
-    ${planKnown && steps.length === 0 && html`<p class="desc" role="status">Backend plan reports no container or wiring changes for this apply.</p>`}
+    ${planKnown && steps.length === 0 && html`<p class="desc" role="status">No container or wiring changes are needed for this apply.</p>`}
     ${!planKnown && planState?.status !== "unavailable" && html`<div class="actions">
       <button class="btn small" disabled=${busy || planState?.status === "loading"}
         onClick=${onPreview}>${planState?.status === "loading" ? "Loading plan…" : "Preview container & wiring plan"}</button>
-      <span class="desc">Local changes above are exact; container/wiring effects come from the backend plan.</span>
+      <span class="desc">The changes listed here are exact. The plan adds which containers get recreated.</span>
     </div>`}
-    ${planState?.status === "unavailable" && html`<p class="desc" role="status">Container & wiring plan is not available from this Nyams version${planState.error ? ` (server said: ${planState.error})` : ""}. The local changes above are still exact — apply will save them and reconcile wiring as usual.</p>`}
+    ${planState?.status === "unavailable" && html`<p class="desc" role="status">The container plan is not available from this Nyams version${planState.error ? ` (server said: ${planState.error})` : ""}. Applying still saves the changes listed here and reconciles wiring.</p>`}
+    </div>
+    <footer><span>Nothing has changed yet.</span><span class="s-sp"></span>
+      <button class="btn" disabled=${busy || saving} onClick=${onDiscard}>Discard</button>
+      <button class="btn" disabled=${busy || saving} onClick=${onBack}>Back</button>
+      <button class="btn primary" disabled=${busy || saving || diff.length === 0}
+        onClick=${onApply}>${saving ? "Applying…" : "Apply changes"}</button>
+    </footer>
   </section>`;
 }
 
-/* Backup matrix + restore dry-run. Unreported inclusion/verified
-   cells say "Not reported" — a guessed tick here would be a lie
-   about what a restore can bring back. */
 function normalizeBackups(d) {
   const raw = firstOf(d || {}, ["backups", "backupArchives"])
     ?? (d?.backup && typeof d.backup === "object" ? d.backup.archives : undefined);
@@ -1676,7 +1924,6 @@ function backupMatrixRows(d) {
     note: str(firstOf(r, ["note", "detail", "excludedReason", "reason"])),
   }));
 }
-const matrixCell = v => v === true ? "Included" : v === false ? "Excluded" : "Not reported";
 function dryRunView(dry) {
   if (!dry || typeof dry !== "object") return null;
   const list = v => Array.isArray(v) ? v.map(str).filter(Boolean) : [];
@@ -1684,69 +1931,80 @@ function dryRunView(dry) {
     wouldOverwrite: list(firstOf(dry, ["wouldOverwrite", "overwrites", "files"])),
     warnings: list(dry.warnings) };
 }
+/* Backups as readable rows: what the last backup is, what each
+   archive contains in plain words, and a dry-run check per archive.
+   Unreported facts say so — a guessed tick would be a lie about
+   what a restore can bring back. */
+const includedWord = v => v === true ? "included" : v === false ? "not included" : "not reported";
+function backupIncludesText(r) {
+  return [`Config ${includedWord(r.config)}`, `data ${includedWord(r.data)}`,
+          `media ${includedWord(r.media)}`].join(" · ")
+    + (r.note ? `. ${plainDetail(r.note)}` : "");
+}
+function archiveIncludesText(b) {
+  if (!b.includes) return "Contents not reported";
+  return `Config ${b.includes.has("config") ? "included" : "not included"} · media ${b.includes.has("media") ? "included" : "not included"}`;
+}
+const verifiedWord = b => b.verified === true ? "Verified"
+  : b.verified === false ? "Verification failed" : (b.status || "Not verified yet");
 function BackupsPanel({ d, act, busy }) {
   const backups = normalizeBackups(d);
-  const matrix = backupMatrixRows(d);
+  const included = backupMatrixRows(d);
   const lastDry = dryRunView(d?.restoreDryRun);
-  return html`<section class="panel backups-panel" aria-label="Backups">
-    <h2>Backups</h2>
-    ${backups === null && matrix === null && html`<div>
-      <p class="desc">Backup contents are not reported by this Nyams version yet, so there is no matrix to show — which services' config/data a backup includes, and whether an archive verified, will appear here when the backend reports them. Backing up and restoring still work:</p>
-      <div class="actions">
-        <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
-        <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
-      </div></div>`}
-    ${matrix !== null && html`<div class="matrix-wrap" tabindex="0" role="region" aria-label="Backup inclusion matrix, scrollable">
-      <table class="matrix matrix-inclusion"><caption>What a backup includes, per service</caption>
-      <colgroup><col/><col/><col/><col/><col class="note"/></colgroup>
-      <thead><tr><th scope="col">Service</th><th scope="col">Config</th><th scope="col">Data</th><th scope="col">Media</th><th scope="col">Note</th></tr></thead>
-      <tbody>${matrix.map(r => html`<tr key=${r.service}>
-        <th scope="row" data-label="Service">${r.service}</th>
-        <td data-label="Config">${matrixCell(r.config)}</td>
-        <td data-label="Data">${matrixCell(r.data)}</td>
-        <td data-label="Media">${matrixCell(r.media)}</td>
-        <td data-label="Note">${r.note || "—"}</td></tr>`)}</tbody></table></div>`}
-    ${backups !== null && backups.length === 0 && html`<p class="desc">No backup archives reported yet. “Back up now” creates the first one.</p>`}
-    ${backups !== null && backups.length > 0 && html`<div class="matrix-wrap" tabindex="0" role="region" aria-label="Backup archives, scrollable">
-      <table class="matrix matrix-archives"><caption>Backup archives</caption>
-      <thead><tr><th scope="col">File</th><th scope="col">When</th><th scope="col">Size</th><th scope="col">Config</th><th scope="col">Media</th><th scope="col">Verified</th><th scope="col">Check</th></tr></thead>
-      <tbody>${backups.map(b => html`<tr key=${b.file || b.when}>
-        <td data-label="File" class="backup-file">${b.file || "—"}</td>
-        <td data-label="When" class="num">${fmtWhen(b.when) || "—"}</td>
-        <td data-label="Size" class="num">${fmtBytes(b.sizeBytes)}</td>
-        <td data-label="Config">${b.includes ? matrixCell(b.includes.has("config")) : "Not reported"}</td>
-        <td data-label="Media">${b.includes ? matrixCell(b.includes.has("media")) : "Not reported"}</td>
-        <td data-label="Verified">${b.verified === true ? "Verified" : b.verified === false ? "Failed" : (b.status || "Not reported")}</td>
-        <td data-label="Check"><span class="backup-actions">
-          <button class="btn small" disabled=${busy || !b.file}
-            aria-label=${`Restore dry-run for ${b.file || "this backup"} — checks what would be overwritten, changes nothing`}
-            onClick=${() => act("restore-dry-run", b)}>Restore dry-run</button>
-        </span></td></tr>`)}</tbody></table></div>`}
-    ${backups !== null && backups.map(b => {
-      const dry = dryRunView(b.dryRun);
-      return dry && html`<div key=${`dry-${b.file}`} class="dry-run" role="status">
-        <strong>Restore dry-run${b.file ? ` — ${b.file}` : ""}${dry.status ? `: ${dry.status}` : ""}</strong>
+  const dryRow = (dry, key, title) => dry && html`<div key=${key} class="dry-run" role="status">
+        <strong>${title}${dry.status ? `: ${dry.status}` : ""}</strong>
         ${dry.detail && html`<p class="desc">${dry.detail}</p>`}
         ${dry.wouldOverwrite.length > 0 && html`<p class="desc">Would overwrite: ${dry.wouldOverwrite.join(", ")}</p>`}
         ${dry.warnings.map(w => html`<p key=${w} class="ram-warn" role="alert">${w}</p>`)}
       </div>`;
-    })}
-    ${lastDry && html`<div class="dry-run" role="status">
-      <strong>Latest restore dry-run${lastDry.status ? `: ${lastDry.status}` : ""}</strong>
-      ${lastDry.detail && html`<p class="desc">${lastDry.detail}</p>`}
-      ${lastDry.wouldOverwrite.length > 0 && html`<p class="desc">Would overwrite: ${lastDry.wouldOverwrite.join(", ")}</p>`}
-      ${lastDry.warnings.map(w => html`<p key=${w} class="ram-warn" role="alert">${w}</p>`)}
-    </div>`}
-    ${(backups !== null || matrix !== null) && html`<div class="actions" style="margin-top:14px">
-      <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
-      <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
-      <span class="desc">Dry-run checks an archive without overwriting anything; Restore asks you to type “restore” first.</span>
-    </div>`}
-  </section>`;
+  return html`<div>
+  <${SettingCard} title="Config backup"
+    desc="A backup saves your service configuration so you can restore it after a bad change or a dead disk."
+    foot=${html`<span>Restoring overwrites the current configuration. Your media files are never touched.</span>`}>
+    ${backups !== null && backups.length > 0
+      ? html`<${SettingRow} title="Last backup"
+          desc=${`${fmtWhen(backups[0].when) || "Date not reported"} · ${fmtBytes(backups[0].sizeBytes)} · ${verifiedWord(backups[0]).toLowerCase()}`}>
+          <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
+        </${SettingRow}>`
+      : html`<${SettingRow} title="Last backup"
+          desc=${backups === null
+            ? "Nyams does not report existing backups yet. Backing up still works."
+            : "No backup yet. The first one takes a minute."}>
+          <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
+        </${SettingRow}>`}
+    <${SettingRow} title="Restore"
+      desc="You type “restore” to confirm, then the saved configuration replaces the current one.">
+      <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore…</button>
+    </${SettingRow}>
+  </${SettingCard}>
+  ${included !== null && html`<${SettingCard} title="What a backup includes"
+    desc="Per service, in plain words. Anything not included has to be set up again after a restore."
+    foot=${html`<span>Media files themselves are never part of a config backup unless a row says media is included.</span>`}>
+    ${included.map(r => html`<${SettingRow} key=${r.service}
+      title=${displayName(r.service, d?.services)} desc=${backupIncludesText(r)}/>`)}
+  </${SettingCard}>`}
+  ${backups !== null && backups.length > 0 && html`<${SettingCard} title="Backup archives"
+    desc="Newest first. Check an archive before you restore it — the check changes nothing."
+    foot=${html`<span>A dry-run counts what a restore would overwrite and flags unsafe entries. It touches nothing.</span>`}>
+    ${backups.map(b => html`<${SettingRow} key=${b.file || b.when}
+      title=${b.file || "Backup archive"}
+      desc=${`${fmtWhen(b.when) || "Date not reported"} · ${fmtBytes(b.sizeBytes)} · ${verifiedWord(b)} · ${archiveIncludesText(b)}`}>
+      <button class="btn small" disabled=${busy || !b.file}
+        aria-label=${`Restore dry-run for ${b.file || "this backup"} — checks what would be overwritten, changes nothing`}
+        onClick=${() => act("restore-dry-run", b)}>Restore dry-run</button>
+    </${SettingRow}>`)}
+    ${backups.map(b => dryRow(dryRunView(b.dryRun), `dry-${b.file}`,
+      `Restore dry-run${b.file ? ` — ${b.file}` : ""}`))}
+    ${dryRow(lastDry, "dry-latest", "Latest restore dry-run")}
+  </${SettingCard}>`}
+  ${backups !== null && backups.length === 0 && lastDry
+    && html`<${SettingCard} title="Restore check" desc="The last dry-run result.">
+      ${dryRow(lastDry, "dry-latest", "Latest restore dry-run")}</${SettingCard}>`}
+  </div>`;
 }
 
-/* Update hold / undo, per service. Reported only when the backend
-   sends hold/undo fields; otherwise the panel says so plainly. */
+/* Update hold / undo, per service. Offered only when the backend
+   reports hold/undo state for that service. */
 function updateView(svc) {
   if (!svc || typeof svc !== "object") return { reported: false };
   const holdRaw = firstOf(svc, ["updateHeld", "held", "updateHold", "pinned", "holdUpdates"]);
@@ -1785,31 +2043,31 @@ function normalizeUpdates(d) {
 }
 function UpdatesPanel({ d, act, busy }) {
   const rows = normalizeUpdates(d);
-  return html`<section class="panel updates-panel" aria-label="Updates">
-    <h2>Updates</h2>
-    ${rows.length === 0 && html`<div>
-      <p class="desc">Update holds and undo are not reported by this Nyams version yet. “Update stack” pulls the latest images and recreates containers; there is no per-service hold or undo to offer here until the backend reports them.</p>
-      <div class="actions"><button class="btn" disabled=${busy} onClick=${() => act("update")}>Update stack</button></div>
-    </div>`}
-    ${rows.length > 0 && html`<ul class="upd-list">${rows.map(({ svc, view }) => html`
-      <li key=${svc.name} class="upd-row">
-        <div class="upd-main"><strong>${svc.title || svc.name}</strong>
-          ${view.held === true && html` <span class="warn-word">Update held</span>`}
-          ${view.held === false && html` <span class="role-text">Not held</span>`}
-          ${view.undoAvailable && html` <span class="role-text">Undo available</span>`}
-          ${(view.undoFrom || view.undoTo || view.undoWhen) && html`<p class="upd-detail">Last update${view.undoFrom ? ` from ${view.undoFrom}` : ""}${view.undoTo ? ` to ${view.undoTo}` : ""}${view.undoWhen ? ` · ${fmtWhen(view.undoWhen)}` : ""}</p>`}
-        </div>
-        <span class="upd-actions">
-          ${view.held !== undefined && html`<button class="btn small" disabled=${busy}
-            aria-pressed=${view.held}
-            aria-label=${`${view.held ? "Release hold" : "Hold updates"} — ${svc.title || svc.name}`}
-            onClick=${() => act("update-hold", svc)}>${view.held ? "Release hold" : "Hold updates"}</button>`}
-          ${view.undoAvailable && html`<button class="btn small" disabled=${busy}
-            aria-label=${`Undo update… — ${svc.title || svc.name}`}
-            onClick=${() => act("update-undo", svc)}>Undo update…</button>`}
-        </span>
-      </li>`)}</ul>`}
-  </section>`;
+  return html`<${SettingCard} title="Service updates"
+    desc="Updates pull the latest images and recreate containers. Nothing updates on its own."
+    foot=${html`<span>Update stack updates everything that is not held.</span><span class="s-sp"></span>
+      <button class="btn" disabled=${busy} onClick=${() => act("update")}>Update stack</button>`}>
+    ${rows.length === 0 && html`<${SettingRow} title="Hold or undo one service"
+      desc="Not available from this Nyams version yet — there is no per-service hold or undo to offer."/>`}
+    ${rows.map(({ svc, view }) => html`<${SettingRow} key=${svc.name}
+      title=${svc.title || svc.name}
+      desc=${[view.held === true ? "Update held — Update stack skips it"
+               : view.held === false ? "Not held — Update stack updates it" : "",
+             view.undoAvailable ? "Undo available" : "",
+             (view.undoFrom || view.undoTo || view.undoWhen)
+               ? `Last update${view.undoFrom ? ` from ${view.undoFrom}` : ""}${view.undoTo ? ` to ${view.undoTo}` : ""}${view.undoWhen ? ` · ${fmtWhen(view.undoWhen)}` : ""}` : ""]
+             .filter(Boolean).join(". ")}>
+      <span class="s-actions">
+        ${view.held !== undefined && html`<button class="btn small" disabled=${busy}
+          aria-pressed=${view.held}
+          aria-label=${`${view.held ? "Release hold" : "Hold updates"} — ${svc.title || svc.name}`}
+          onClick=${() => act("update-hold", svc)}>${view.held ? "Release hold" : "Hold updates"}</button>`}
+        ${view.undoAvailable && html`<button class="btn small" disabled=${busy}
+          aria-label=${`Undo update… — ${svc.title || svc.name}`}
+          onClick=${() => act("update-undo", svc)}>Undo update…</button>`}
+      </span>
+    </${SettingRow}>`)}
+  </${SettingCard}>`;
 }
 
 /* Service row (spec 3.6): one line of facts — name + plain role,
@@ -1825,7 +2083,7 @@ function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
   const isMedia = MEDIA_NAMES.includes(s.name);
   const isPrimary = isMedia && (s.primary === true || s.isPrimary === true);
   const highRam = mem != null && hostBytes > 0 && mem > hostBytes / 5;
-  const mig = migrationView(s);
+  const mig = isMedia ? migrationView(s) : null;
   const warnWord = updateView(s).held === true ? "Update held"
     : highRam ? "High RAM"
     : (mig && (mig.cls === "migration-bad" || mig.label === "Not migrated"))
@@ -1887,33 +2145,146 @@ function groupServices(list) {
   return groups;
 }
 
+
+/* Status strip: disk / backup / doctor are facts about the stack,
+   not services — no Enabled/Primary/LAN toggles, never shelf cards. */
+function lastBackupView(d) {
+  const backups = normalizeBackups(d);
+  if (backups && backups.length) {
+    const b = backups[0];
+    return `${b.sizeBytes != null ? fmtBytes(b.sizeBytes) : "Archive"}${b.verified === true ? " · verified" : b.verified === false ? " · verify failed" : ""}${b.when ? ` · ${fmtWhen(b.when)}` : ""}`;
+  }
+  const job = (d.jobs || []).find(j => /backup/i.test(`${j.label || ""} ${j.kind || ""}`));
+  if (job) return `${job.status}${job.when ? ` · ${fmtWhen(job.when)}` : ""} (from Activity)`;
+  return "Not reported";
+}
+function StatusStrip({ d }) {
+  const res = resourceView(d);
+  const doc = doctorCounts(d.doctor || []);
+  const diskCls = res.diskUsedPercent >= 95 ? "bad" : res.diskUsedPercent >= 85 ? "warn" : "";
+  return html`<section class="status-strip" aria-label="Stack status">
+    <div class="strip-item"><span>Running</span><strong>${d.summary.runningEnabled} of ${d.summary.enabled} enabled</strong><a href="#/services">Services</a></div>
+    <div class="strip-item ${diskCls}"><span>Disk</span><strong>${res.diskUsedPercent != null ? `${res.diskUsedPercent}% used · ${fmtBytes(res.diskFreeBytes)} free` : "Not reported"}</strong><span style="text-transform:none;letter-spacing:0">${d.mediaDirectory}</span></div>
+    <div class="strip-item"><span>Last backup</span><strong>${lastBackupView(d)}</strong><a href="#/settings">Backups in Settings</a></div>
+    <div class="strip-item ${doc.fail ? "bad" : doc.warn ? "warn" : ""}"><span>Doctor</span><strong>${doc.scored ? `${doc.fail} fail · ${doc.warn} warn · ${doc.pass} pass` : "Not reported"}</strong><a href="#/settings">Health checks</a></div>
+  </section>`;
+}
+
+/* Shelf: services grouped by the job they do. Enabled, Primary and
+   On the LAN are separate axes on every card. */
+function AxisRow({ label, value, children }) {
+  return html`<div class="axis-row"><span class="axis-label">${label}</span>
+    <span class="axis-value">${value}</span>${children}</div>`;
+}
+function ShelfCard({ s, act, busy, engineDown, primaryName }) {
+  const isMedia = MEDIA_NAMES.includes(s.name);
+  const isPrimary = isMedia && (s.primary === true || s.isPrimary === true);
+  const mig = isMedia ? migrationView(s) : null;
+  const mem = !engineDown && s.state === "running" && Number.isFinite(s.memoryBytes) ? s.memoryBytes : null;
+  return html`<article class="shelf-card ${isPrimary ? "is-primary" : ""} ${s.enabled ? "" : "is-off"}">
+    <div class="shelf-card-head"><span class="mono" aria-hidden="true">${s.title.slice(0, 1)}</span>
+      <div style="min-width:0"><h3>${s.title}</h3><span class="kind">${isMedia ? "Media server" : s.description || "Service"}</span></div>
+      <${Pill} s=${s} engineDown=${engineDown}/></div>
+    <p class="shelf-meta">${s.mode === "external" ? "External — not managed by Nyams" : s.port ? `Port ${s.port}` : "No port reported"}${mem != null ? ` · ${fmtBytes(mem)} RAM` : ""}${gradeView(s) ? ` · ${gradeView(s).label}` : ""}</p>
+    ${mig && html`<p class="migration-note">${mig.label}</p>`}
+    <div class="axis-rows">
+      <${AxisRow} label="Enabled" value=${s.mode === "external" ? "External — not Nyams' switch" : s.enabled ? "On" : "Off (data kept)"}>
+        ${s.mode !== "external" && html`<button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled}
+          aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`} onClick=${() => act("toggle", s)}></button>`}
+      </${AxisRow}>
+      ${isMedia && html`<${AxisRow} label="Primary" value=${isPrimary ? "Yes — Seerr and Bazarr follow it" : primaryName ? `No — ${primaryName} is` : "No"}>
+        ${s.enabled && !isPrimary && html`<button class="btn small" disabled=${busy}
+          aria-label=${`Make primary — ${s.title} (Seerr and Bazarr follow it)`} onClick=${() => act("primary", s)}>Make primary</button>`}
+      </${AxisRow}>`}
+      ${typeof s.lan === "boolean" && html`<${AxisRow} label="On the LAN" value=${s.lan ? "Yes" : "No — loopback only"}>
+        <button class="switch" role="switch" disabled=${busy} aria-checked=${s.lan}
+          aria-label=${`${s.lan ? "LAN on" : "LAN off"} — ${s.title}`} onClick=${() => act("lan", s)}></button>
+      </${AxisRow}>`}
+    </div>
+    <div class="shelf-actions">
+      ${s.url && s.enabled && html`<a class="btn small" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
+      <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>
+      <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
+    </div></article>`;
+}
+function ArrShelfCard({ stack, d, act, busy, primaryTitle }) {
+  const svc = d.services.find(x => (stack.members || []).includes(x.name) && x.url);
+  return html`<article class="shelf-card ${stack.primary ? "is-primary" : ""} ${stack.enabled ? "" : "is-off"}">
+    <div class="shelf-card-head"><span class="mono" aria-hidden="true">${stack.title.slice(0, 1)}</span>
+      <div style="min-width:0"><h3>${stack.title}</h3><span class="kind">Arr stack</span></div>
+      <span class="status-word ${stack.enabled ? "running" : "off"}">${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off (data kept)"}</span></div>
+    <p class="shelf-desc">${stack.description}</p>
+    <p class="shelf-meta">${stack.configPresent ? "Config/data on disk" : "No config/data yet"} · ${stack.ram}${gradeView(stack) ? ` · ${gradeView(stack).label}` : ""}</p>
+    <p class="migration-note">${stack.migration}</p>
+    <div class="axis-rows">
+      <${AxisRow} label="Enabled" value=${stack.enabled ? "On" : "Off (data kept)"}>
+        ${!stack.enabled && stack.id !== "arr" && html`<button class="btn small" disabled=${busy}
+          aria-label=${`Try side-by-side — ${stack.title}`} onClick=${() => act("arr-trial", stack)}>Try side-by-side</button>`}
+        ${stack.enabled && !stack.primary && stack.id !== "arr" && html`<button class="btn small ghost" disabled=${busy}
+          aria-label=${`Switch off — ${stack.title} trial`}
+          onClick=${() => act("toggle", { name: stack.id, title: stack.title, enabled: true })}>Switch off</button>`}
+      </${AxisRow}>
+      <${AxisRow} label="Primary" value=${stack.primary ? "Yes — automation follows it" : primaryTitle ? `No — ${primaryTitle} is` : "No"}>
+        ${!stack.primary && html`<button class="btn small" disabled=${busy}
+          aria-label=${`${stack.id === "arr" ? "Switch back to primary" : "Make primary"} — ${stack.title}`}
+          onClick=${() => act("arr-primary", stack)}>${stack.id === "arr" ? "Switch back" : "Make primary"}</button>`}
+      </${AxisRow}>
+    </div>
+    ${svc && stack.enabled && html`<div class="shelf-actions"><a class="btn small" href=${svc.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open — ${stack.title} (opens in a new tab)`}>Open</a></div>`}
+  </article>`;
+}
+const SHELF_SECTIONS = [
+  ["Watch", "Media servers — play your movies and shows.", "media"],
+  ["Find & download", "Arr stacks and downloaders — find releases and fetch them.", "arr"],
+  ["Request", "Where people ask for something new. Requests land in the primary Arr stack.", "request"],
+  ["Support", "Indexers, subtitles and helpers.", "support"],
+];
+function shelfSections(d, list) {
+  const byName = new Map(list.map(s => [s.name, s]));
+  const used = new Set();
+  const take = names => names.map(n => byName.get(n)).filter(Boolean)
+    .map(s => { used.add(s.name); return s; });
+  const media = take(MEDIA_NAMES);
+  const downloaders = take(["qbittorrent", "sabnzbd"]);
+  const request = take(["seerr"]);
+  const support = take(["prowlarr", "flaresolverr", "bazarr", "unpackerr", "recyclarr", "watchtower"]);
+  const originalMembers = take(["sonarr", "radarr", "lidarr"]);
+  const rest = list.filter(s => !used.has(s.name) && !["holyarrs","unarr","scryer"].includes(s.name));
+  return { media, downloaders, request, support: [...support, ...rest], originalMembers };
+}
+
 /* Overview (spec 4.1): is it working, what do I fix, open my apps.
    No score ring, no duplicated full service list — Services manages,
    Overview summarizes and links. */
-function StackSummary({ d, act, busy, verdict, doc, stoppedEnabled }) {
+function StackSummary({ d, act, busy, verdict, doc, stoppedEnabled, level }) {
   const res = resourceView(d);
   const attn = dedupeAttention(d.attention);
-  const enabledCount = d.summary.enabled ?? d.services.filter(x => x.enabled).length;
-  const runningEnabled = d.summary.runningEnabled ?? d.summary.running;
   const detail = attn.length
-    ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue.`
+    ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue${attn[0].title ? ` — first: ${attn[0].title}` : ""}.`
     : stoppedEnabled ? `${stoppedEnabled} enabled service${stoppedEnabled > 1 ? "s are" : " is"} stopped. Start the stack, or switch ${stoppedEnabled > 1 ? "them" : "it"} off if that is intentional.`
     : doc.scored ? `Doctor: ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail${doc.skip ? ` · ${doc.skip} skipped` : ""}.`
-    : "No warnings reported. Doctor results appear in Settings once checks run.";
+    : "No warnings reported.";
   const opsRunning = d.jobs.filter(j => j.status === "running").length;
   const opsQueued = d.jobs.filter(j => j.status === "queued").length;
-  return html`<section class="panel stack-summary" aria-label="Stack health">
-    <div class="summary-text"><h2>${verdict}</h2><p class="desc">${detail}</p>
-      <p class="facts">
-        <span><span class="dot running" aria-hidden="true"></span> ${runningEnabled}/${enabledCount} enabled running</span>
-        <span>${d.summary.stopped} stopped</span>
-        <span>${d.summary.disabled ?? 0} off (data kept)</span>
-        <span>${d.summary.external} external</span>
-        ${(opsRunning || opsQueued) ? html`<span>${opsRunning} operation(s) running · ${opsQueued} queued</span>` : ""}
-        <span>Disk ${res.diskUsedPercent != null ? `${res.diskUsedPercent}% · ${fmtBytes(res.diskFreeBytes)} free` : "—"}</span>
-        <span title=${res.mem === null ? "Unknown — Podman did not report container stats" : null}>RAM ${fmtBytes(res.mem)} / ${fmtBytes(res.hostMem)}</span>
-        ${doc.scored ? html`<span>Doctor ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail</span>` : ""}
-      </p></div>
+  const sev = level || (attn.some(a => a.sev === "bad") ? "bad" : attn.length ? "warn" : "ok");
+  /* Running / disk / doctor already live in the status strip above —
+     this banner only adds what the strip does not say, so it stays
+     one slim row instead of a tall panel with a button tower. */
+  return html`<section class="panel stack-summary is-${sev}" aria-label="Stack health">
+    <div class="summary-main">
+      <span class="summary-mark" aria-hidden="true">${sev === "ok" ? "✓" : "!"}</span>
+      <div class="summary-text">
+        <h2>${verdict}${attn.length > 0 && html` <span class="badge warn" aria-hidden="true">${attn.length}</span>`}</h2>
+        <p class="desc">${detail}</p>
+        <p class="facts">
+          <span>${d.summary.stopped} stopped</span>
+          <span>${d.summary.disabled ?? 0} off (data kept)</span>
+          <span>${d.summary.external} external</span>
+          ${(opsRunning || opsQueued) ? html`<span>${opsRunning} operation(s) running · ${opsQueued} queued</span>` : ""}
+          <span title=${res.mem === null ? "Unknown — Podman did not report container stats" : null}>RAM ${fmtBytes(res.mem)} / ${fmtBytes(res.hostMem)}</span>
+        </p>
+      </div>
+    </div>
     <div class="summary-actions">
       <button class="btn primary" disabled=${busy} onClick=${() => act("start")}>Start stack</button>
       <button class="btn" disabled=${busy} onClick=${() => act("restart")}>Restart stack</button>
@@ -1939,12 +2310,36 @@ function OpenApps({ d, act, busy }) {
 function StackPanel({ d }) {
   const primaryMedia = d.services.find(s => MEDIA_NAMES.includes(s.name) &&
     (s.primary || s.isPrimary));
+  const alsoMedia = d.services.filter(s => MEDIA_NAMES.includes(s.name) &&
+    s.enabled && s !== primaryMedia);
   const primaryArr = (d.arrStacks || []).find(x => x.primary);
   const fallbackArr = (d.arrStacks || []).filter(x => x.enabled && !x.primary);
-  return html`<section class="panel" aria-label="Stack"><h2>Stack</h2>
-    <p class="desc">Primary: ${primaryMedia ? primaryMedia.title : "no media server"}${primaryArr ? ` + ${primaryArr.title}` : ""}.
-    ${fallbackArr.length ? ` Fallback kept: ${fallbackArr.map(x => x.title).join(", ")}.` : ""} Wiring is reconciled automatically — no manual Sonarr/Radarr edits.</p>
-    <p class="desc panel-link"><a href="#/connections">Connections →</a> · <a href="#/settings">Settings →</a></p></section>`;
+  const primaryRow = (label, item, also) => html`<div class="stack-row">
+    <span class="stack-role">${label}</span>
+    <span class="stack-who">${item
+      ? html`<span class="mono small" aria-hidden="true">${item.title.slice(0, 1)}</span>
+          <strong>${item.title}</strong><span class="primary-tag">Primary</span>
+          ${also && html`<span class="stack-also">${also}</span>`}`
+      : html`<span class="stack-none">None chosen yet</span>`}</span></div>`;
+  return html`<section class="panel stack-panel" aria-label="Stack">
+    <div class="stack-head"><h2>Stack</h2>
+      <a class="btn small ghost" href="#/connections">Connections →</a></div>
+    <div class="stack-rows">
+      ${primaryRow("Watch", primaryMedia,
+        alsoMedia.length ? `also enabled: ${alsoMedia.map(s => s.title).join(", ")}` : null)}
+      ${primaryRow("Find & download", primaryArr, null)}
+      <div class="stack-row">
+        <span class="stack-role">Fallback</span>
+        <span class="stack-who">${fallbackArr.length
+          ? html`${fallbackArr.map(x => html`<span class="stack-chip" key=${x.id}>${x.title}</span>`)}
+              <span class="stack-also">kept, not primary</span>`
+          : html`<span class="stack-none">None enabled</span>`}</span>
+      </div>
+    </div>
+    <div class="stack-foot">
+      <p class="stack-wiring"><span aria-hidden="true">✓</span> Wiring is reconciled automatically — no manual Sonarr/Radarr edits.</p>
+      <a class="btn small ghost" href="#/settings">Settings →</a>
+    </div></section>`;
 }
 
 function doctorCounts(doctor) {
@@ -1966,8 +2361,9 @@ function Overview({ d, act, busy }) {
     : !d.summary.runningEnabled ? "Stack is stopped"
     : d.services.length ? "All healthy" : "No services yet";
   return html`<div class="overview"><h1 tabindex="-1">Overview</h1>
-  <p class="sub">${d.summary.runningEnabled} of ${d.summary.enabled} enabled running. Fixes first, then your apps.</p>
-  <${StackSummary} d=${d} act=${act} busy=${busy} verdict=${verdict} doc=${doc} stoppedEnabled=${stoppedEnabled}/>
+  <p class="sub">${d.summary.runningEnabled} of ${d.summary.enabled} enabled running.</p>
+  <${StatusStrip} d=${d}/>
+  <${StackSummary} d=${d} act=${act} busy=${busy} verdict=${verdict} doc=${doc} stoppedEnabled=${stoppedEnabled} level=${level}/>
   <div class="cols">
     <div class="rail"><${OpenApps} d=${d} act=${act} busy=${busy}/><${StackPanel} d=${d}/></div>
     <${Rail} d=${d} act=${act} busy=${busy}/>
@@ -2089,11 +2485,11 @@ function Feed({ d }) {
           ${String(j.detail || "").length > 160
             ? html`<p>${trunc(j.detail, 160)}</p><details><summary>Full detail</summary><p>${j.detail}</p></details>`
             : html`<p>${j.detail}</p>`}</div><span class="when">${fmtWhen(j.when)}</span></li>`)}</ul>`
-        : html`<p class="desc">No operations yet. Actions you run will appear here with their real result.</p>`}
+        : html`<p class="desc">No operations yet.</p>`}
         <p style="margin:14px 0 0"><a href="#/activity">All activity →</a></p></section>`;
 }
 function Rail({ d, act, busy }) {
-  return html`<div class="rail"><${FixQueue} d=${d} act=${act} busy=${busy}/> <${Machine} d=${d}/> <${Feed} d=${d}/></div>`;
+  return html`<div class="rail"><${FixQueue} d=${d} act=${act} busy=${busy}/> <${Feed} d=${d}/></div>`;
 }
 
 /* Media catalog: every media server, enabled-set toggles (any
@@ -2111,7 +2507,7 @@ function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes, meta }) {
   return html`<section class="panel media-catalog" aria-label="Available media servers">
     <h2>Available to enable</h2>
     <p class="desc">Media servers you can add side-by-side — enabling one never disables another.
-      Enabled servers are rows above; the Primary is the one Seerr and Bazarr follow.</p>
+      The Primary is the one Seerr and Bazarr follow.</p>
     ${cfgErr && html`<p class="err-banner" role="alert">Could not load media catalog: ${cfgErr}</p>`}
     ${!cfg && !cfgErr && html`<p class="desc" role="status">Loading media catalog…</p>`}
     ${cfg && html`<div>
@@ -2150,7 +2546,7 @@ function ArrCatalog({ d, act, busy }) {
   return html`<section class="panel arr-catalog" aria-label="Arr stack catalog">
     <h2>Arr stacks <span class="badge" aria-hidden="true">primary: ${primary ? primary.title : "—"}</span></h2>
     <p class="desc">One stack is Primary — new wiring targets it. Trials start with a fresh empty
-      library, nothing copied; the previous primary stays as Fallback with data kept.</p>
+      library, nothing copied; the previous primary stays as Fallback with its data kept.</p>
     <div class="catalog-grid">${stacks.map(stack => html`
       <article key=${stack.id} class="catalog-card ${stack.primary ? "is-primary" : ""}">
         <div class="catalog-card-head"><span class="mono" aria-hidden="true">${stack.title.slice(0, 1)}</span>
@@ -2206,8 +2602,32 @@ function Services({ d, act, busy }) {
   const tiles = [["all", "All", d.services.length], ["running", "Running", counts.running],
     ["attention", "Needs attention", counts.attention], ["off", "Off", counts.off],
     ["updates", "Updates", counts.updates]];
+  const shelf = shelfSections(d, list);
+  /* Disabled media servers are omitted from /api/state; merge the
+     /api/config catalog so every media server is listed. */
+  if (catalogCfg && (f === "all" || f === "off")) {
+    const present = new Set(shelf.media.map(s => s.name));
+    for (const r of mergeCatalogMeta(mediaCatalogRows(catalogCfg), d.services)) {
+      if (present.has(r.name) || r.enabled) continue;
+      if (!`${r.title} ${r.name} ${r.description}`.toLowerCase().includes(q.toLowerCase())) continue;
+      shelf.media.push({ ...r, state: "stopped", mode: "local", url: null });
+    }
+  }
+  const arrStacks = (d.arrStacks || []).filter(stack =>
+    (f === "all" || (f === "off" ? !stack.enabled : f === "running" ? stack.running > 0 : true)) &&
+    `${stack.title} ${stack.id} ${stack.description}`.toLowerCase().includes(q.toLowerCase()));
+  const primaryMedia = d.services.find(s => MEDIA_NAMES.includes(s.name) && (s.primary || s.isPrimary));
+  const primaryArr = (d.arrStacks || []).find(x => x.primary);
+  const engineDown = !!d.engineError;
+  const card = s => html`<${ShelfCard} key=${s.name} s=${s} act=${actAndReload} busy=${busy}
+    engineDown=${engineDown} primaryName=${primaryMedia ? primaryMedia.title : ""}/>`;
+  const section = (label, blurb, cards, countLabel) => cards.length ? html`
+    <section class="shelf-section" aria-label=${label}>
+      <div class="shelf-head"><h2>${label}</h2><p>${blurb}</p><span class="count">${countLabel}</span></div>
+      <div class="shelf-grid">${cards}</div></section>` : "";
   return html`<h1 tabindex="-1">Services</h1>
-  <p class="sub">Open, restart, read logs, or disable any app. Wiring between apps is reconciled automatically — no manual Sonarr/Radarr edits.</p>
+  <p class="sub">Turn services on or off, choose the primary, and choose who can reach each one. Wiring is reconciled automatically — you do not edit Sonarr or Radarr by hand.</p>
+  <${StatusStrip} d=${d}/>
   <div class="stat-tiles" role="group" aria-label="Filter services by state">
     ${tiles.map(([key, label, n]) => html`<button key=${key} class="stat-tile ${f === key ? "selected" : ""}"
       aria-pressed=${f === key} onClick=${() => setF(key)}>
@@ -2224,21 +2644,26 @@ function Services({ d, act, busy }) {
         <option value="external">External ${counts.external}</option></select></div>
     <a class="btn" href="/configure#/settings">Edit configuration</a>
   </div>
-  ${list.length ? groupServices(list).map(g => html`
-    <section key=${g.label} class="panel svc-group" aria-label=${g.label}>
-      <h2>${g.label}</h2>
-      <${ServiceTable} list=${g.rows} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/>
-    </section>`)
-    : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}
-  <${ArrCatalog} d=${d} act=${act} busy=${busy}/>
-  <${MediaCatalog} cfg=${catalogCfg} cfgErr=${catalogErr} act=${actAndReload} busy=${busy}
-    hostBytes=${resourceView(d).hostMem} meta=${d.services}/>`;
+  ${catalogErrorBanner(catalogErr)}
+  ${list.length || (d.arrStacks || []).length ? html`<div>
+    ${section("Watch", SHELF_SECTIONS[0][1], shelf.media.map(card), `${shelf.media.length} services`)}
+    ${section("Find & download", SHELF_SECTIONS[1][1], [
+      ...arrStacks.map(stack => html`<${ArrShelfCard} key=${stack.id} stack=${stack} d=${d}
+        act=${actAndReload} busy=${busy} primaryTitle=${primaryArr ? primaryArr.title : ""}/>`),
+      ...shelf.originalMembers.map(card), ...shelf.downloaders.map(card)],
+      `${arrStacks.length} Arr stacks`)}
+    ${section("Request", SHELF_SECTIONS[2][1], shelf.request.map(card), `${shelf.request.length} services`)}
+    ${section("Support", SHELF_SECTIONS[3][1], shelf.support.map(card), `${shelf.support.length} services`)}
+  </div>` : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
+}
+function catalogErrorBanner(err) {
+  return err ? html`<p class="err-banner" role="alert">Could not load media catalog: ${err}</p>` : "";
 }
 
 const trunc = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; };
 function Activity({ d, act, busy }) {
   return html`<h1 tabindex="-1">Activity</h1>
-  <p class="sub">Every operation Nyams ran, with the actual error and the fix — never a bare “HTTPError”. Queued operations can be cancelled and failed ones retried when the backend reports queue controls.</p>
+  <p class="sub">Every operation Nyams ran and how it ended. Queued operations can be cancelled; failed ones can be retried.</p>
   <${OperationsPanel} d=${d} act=${act} busy=${busy}/>
   <h2 style="margin-top:26px">History</h2>
   ${d.jobs.length ? html`<div class="panel activity"><div class="act-head" aria-hidden="true"><span>When</span><span>Operation</span><span>Result</span><span>Detail</span></div>
@@ -2253,24 +2678,43 @@ function Activity({ d, act, busy }) {
   : html`<p class="empty">No operations yet.</p>`}`;
 }
 
-/* Settings form: reads GET /api/config, saves POST /api/config.
-   Secrets are never returned by the server (only *_SET booleans);
-   password fields are blank = keep current. The qBittorrent
-   password is ONE canonical field (QBITTORRENT_PASSWORD, both
-   local and external mode) — there is no external-password field. */
+/* Settings: grouped nav (Stack / Data / System) with search, one
+   720px column of cards. Settings configures; Services decides what
+   is on and what is primary — those choices are read-only here and
+   link back to Services, never duplicated as checkboxes. Reads
+   GET /api/config, saves POST /api/config; secrets are never
+   returned (only *_SET booleans), blank password = keep current.
+   Changes stage into a pending bar (Discard / Save only /
+   Review & apply); nothing saves or restarts until you choose. */
+const SETTINGS_PANES = [
+  ["Stack", [
+    ["general", "General", "media folder disk dashboard host port password timezone puid pgid vpn transcoding vaapi version"],
+    ["media", "Media & LAN", "lan loopback reach tv phone primary media server seerr admin"],
+    ["arr", "Arr stacks", "holyarrs unarr scryer metadata tmdb primary stack"],
+    ["proxies", "Proxies", "proxy clash direct assign named"],
+  ]],
+  ["Data", [
+    ["backups", "Backups", "backup restore archive dry-run"],
+    ["updates", "Updates", "update hold undo image version"],
+  ]],
+  ["System", [
+    ["health", "Health", "doctor checks warnings failures"],
+    ["danger", "Danger zone", "stop destroy delete remove"],
+  ]],
+];
 function Settings({ d, act, say, reload, busy }) {
   const [cfg, setCfg] = useState(null);
   const [cfgErr, setCfgErr] = useState("");
   const [form, setForm] = useState(null);
   const [baseline, setBaseline] = useState(null);
   const [saving, setSaving] = useState(false);
-  /* Backend plan preview: fetched on demand from GET /api/plan;
-     a backend without it answers an error, shown honestly in the
-     panel instead of pretending the local diff is the whole plan. */
-  const [planState, setPlanState] = useState({ status: "idle", plan: null, error: "" });
-  /* Settings sub-nav (spec 4.5): one topic per pane, form state and
-     staged-apply bar persist across panes. */
   const [pane, setPane] = useState("general");
+  const [query, setQuery] = useState("");
+  const [reviewOpen, setReviewOpen] = useState(false);
+  /* Backend plan preview: fetched on demand from GET /api/plan;
+     a backend without it answers an error, shown in the review
+     instead of pretending the local diff is the whole plan. */
+  const [planState, setPlanState] = useState({ status: "idle", plan: null, error: "" });
   const previewPlan = async () => {
     setPlanState({ status: "loading", plan: null, error: "" });
     try {
@@ -2290,8 +2734,8 @@ function Settings({ d, act, say, reload, busy }) {
       const primary = primaryFromCfg(c, enabledMedia);
       const f = {
         MEDIA_DIRECTORY: c.MEDIA_DIRECTORY ?? "",
-        /* Canonical media set only; non-media membership lives in
-           the *_ENABLED booleans and is not round-tripped here. */
+        /* Canonical media set + primary round-trip untouched:
+           Services owns those choices, Settings only reads them. */
         MEDIA_SERVERS_ENABLED: enabledMedia.size
           ? MEDIA_NAMES.filter(n => enabledMedia.has(n)).join(",") : "none",
         PRIMARY_MEDIA_SERVER: primary || "",
@@ -2318,9 +2762,10 @@ function Settings({ d, act, say, reload, busy }) {
   };
   useEffect(loadCfg, []);
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
-  const lanSet = () => lanSetFromRaw(form?.LAN_SERVICES,
-    [...enabledMediaFromCfg(form || {}), ...(cfg?.SEERR_ENABLED ? ["seerr"] : [])]);
-  const toggleLan = (svc, on) => {
+  const lanDefaults = () => [...enabledMediaFromCfg(form || {}),
+    ...(cfg?.SEERR_ENABLED ? ["seerr"] : [])];
+  const lanSet = () => lanSetFromRaw(form?.LAN_SERVICES, lanDefaults());
+  const setLan = (svc, on) => {
     const cur = lanSet();
     if (on) cur.add(svc); else cur.delete(svc);
     set("LAN_SERVICES", cur.size ? [...cur].join(",") : "none");
@@ -2329,11 +2774,9 @@ function Settings({ d, act, say, reload, busy }) {
     const typed = (form?.PROXIES || "").split(";").map(e => e.split("=")[0].trim().toLowerCase()).filter(Boolean);
     return [...new Set([...(cfg?._proxy_names || []), ...typed])];
   };
-  const serviceProxy = svc => Object.fromEntries((form?.SERVICE_PROXIES || "").split(",")
-    .map(e => e.trim().split("=")).filter(([k, v]) => k && v))[svc] || "";
+  const serviceProxy = svc => parseServiceProxies(form?.SERVICE_PROXIES)[svc] || "";
   const setServiceProxy = (svc, name) => {
-    const cur = Object.fromEntries((form?.SERVICE_PROXIES || "").split(",")
-      .map(e => e.trim().split("=")).filter(([k, v]) => k && v && v !== "none"));
+    const cur = parseServiceProxies(form?.SERVICE_PROXIES);
     if (name) cur[svc] = name; else delete cur[svc];
     set("SERVICE_PROXIES", Object.entries(cur).map(([k, v]) => `${k}=${v}`).join(","));
   };
@@ -2360,206 +2803,324 @@ function Settings({ d, act, say, reload, busy }) {
       });
       setCfg(saved);
       const clean = { ...form, NYAMS_ADMIN_PASSWORD: "", QBITTORRENT_PASSWORD: "",
+        PROXIES: "", HOLYARRS_TMDB_TOKEN: "",
         MEDIA_SERVERS_ENABLED: saved.MEDIA_SERVERS_ENABLED ?? form.MEDIA_SERVERS_ENABLED,
         PRIMARY_MEDIA_SERVER: saved._primary_media_server ?? form.PRIMARY_MEDIA_SERVER,
         MEDIA_VAAPI: saved.MEDIA_VAAPI != null ? vaapiFromCfg(saved) : form.MEDIA_VAAPI };
       setForm(clean);
       setBaseline(JSON.stringify(clean));
-      say(saved._note || "Configuration saved.");
+      setReviewOpen(false);
+      setPlanState({ status: "idle", plan: null, error: "" });
+      say(saved._note || (apply ? "Configuration saved — applying it now."
+                                 : "Configuration saved. Containers keep running as they are until you apply."));
       reload();
       if (apply) await act("apply");
     } catch (e) {
       say(`Save failed: ${e.message}`, true);
     } finally { setSaving(false); }
   };
-  /* Enabled-set editing: checkboxes toggle MEDIA_SERVERS_ENABLED
-     membership (any subset of media servers), the radio chooses
-     the primary Seerr/Bazarr follow (choosing one enables it).
-     Disabling the primary promotes the first remaining enabled
-     server. The legacy ENABLED_SERVICES/MEDIA_SERVICE spellings
-     are never sent. */
-  const toggleMediaEnabled = (svc, on) => setForm(f => {
-    if (!f) return f;
-    const nextSet = setWithToggle(
-      f.MEDIA_SERVERS_ENABLED === "none" ? "" : f.MEDIA_SERVERS_ENABLED, svc, on);
-    const enabled = enabledMediaFromCfg({ MEDIA_SERVERS_ENABLED: nextSet || "none" });
-    let primary = f.PRIMARY_MEDIA_SERVER;
-    if (on && !primary) primary = svc;
-    if (!on && primary === svc)
-      primary = MEDIA_NAMES.find(n => enabled.has(n)) || "";
-    return { ...f, MEDIA_SERVERS_ENABLED: nextSet || "none",
-             PRIMARY_MEDIA_SERVER: primary };
-  });
-  const makePrimary = svc => setForm(f => !f ? f : {
-    ...f,
-    MEDIA_SERVERS_ENABLED: setWithToggle(
-      f.MEDIA_SERVERS_ENABLED === "none" ? "" : f.MEDIA_SERVERS_ENABLED, svc, true),
-    PRIMARY_MEDIA_SERVER: svc,
-  });
+  const discard = () => {
+    if (baseline) setForm(JSON.parse(baseline));
+    setReviewOpen(false);
+    setPlanState({ status: "idle", plan: null, error: "" });
+  };
   const catalogRows = form ? mergeCatalogMeta(mediaCatalogRows(form), d.services) : [];
+  const enabledMedia = catalogRows.filter(r => r.enabled);
+  const primaryMedia = catalogRows.find(r => r.primary);
   const ramWarn = mediaRamWarning(catalogRows, resourceView(d).hostMem);
   const portWarn = mediaPortWarning(catalogRows);
-  const dirty = !!(form && baseline && JSON.stringify(form) !== baseline);
-  /* Cross-surface dedupe: a config warning already announced in the fix
-     queue or as a doctor row (same page, below) is not repeated here. */
+  const diff = form && baseline ? configDiff(baseline, form) : [];
+  const plain = form && baseline ? plainDiff(baseline, form, lanDefaults()) : [];
+  const dirty = diff.length > 0;
+  const dirtyPanes = new Set(diff.map(c => PANE_FOR_KEY[c.key]).filter(Boolean));
+  /* A config warning already in the fix queue or doctor list is not
+     repeated here. */
   const announced = [...dedupeAttention(d.attention).flatMap(a => [a.title, a.detail, a.detailFull]),
     ...d.doctor.flatMap(c => [c.detail || c.label, c.detailFull, c.fix])].map(normText).filter(t => t.length > 12);
-  const allWarnings = [...new Set([...(cfg?._warnings || []),
+  const warnings = [...new Set([...(cfg?._warnings || []),
     ...(cfg?._enabled_set_warnings || []),
     ...(cfg?._enabled_set_error
-      ? [`Enabled-set configuration is invalid: ${cfg._enabled_set_error}`] : [])])];
-  const warnings = allWarnings.filter(w => {
-    const n = normText(w);
-    return !announced.some(t => t.includes(n) || n.includes(t));
-  });
-  const suppressedWarnings = allWarnings.length - warnings.length;
-  const panes = [["general", "General"], ["media", "Media & LAN"],
-    ["arr", "Arr stacks"], ["proxies", "Proxies"], ["backups", "Backups"],
-    ["updates", "Updates"], ["health", "Health"], ["danger", "Danger zone"]];
+      ? [`Enabled-set configuration is invalid: ${cfg._enabled_set_error}`] : [])])]
+    .filter(w => { const n = normText(w);
+      return !announced.some(t => t.includes(n) || n.includes(t)); });
   const configPane = ["general", "media", "arr", "proxies"].includes(pane);
   const healthBad = d.doctor.filter(c => c.sev === "bad" || c.sev === "warn").length;
+  const q = query.trim().toLowerCase();
+  const visiblePanes = SETTINGS_PANES.map(([group, items]) => [group,
+    items.filter(([key, label, keys]) => !q
+      || q.split(/\s+/).every(t =>
+           `${group} ${label} ${keys}`.toLowerCase().includes(t)))])
+    .filter(([, items]) => items.length);
+  const res = resourceView(d);
+  const primaryArr = (d.arrStacks || []).find(x => x.primary);
+  const primaryArrTitle = primaryArr ? primaryArr.title
+    : displayName(form?.PRIMARY_ARR_STACK || "arr");
+  const svcEnabled = name => {
+    const s = (d.services || []).find(x => x.name === name);
+    return s ? !!s.enabled : null;
+  };
+  const lanRow = (name, title, desc, chip) => html`<${SettingRow} key=${name}
+    title=${html`<span>${title}${chip && html` <span class="chip pri">${chip}</span>`}</span>`}
+    desc=${desc}>
+    <${Seg} label=${`${title} reachability`} value=${lanSet().has(name) ? "lan" : "loopback"}
+      options=${[["loopback", "Loopback"], ["lan", "On the LAN"]]}
+      onChange=${v => setLan(name, v === "lan")}/>
+  </${SettingRow}>`;
+  const adminLan = [["sonarr", "Sonarr", "TV library admin"],
+    ["radarr", "Radarr", "Movie library admin"], ["lidarr", "Lidarr", "Music library admin"],
+    ["bazarr", "Bazarr", "Subtitles admin"], ["prowlarr", "Prowlarr", "Indexers admin"],
+    ["qbittorrent", "qBittorrent", "Downloader admin"], ["sabnzbd", "SABnzbd", "Downloader admin"],
+    ["flaresolverr", "FlareSolverr", "Indexer helper admin"]]
+    .filter(([name]) => svcEnabled(name) !== false || lanSet().has(name));
+  const textInput = (id, value, onInput, extra = {}) => html`<input id=${id}
+    class="s-input" type=${extra.type || "text"} value=${value}
+    placeholder=${extra.placeholder || null} autocomplete=${extra.autocomplete || "off"}
+    min=${extra.min ?? null} max=${extra.max ?? null}
+    onInput=${e => onInput(e.target.value)}/>`;
   return html`<h1 tabindex="-1">Settings</h1>
-  <p class="sub">One topic at a time. Changes are staged until you save and apply.</p>
+  <p class="sub">Turning services on or off and choosing primaries happens in <a href="#/services">Services</a>. Here you configure how the stack runs.</p>
   <div class="settings-layout">
   <div class="settings-nav" role="group" aria-label="Settings sections">
-    ${panes.map(([key, label]) => html`<button key=${key}
-      class="settings-nav-item ${pane === key ? "selected" : ""}"
-      aria-current=${pane === key ? "page" : null}
-      onClick=${() => setPane(key)}>${label}${key === "health" && healthBad ? html` <span class="badge warn">${healthBad}</span>` : ""}${dirty && configPane && key === pane ? html` <span class="badge warn">unsaved</span>` : ""}</button>`)}
+    <input class="settings-search" type="search" placeholder="Search settings…"
+      aria-label="Search settings" value=${query}
+      onInput=${e => setQuery(e.target.value)}
+      onKeyDown=${e => { if (e.key === "Enter" && visiblePanes.length)
+        setPane(visiblePanes[0][1][0][0]); }}/>
+    ${visiblePanes.map(([group, items]) => html`<div key=${group} class="settings-group">
+      <h3>${group}</h3>
+      ${items.map(([key, label]) => html`<button key=${key} type="button"
+        class="settings-nav-item ${pane === key ? "selected" : ""} ${key === "danger" ? "danger" : ""}"
+        aria-current=${pane === key ? "page" : null}
+        aria-label=${dirtyPanes.has(key) ? `${label} (unsaved changes)` : null}
+        onClick=${() => setPane(key)}><span>${label}</span>
+        ${key === "health" && healthBad ? html`<span class="badge warn">${healthBad}</span>` : ""}
+        ${dirtyPanes.has(key) && html`<span class="dirty-dot" aria-hidden="true"></span>`}
+      </button>`)}
+    </div>`)}
+    ${q && !visiblePanes.length && html`<p class="desc">No settings match “${query}”.</p>`}
   </div>
   <div class="settings-pane">
-  ${configPane && html`<div class="card">
-    ${cfgErr && html`<p class="err-banner" role="alert">Could not load configuration: ${cfgErr}
-      <button class="btn small" onClick=${loadCfg}>Retry</button></p>`}
-    ${!cfg && !cfgErr && html`<p class="desc" role="status">Loading configuration…</p>`}
-    ${cfg && form && html`<div>
-      ${pane === "general" && html`<div>
-      <h2>General</h2>
-      <dl class="kv">
-        <dt>Dashboard</dt><dd>http://${cfg.NYAMS_DASHBOARD_HOST}:${cfg.NYAMS_DASHBOARD_PORT}/ · password-only sign-in${cfg.NYAMS_ADMIN_PASSWORD_SET ? " · password set" : " · no password set"}</dd>
-        <dt>Updates</dt><dd>Manual — “Update stack” pulls and recreates; nothing auto-updates in the background</dd>
-        <dt>Version</dt><dd>Nyams ${d.version}</dd>
-      </dl>
-      ${warnings.length > 0 && html`<ul class="queue doctor-list" style="margin-top:12px">
-        ${warnings.map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${plainDetail(w)}</strong></div></li>`)}</ul>`}
-      ${suppressedWarnings > 0 && html`<p class="desc">${suppressedWarnings} configuration warning${suppressedWarnings > 1 ? "s are" : " is"} already shown in the fix queue / doctor checks — not repeated here.</p>`}
-      <div class="form-grid">
-        <div class="field"><label for="cfg-media">Media folder</label>
-          <input id="cfg-media" type="text" value=${form.MEDIA_DIRECTORY} onInput=${e => set("MEDIA_DIRECTORY", e.target.value)}/></div>
-        <div class="field"><label>Media servers</label>
-          <p class="desc">Enabled set and LAN access live under Media and LAN.</p></div>
-        <div class="field"><label for="cfg-vaapi">Hardware transcoding (VAAPI)</label>
-          <select id="cfg-vaapi" value=${form.MEDIA_VAAPI} onChange=${e => set("MEDIA_VAAPI", e.target.value)}>
-            <option value="auto">Auto — use the iGPU (/dev/dri) when present</option>
-            <option value="on">On — always pass /dev/dri through</option>
-            <option value="off">Off — CPU transcoding</option></select>
-          <p class="desc">Jellyfin/Ferrofin only. Nyams wires the device on Save and apply; also enable VAAPI hardware acceleration in the media server playback settings.</p></div>
-        <div class="field"><label for="cfg-tz">Timezone</label>
-          <input id="cfg-tz" type="text" value=${form.TZ} onInput=${e => set("TZ", e.target.value)}/></div>
-        <div class="field"><label for="cfg-puid">PUID</label>
-          <input id="cfg-puid" type="number" min="1" value=${form.PUID} onInput=${e => set("PUID", e.target.value)}/></div>
-        <div class="field"><label for="cfg-pgid">PGID</label>
-          <input id="cfg-pgid" type="number" min="1" value=${form.PGID} onInput=${e => set("PGID", e.target.value)}/></div>
-        <div class="field"><label for="cfg-host">Dashboard host</label>
-          <input id="cfg-host" type="text" value=${form.NYAMS_DASHBOARD_HOST} onInput=${e => set("NYAMS_DASHBOARD_HOST", e.target.value)}/></div>
-        <div class="field"><label for="cfg-port">Dashboard port</label>
-          <input id="cfg-port" type="number" min="1" max="65535" value=${form.NYAMS_DASHBOARD_PORT} onInput=${e => set("NYAMS_DASHBOARD_PORT", e.target.value)}/></div>
-        <div class="field"><label for="cfg-password">New admin password (blank = keep current)</label>
-          <input id="cfg-password" type="password" autocomplete="new-password" value=${form.NYAMS_ADMIN_PASSWORD} onInput=${e => set("NYAMS_ADMIN_PASSWORD", e.target.value)}/></div>
-        <div class="field"><label for="cfg-qbit-password">qBittorrent password (${cfg.QBITTORRENT_PASSWORD_SET ? "set; blank = keep current" : "not set"})</label>
-          <input id="cfg-qbit-password" type="password" autocomplete="new-password" value=${form.QBITTORRENT_PASSWORD} onInput=${e => set("QBITTORRENT_PASSWORD", e.target.value)}/></div>
-        <label class="check"><input type="checkbox" checked=${form.USE_VPN} onChange=${e => set("USE_VPN", e.target.checked)}/> Route downloads through VPN (gluetun)</label>
-      </div></div>`}
-      ${pane === "media" && html`<div>
-      <h2>Media and LAN</h2>
-      <p class="desc">Check every media server you want running — they run concurrently,
-        enabling one never disables another. The <strong>Primary</strong> is the one Seerr
-        requests and Bazarr follow. RAM figures are idle estimates; transcoding spikes above them.</p>
-      ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
-      ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
-      <ul class="catalog-rows">${catalogRows.map(r => html`<li key=${r.name} class="catalog-row">
-        <span class="mono" aria-hidden="true">${r.title.slice(0, 1)}</span>
-        <div class="catalog-id"><h3>${r.title}
-          ${r.primary && html` <span class="role-text" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
-          <span class="role-text">${r.lan ? "LAN" : "Loopback"}</span></h3>
-          <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
-        <span class="catalog-actions">
-          <label class="check"><input type="checkbox" checked=${r.enabled}
-            aria-label=${`Enabled — ${r.title}`}
-            onChange=${e => toggleMediaEnabled(r.name, e.target.checked)}/> Enabled</label>
-          <label class="check"><input type="radio" name="primary-media" checked=${r.primary}
-            aria-label=${`Primary — ${r.title} (Seerr and Bazarr follow it)`}
-            onChange=${() => makePrimary(r.name)}/> Primary</label>
-          <label class="check"><input type="checkbox" checked=${r.lan}
-            aria-label=${`LAN — ${r.title}`}
-            onChange=${e => toggleLan(r.name, e.target.checked)}/> LAN</label>
-        </span></li>`)}</ul>
-      <h3>LAN access (plaintext HTTP)</h3>
-      <p class="desc">Enabled media servers (above) and Seerr are LAN by default so TVs/phones can reach them. Admin UIs stay loopback unless you opt in. Unchecking all saves loopback-only. Save and apply recreates containers on the new bind.</p>
-      <div class="form-grid">
-        ${[["seerr","Seerr (requests)"],["sonarr","Sonarr (admin)"],["radarr","Radarr (admin)"],["lidarr","Lidarr (admin)"],["bazarr","Bazarr (admin)"],["prowlarr","Prowlarr (admin)"],["qbittorrent","qBittorrent (admin)"],["sabnzbd","SABnzbd (admin)"],["flaresolverr","FlareSolverr (admin)"]].map(([svc,label]) => html`
-          <label class="check" key=${svc}><input type="checkbox" checked=${lanSet().has(svc)}
-            onChange=${e => toggleLan(svc, e.target.checked)}/> ${label} on LAN</label>`)}
-      </div></div>`}
-      ${pane === "arr" && html`<div>
-      <h2>Arr stacks</h2>
-      <p class="desc">Exactly one stack is <strong>Primary</strong> — new wiring targets it; enabled fallbacks can still grab until switched off. Trials start empty, nothing is copied. Checked alternatives run side-by-side as <strong>Trial</strong>; the previous primary stays <strong>Fallback</strong> with data kept. Prefer the one-click Try / Make primary cards on Services. HolyArrs own-metadata needs your TMDB token. Scryer uses hosted metadata (no own-key mode).</p>
-      <div class="form-grid">
-        <label class="check"><input type="checkbox" checked=${form.HOLYARRS_ENABLED} onChange=${e => set("HOLYARRS_ENABLED", e.target.checked)}/> HolyArrs trial on/off (all-in-one, ~150 MB)</label>
-        <label class="check"><input type="checkbox" checked=${form.UNARR_ENABLED} onChange=${e => set("UNARR_ENABLED", e.target.checked)}/> Unarr trial on/off (light clones, ~110 MB)</label>
-        <label class="check"><input type="checkbox" checked=${form.SCRYER_ENABLED} onChange=${e => set("SCRYER_ENABLED", e.target.checked)}/> Scryer trial on/off (anime-first, ~200 MB)</label>
-        <div class="field"><label for="cfg-primary-arr">Primary Arr stack (new wiring targets this one)</label>
-          <select id="cfg-primary-arr" value=${form.PRIMARY_ARR_STACK} onChange=${e => set("PRIMARY_ARR_STACK", e.target.value)}>
-            <option value="arr">Original Arr</option><option value="holyarrs">HolyArrs</option>
-            <option value="unarr">Unarr</option><option value="scryer">Scryer</option></select></div>
-        <div class="field"><label for="cfg-holy-meta">HolyArrs metadata</label>
-          <select id="cfg-holy-meta" value=${form.HOLYARRS_METADATA_MODE} onChange=${e => set("HOLYARRS_METADATA_MODE", e.target.value)}>
-            <option value="own">Own TMDB token (recommended)</option>
-            <option value="full">Hosted (author server)</option></select></div>
-        <div class="field"><label for="cfg-tmdb">HolyArrs TMDB token (${cfg.HOLYARRS_TMDB_TOKEN_SET ? "set; blank = keep" : "not set"})</label>
-          <input id="cfg-tmdb" type="password" autocomplete="off" value=${form.HOLYARRS_TMDB_TOKEN} onInput=${e => set("HOLYARRS_TMDB_TOKEN", e.target.value)}/></div>
-        <label class="check"><input type="checkbox" checked=${form.SCRYER_SMG_ACK} onChange=${e => set("SCRYER_SMG_ACK", e.target.checked)}/> I understand Scryer sends lookups to its hosted metadata gateway</label>
-      </div></div>`}
-      ${pane === "proxies" && html`<div>
-      <h2>Proxies</h2>
-      <p class="desc">${(() => { const assigned = ["jellyfin","ferrofin","seerr","sonarr","radarr","lidarr","bazarr","prowlarr","qbittorrent","sabnzbd","flaresolverr","holyarrs","unarr","scryer"].filter(x => serviceProxy(x));
-        return assigned.length ? `${assigned.length} service(s) use a proxy; the rest are direct.` : "All services are direct (no proxy)."; })()}</p>
-      <p class="desc">Define named proxies, then choose one per service. Unassigned = direct. Loopback proxy (e.g. http://127.0.0.1:7897) means your host proxy and is rewritten for containers. Local/LAN/service traffic always bypasses. Blank proxies field keeps saved proxies${cfg.PROXIES_SET ? " (currently set: " + (cfg._proxy_names || []).join(", ") + ")" : ""}.</p>
-      <div class="field"><label for="cfg-proxies">Proxies (name=url; name2=socks5://user:pass@host:port)</label>
-        <input id="cfg-proxies" type="password" autocomplete="off" placeholder="main=http://127.0.0.1:7897" value=${form.PROXIES} onInput=${e => set("PROXIES", e.target.value)}/></div>
-      <div class="form-grid">
-        ${[["jellyfin","Jellyfin"],["ferrofin","Ferrofin"],["seerr","Seerr"],["sonarr","Sonarr"],["radarr","Radarr"],["lidarr","Lidarr"],["bazarr","Bazarr"],["prowlarr","Prowlarr"],["qbittorrent","qBittorrent"],["sabnzbd","SABnzbd"],["flaresolverr","FlareSolverr"],["holyarrs","HolyArrs"],["unarr","Unarr"],["scryer","Scryer"]].map(([svc,label]) => html`
-          <div class="field" key=${svc}><label for=${`cfg-proxy-${svc}`}>${label} proxy</label>
-          <select id=${`cfg-proxy-${svc}`} value=${serviceProxy(svc)} onChange=${e => setServiceProxy(svc, e.target.value)}>
+  ${reviewOpen && dirty && html`<${PlanPreview} diff=${diff}
+    plan=${planState.status === "loaded" ? planState.plan : planFromState(d, cfg)}
+    planState=${planState} onPreview=${previewPlan}
+    onApply=${() => save(true)} onBack=${() => setReviewOpen(false)}
+    onDiscard=${discard} busy=${busy} saving=${saving}/>`}
+  ${configPane && cfgErr && html`<p class="err-banner" role="alert">Could not load configuration: ${cfgErr}
+    <button class="btn small" onClick=${loadCfg}>Retry</button></p>`}
+  ${configPane && !cfg && !cfgErr && html`<p class="desc" role="status">Loading configuration…</p>`}
+  ${cfg && form && pane === "general" && html`<div>
+    ${warnings.length > 0 && html`<${SettingCard} title="Warnings"
+      desc="Configuration problems Nyams found. Fix them, then apply."
+      foot=${html`<span>Warnings clear after the fix is applied and checks run again.</span>`}>
+      ${warnings.map(w => html`<${SettingRow} key=${w} title=${plainDetail(w)}/>`)}
+    </${SettingCard}>`}
+    <${SettingCard} title="Library paths"
+      desc="Where your media lives. Changing the folder re-points every service; files are never moved."
+      foot=${html`<span>Applying recreates containers with the new folder mounted.</span>`}>
+      <${SettingRow} id="cfg-media" title="Media folder"
+        desc="Series, anime, movies and downloads under one root, so imports hardlink instead of copying.">
+        ${textInput("cfg-media", form.MEDIA_DIRECTORY, v => set("MEDIA_DIRECTORY", v))}
+      </${SettingRow}>
+      <${SettingRow} title="Disk"
+        desc=${res.diskUsedPercent != null
+          ? `${res.diskUsedPercent}% used · ${fmtBytes(res.diskFreeBytes)} free. Downloads and trials need space first.`
+          : "Disk use is not reported right now."}>
+        ${res.diskUsedPercent != null && html`<span class="s-meter-wrap">
+          <span class="meter" role="img" aria-label=${`Disk ${res.diskUsedPercent} percent full`}>
+            <i class=${res.diskUsedPercent >= 85 ? "hot" : ""} style=${`width:${Math.min(100, res.diskUsedPercent)}%`}></i></span>
+          <span class="chip ${res.diskUsedPercent >= 85 ? "warn" : ""}">${res.diskUsedPercent}% used</span></span>`}
+      </${SettingRow}>
+    </${SettingCard}>
+    <${SettingCard} title="Dashboard"
+      desc=${`This page, at http://${cfg.NYAMS_DASHBOARD_HOST}:${cfg.NYAMS_DASHBOARD_PORT}/ · Nyams ${d.version} · ${cfg.NYAMS_ADMIN_PASSWORD_SET ? "password set" : "no password set"}.`}
+      foot=${html`<span>Host or port changes move the dashboard when you apply. You will need the new address to sign in again.</span>`}>
+      <${SettingRow} id="cfg-host" title="Host"
+        desc="127.0.0.1 keeps the dashboard reachable only from this PC.">
+        ${textInput("cfg-host", form.NYAMS_DASHBOARD_HOST, v => set("NYAMS_DASHBOARD_HOST", v))}
+      </${SettingRow}>
+      <${SettingRow} id="cfg-port" title="Port" desc="Fixed port, no random hash in the URL.">
+        ${textInput("cfg-port", form.NYAMS_DASHBOARD_PORT, v => set("NYAMS_DASHBOARD_PORT", v),
+          { type: "number", min: 1, max: 65535 })}
+      </${SettingRow}>
+      <${SettingRow} id="cfg-password" title="Admin password"
+        desc="Leave blank to keep the current password. Changing it signs out other sessions.">
+        ${textInput("cfg-password", form.NYAMS_ADMIN_PASSWORD,
+          v => set("NYAMS_ADMIN_PASSWORD", v),
+          { type: "password", autocomplete: "new-password", placeholder: "Blank = keep current" })}
+      </${SettingRow}>
+      <${SettingRow} id="cfg-qbit-password" title="qBittorrent password"
+        desc=${cfg.QBITTORRENT_PASSWORD_SET
+          ? "Set. Leave blank to keep it; Nyams uses it to wire the download client."
+          : "Not set. Nyams needs it to wire qBittorrent into the Arr apps."}>
+        ${textInput("cfg-qbit-password", form.QBITTORRENT_PASSWORD,
+          v => set("QBITTORRENT_PASSWORD", v),
+          { type: "password", autocomplete: "new-password", placeholder: "Blank = keep current" })}
+      </${SettingRow}>
+    </${SettingCard}>
+    <${SettingCard} title="Playback and downloads"
+      desc="How transcoding and downloading behave."
+      foot=${html`<span>Applying recreates the media and download containers with these settings.</span>`}>
+      <${SettingRow} id="cfg-vaapi" title="Hardware transcoding (VAAPI)"
+        desc="Auto uses the iGPU (/dev/dri) when present. Also turn on VAAPI in the media server's playback settings.">
+        <select id="cfg-vaapi" class="s-input" value=${form.MEDIA_VAAPI}
+          onChange=${e => set("MEDIA_VAAPI", e.target.value)}>
+          <option value="auto">Auto — use the iGPU when present</option>
+          <option value="on">On — always pass /dev/dri through</option>
+          <option value="off">Off — CPU transcoding</option></select>
+      </${SettingRow}>
+      <${SettingRow} title="Downloads through VPN"
+        desc="Routes download traffic through gluetun. Off means downloads use your normal connection.">
+        <${Switch} label="Downloads through VPN" checked=${form.USE_VPN}
+          onChange=${v => set("USE_VPN", v)}/>
+      </${SettingRow}>
+    </${SettingCard}>
+    <${SettingCard} title="System"
+      desc="Timezone and file ownership for every container."
+      foot=${html`<span>Applying recreates containers so schedules and file ownership match.</span>`}>
+      <${SettingRow} id="cfg-tz" title="Timezone"
+        desc="Schedules, quota resets and timestamps use this timezone.">
+        ${textInput("cfg-tz", form.TZ, v => set("TZ", v), { placeholder: "e.g. Europe/Berlin" })}
+      </${SettingRow}>
+      <${SettingRow} id="cfg-puid" title="PUID" desc="User id containers run as, so files they write belong to you.">
+        ${textInput("cfg-puid", form.PUID, v => set("PUID", v), { type: "number", min: 0 })}
+      </${SettingRow}>
+      <${SettingRow} id="cfg-pgid" title="PGID" desc="Group id containers run as.">
+        ${textInput("cfg-pgid", form.PGID, v => set("PGID", v), { type: "number", min: 0 })}
+      </${SettingRow}>
+    </${SettingCard}>
+  </div>`}
+  ${cfg && form && pane === "media" && html`<div>
+    <p class="s-note">${primaryMedia
+      ? html`<strong>${primaryMedia.title} is your primary media server</strong> — Seerr requests and Bazarr follow it. Change that in <a href="#/services">Services</a>.`
+      : html`<strong>No primary media server yet.</strong> Turn one on and make it primary in <a href="#/services">Services</a> so Seerr and Bazarr know where to send requests.`}</p>
+    ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
+    ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
+    <${SettingCard} title="Who can reach each service"
+      desc="On the LAN means TVs and phones on your network can open it, over plain HTTP. Loopback means only this PC."
+      foot=${html`<span>Applying recreates containers on the new bind. Nothing restarts until you apply.</span>`}>
+      ${enabledMedia.length
+        ? enabledMedia.map(r => lanRow(r.name, r.title,
+            `${r.description} · port ${(d.services.find(x => x.name === r.name) || {}).port || r.port} · ~${r.ramMb} MB RAM idle (estimate)`,
+            r.primary ? "Primary" : ""))
+        : html`<${SettingRow} title="No media server is on"
+            desc="Turn one on in Services, then choose who can reach it here.">
+            <a class="btn small" href="#/services">Open Services</a></${SettingRow}>`}
+      ${(cfg.SEERR_ENABLED || svcEnabled("seerr") || lanSet().has("seerr"))
+        && lanRow("seerr", "Seerr", `Requests land in ${primaryArrTitle}.`, "")}
+    </${SettingCard}>
+    <${SettingCard} title="Admin apps"
+      desc="Admin apps can change your library and downloads, so they stay loopback unless you put them on the LAN."
+      foot=${html`<span>Anyone on your network who can open an admin app can use it. Keep them loopback unless you need them elsewhere.</span>`}>
+      ${adminLan.length
+        ? adminLan.map(([name, title, desc]) => lanRow(name, title,
+            svcEnabled(name) === false ? `${desc} · currently off` : desc, ""))
+        : html`<${SettingRow} title="No admin apps are on"
+            desc="Turn an Arr stack on in Services, then choose who can reach its apps here."/>`}
+    </${SettingCard}>
+  </div>`}
+  ${cfg && form && pane === "arr" && html`<div>
+    <p class="s-note"><strong>${primaryArrTitle} is the primary Arr stack</strong> — new wiring targets it. Turn stacks on or off and change the primary in <a href="#/services">Services</a>.</p>
+    <${SettingCard} title="Arr stacks"
+      desc="One stack is primary. Trials run side-by-side with a fresh empty library; the previous primary stays as fallback with its data kept."
+      foot=${html`<span>Switching primary in Services re-wires Seerr, Bazarr and the download client. Nothing is copied between stacks.</span>
+        <span class="s-sp"></span><a class="btn small" href="#/services">Open Services</a>`}>
+      ${(d.arrStacks || []).length
+        ? d.arrStacks.map(stack => html`<${SettingRow} key=${stack.id}
+            title=${html`<span>${stack.title}${stack.primary && html` <span class="chip pri">Primary</span>`}</span>`}
+            desc=${`${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off (data kept)"} · ${stack.configPresent ? "config/data on disk" : "no config/data yet"} · ${stack.migration}`}/>` )
+        : html`<${SettingRow} title=${primaryArrTitle} desc="Primary Arr stack."/>`}
+    </${SettingCard}>
+    <${SettingCard} title="Metadata"
+      desc="Where titles are looked up."
+      foot=${html`<span>Applying recreates the Arr containers so lookups use the new source.</span>`}>
+      <${SettingRow} title="HolyArrs source"
+        desc="Your own TMDB key talks to TMDB directly. Hosted routes lookups through the author's server.">
+        <${Seg} label="HolyArrs metadata source"
+          value=${form.HOLYARRS_METADATA_MODE === "full" ? "full" : "own"}
+          options=${[["own", "Own key"], ["full", "Hosted"]]}
+          onChange=${v => set("HOLYARRS_METADATA_MODE", v)}/>
+      </${SettingRow}>
+      <${SettingRow} id="cfg-tmdb" title="HolyArrs TMDB token"
+        desc=${cfg.HOLYARRS_TMDB_TOKEN_SET
+          ? "Set. Leave blank to keep it."
+          : "Not set. Own-key mode needs your TMDB token to look titles up."}>
+        ${textInput("cfg-tmdb", form.HOLYARRS_TMDB_TOKEN,
+          v => set("HOLYARRS_TMDB_TOKEN", v),
+          { type: "password", placeholder: "Blank = keep current" })}
+      </${SettingRow}>
+      <${SettingRow} title="Scryer hosted metadata"
+        desc="Scryer has no own-key mode: lookups go to its hosted metadata gateway. On means you accept that.">
+        <${Switch} label="Scryer hosted metadata accepted" checked=${form.SCRYER_SMG_ACK}
+          onChange=${v => set("SCRYER_SMG_ACK", v)}/>
+      </${SettingRow}>
+    </${SettingCard}>
+  </div>`}
+  ${cfg && form && pane === "proxies" && html`<div>
+    <${SettingCard} title="Proxies"
+      desc="Named proxies you can assign per service. A loopback proxy (for example http://127.0.0.1:7897) means your host proxy and is rewritten for containers."
+      foot=${html`<span>Local, LAN and container traffic always bypasses proxies. Applying recreates containers with the new routing.</span>`}>
+      <${SettingRow} id="cfg-proxies" title="Named proxies"
+        desc=${cfg.PROXIES_SET
+          ? `Saved: ${(cfg._proxy_names || []).join(", ") || "yes"}. Leave blank to keep them; typing replaces the whole list.`
+          : "Format: name=url; name2=socks5://user:pass@host:port"}>
+        ${textInput("cfg-proxies", form.PROXIES, v => set("PROXIES", v),
+          { type: "password", placeholder: "main=http://127.0.0.1:7897" })}
+      </${SettingRow}>
+      <${SettingRow} title="Assigned"
+        desc=${(() => { const assigned = Object.keys(parseServiceProxies(form.SERVICE_PROXIES));
+          return assigned.length
+            ? `${assigned.length} service${assigned.length === 1 ? "" : "s"} use a proxy; the rest connect directly.`
+            : "Every service connects directly."; })()}/>
+    </${SettingCard}>
+    <${SettingCard} title="Assignment"
+      desc="Choose a proxy per service. Direct means no proxy."
+      foot=${html`<span>A service only uses its proxy for outside traffic. Indexers and downloads follow the assignment you pick here.</span>`}>
+      ${[["jellyfin","Jellyfin"],["ferrofin","Ferrofin"],["seerr","Seerr"],["sonarr","Sonarr"],["radarr","Radarr"],["lidarr","Lidarr"],["bazarr","Bazarr"],["prowlarr","Prowlarr"],["qbittorrent","qBittorrent"],["sabnzbd","SABnzbd"],["flaresolverr","FlareSolverr"],["holyarrs","HolyArrs"],["unarr","Unarr"],["scryer","Scryer"]].map(([svc,label]) => html`
+        <${SettingRow} key=${svc} id=${`cfg-proxy-${svc}`} title=${label}
+          desc=${serviceProxy(svc) ? `Outside traffic goes through ${serviceProxy(svc)}.` : "Connects directly."}>
+          <select id=${`cfg-proxy-${svc}`} class="s-input s-select" value=${serviceProxy(svc)}
+            onChange=${e => setServiceProxy(svc, e.target.value)}>
             <option value="">Direct (no proxy)</option>
             ${proxyNames().map(n => html`<option key=${n} value=${n}>${n}</option>`)}
-          </select></div>`)}
-      </div></div>`}
-      <div class="save-bar">
-      <${PlanPreview} diff=${configDiff(baseline, form)}
-        plan=${planState.status === "loaded" ? planState.plan : planFromState(d, cfg)}
-        planState=${planState} onPreview=${previewPlan} busy=${busy || saving}/>
-      ${dirty && html`<p class="ram-warn" role="status">Staged changes — not applied yet. Review the plan preview above, then “Save and apply” to apply them, or “Save only” to keep them staged in configuration.</p>`}
-      <div class="actions" style="margin-top:14px">
-        <button class="btn primary" disabled=${saving || busy} onClick=${() => save(true)}>${saving ? "Saving…" : "Save and apply"}</button>
-        <button class="btn" disabled=${saving || busy} onClick=${() => save(false)}>Save only</button>
-        <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
-        <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
-        ${dirty && html`<span class="chip dirty" role="status">Unsaved changes</span>`}
-      </div>
-      <p class="desc">“Save and apply” saves, then queues a stack start so the new configuration, wiring and containers take effect. Dashboard host/port changes restart the dashboard on Save and apply (or next nyams start).</p>
-      </div>
-    </div>`}
+          </select>
+        </${SettingRow}>`)}
+    </${SettingCard}>
   </div>`}
   ${pane === "backups" && html`<${BackupsPanel} d=${d} act=${act} busy=${busy}/>`}
   ${pane === "updates" && html`<${UpdatesPanel} d=${d} act=${act} busy=${busy}/>`}
-  ${pane === "health" && html`<div><h2>Health checks (doctor)</h2>
-    ${d.doctor.length ? html`<${DoctorList} doctor=${d.doctor}/>` : html`<p class="desc">No health checks reported.</p>`}</div>`}
-  ${pane === "danger" && html`<div><h2>Danger zone</h2>
-  <div class="card danger-card"><p class="desc">Stop removes containers but keeps all data. Destroy deletes configuration and container data — media files are never touched, and you must type the stack name.</p>
-    <div class="actions"><button class="btn" disabled=${busy} onClick=${() => act("stop")}>Stop stack</button>
-    <button class="btn danger" disabled=${busy} onClick=${() => act("destroy")}>Destroy stack…</button></div></div></div>`}
-  </div></div>`;
+  ${pane === "health" && html`<${SettingCard} title="Doctor"
+    desc=${d.doctor.length
+      ? `${doctorCounts(d.doctor).pass} pass · ${doctorCounts(d.doctor).warn} warn · ${doctorCounts(d.doctor).fail} fail.`
+      : "No health checks reported yet."}
+    foot=${html`<span>Each failed or warning check lists its fix. Run <code>nyams doctor</code> in a terminal to check again.</span>`}>
+    ${d.doctor.length ? html`<${DoctorList} doctor=${d.doctor}/>`
+      : html`<${SettingRow} title="Nothing to report"
+          desc="Checks run when the stack starts and when you apply changes."/>`}
+  </${SettingCard}>`}
+  ${pane === "danger" && html`<${SettingCard} title="Danger zone" danger=${true}
+    desc="Both actions ask you to confirm first. Neither touches your media files."
+    foot=${html`<span>Destroying cannot be undone. Back up first if you might want this configuration back.</span>`}>
+    <${SettingRow} title="Stop the stack"
+      desc="Stops and removes the containers. Configuration, data and media stay on disk, and Start brings it back.">
+      <button class="btn" disabled=${busy} onClick=${() => act("stop")}>Stop stack</button>
+    </${SettingRow}>
+    <${SettingRow} title="Destroy the stack"
+      desc="Deletes the stored configuration and container data. You type the stack name to confirm. Media files are never deleted.">
+      <button class="btn danger" disabled=${busy} onClick=${() => act("destroy")}>Destroy stack…</button>
+    </${SettingRow}>
+  </${SettingCard}>`}
+  </div></div>
+  ${dirty && !reviewOpen && html`<div class="pending-bar" role="status" aria-label="Unsaved changes">
+    <div class="pending-what">
+      <strong>${plain.length} unsaved change${plain.length === 1 ? "" : "s"}</strong>
+      <span>${plain.join(" · ")}</span>
+    </div>
+    <button class="btn" disabled=${busy || saving} onClick=${discard}>Discard</button>
+    <button class="btn" disabled=${busy || saving} onClick=${() => save(false)}>
+      ${saving ? "Saving…" : "Save only"}</button>
+    <button class="btn primary" disabled=${busy || saving}
+      onClick=${() => setReviewOpen(true)}>Review & apply</button>
+  </div>`}`;
 }
 
 const SEV_LABEL = { ok: "Pass", warn: "Warn", bad: "Fail", skip: "Skip" };
@@ -2621,8 +3182,11 @@ function Sidebar({ d, route, warn, theme, themeName, act, busy }) {
       <div class="side-status"><strong>${d.summary.runningEnabled} of ${d.summary.enabled} enabled running</strong>
         <span class="side-host">${location.host} · Nyams ${d.version}</span></div>
       <div class="side-actions">
-        <button class="btn small" onClick=${theme} aria-pressed=${themeName === "dark"}
-          aria-label=${`${themeName === "dark" ? "Dark" : "Light"} theme — switch to ${themeName === "dark" ? "light" : "dark"}`}>${themeName === "dark" ? "Dark" : "Light"} theme</button>
+        <div class="theme-switch" role="group" aria-label="Theme">
+          ${THEMES.map(([k, label]) => html`<button key=${k} aria-pressed=${themeName === k}
+            aria-label=${`${label} theme${themeName === k ? " (current)" : ` — switch to ${label.toLowerCase()}`}`}
+            onClick=${() => theme(k)}>${label}</button>`)}
+        </div>
         <button class="btn small" disabled=${busy} onClick=${() => act("signout")}>Sign out</button>
       </div>
     </div>
@@ -2661,7 +3225,7 @@ function App() {
   const [confirmFile, setConfirmFile] = useState("");
   const [confirmErr, setConfirmErr] = useState("");
   const [themeName, setThemeName] = useState(() =>
-    document.documentElement.dataset.theme === "light" ? "light" : "dark");
+    normalizeTheme(document.documentElement.dataset.theme));
   const dlg = useRef(null);
   const logsDlg = useRef(null);
   const confirmDlg = useRef(null);
@@ -2880,10 +3444,10 @@ function App() {
             queued("Indexer sync (reconcile on apply)", queuedResp);
           } else if (fix === "Review storage") {
             location.hash = "#/settings";
-            say("Media folder is in Settings — free space or move it, then Save and apply.");
+            say("Media folder is in Settings — free space or move it, then Review & apply.");
           } else if (fix === "Run nyams doctor") {
             location.hash = "#/settings";
-            say("Doctor results are under Health checks in Settings; `nyams doctor` in a terminal re-runs them.");
+            say("Doctor results are in Settings under Health; `nyams doctor` in a terminal checks again.");
           } else {
             say(`No automated fix is wired for “${fix || obj?.title || "this item"}” — follow the detail text, or run \`nyams doctor\`.`, true);
           }
@@ -2940,8 +3504,8 @@ function App() {
     } finally { setBusy(false); }
   };
 
-  const theme = () => {
-    const next = themeName === "dark" ? "light" : "dark";
+  const theme = (choice) => {
+    const next = normalizeTheme(choice);
     document.documentElement.dataset.theme = next;
     setThemeName(next);
     try { localStorage.setItem("nyams-theme", next); } catch (_) { /* private mode */ }
@@ -2958,7 +3522,7 @@ function App() {
       ${loadErr
         ? html`<div class="card" role="alert"><h1 tabindex="-1">Cannot load your stack</h1>
             <p class="desc">${loadErr}</p>
-            <p class="desc">No data is being shown because the Nyams API did not answer — this is not a healthy-stack view. Check that nyams is running, then retry.</p>
+            <p class="desc">The Nyams API did not answer, so your stack state is unknown. Check that nyams is running, then retry.</p>
             <div class="actions"><button class="btn primary" onClick=${load}>Retry</button>
             <button class="btn" onClick=${() => act("signout")}>Sign out</button></div></div>`
         : html`<p role="status">Loading your stack…</p>`}
@@ -2984,14 +3548,14 @@ function App() {
   ${manageSvc && html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${() => setManage(null)}>
     <h2 id="manage-title">Manage ${manageSvc.title}</h2>
     <p class="desc">${manageSvc.description || ""}</p>
-    <dl class="kv"><dt>Status</dt><dd>${statusView(manageSvc, !!d.engineError).label}${manageSvc.enabled ? "" : " — switch shows desired state: off"}</dd>
+    <dl class="kv"><dt>Status</dt><dd>${statusView(manageSvc, !!d.engineError).label}${manageSvc.enabled ? "" : " — off, data kept"}</dd>
     <dt>Role</dt><dd>${(manageSvc.primary || manageSvc.isPrimary) ? "Primary" : (ROLE_LABEL[manageSvc.role] || "—")}</dd>
     <dt>Bind</dt><dd>${typeof manageSvc.lan === "boolean" ? (manageSvc.lan ? "LAN (plaintext HTTP)" : "Loopback only") : "—"}${manageSvc.port ? ` · port ${manageSvc.port}` : ""}</dd>
     <dt>Address</dt><dd>${manageSvc.url || "—"}</dd>
     <dt>Memory</dt><dd>${!d.engineError && manageSvc.state === "running" && Number.isFinite(manageSvc.memoryBytes) ? fmtBytes(manageSvc.memoryBytes) : "—"}</dd>
     <dt>Trust</dt><dd>${[gradeView(manageSvc)?.label, migrationView(manageSvc)?.label,
       updateView(manageSvc).held === true ? "Update held" : "",
-      updateView(manageSvc).undoAvailable ? "Undo available" : ""].filter(Boolean).join(" · ") || "No grade or migration state reported."}</dd>
+      updateView(manageSvc).undoAvailable ? "Undo available" : ""].filter(Boolean).join(" · ") || "Not reported."}</dd>
     <dt>Wiring</dt><dd>Reconciled automatically on start — download client, mappings, indexers.</dd></dl>
     <div class="actions" style="margin-top:16px">
       <button class="btn" disabled=${busy} onClick=${() => act("restart", manageSvc)}>Restart ${manageSvc.title}</button>

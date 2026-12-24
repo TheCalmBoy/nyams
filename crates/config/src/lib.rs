@@ -42,6 +42,6 @@ pub use backup_policy::{
     backup_matrix_for, classify_backup_path,
     BackupClass, ServiceBackupMatrix, BACKUP_EXCLUDE_CONFIG_SUFFIXES, BACKUP_EXCLUDE_DIR_NAMES,
     BACKUP_EXCLUDE_PLUGIN_SUFFIXES,
-    BACKUP_SIZE_WARN_BYTES, MATRIX_NEVER_COMMON, MATRIX_OPT_IN_COMMON, SERVICE_BACKUP_MATRIX,
+    MATRIX_NEVER_COMMON, MATRIX_OPT_IN_COMMON, SERVICE_BACKUP_MATRIX,
 };
 pub use proxy::{cast_proxies, cast_service_proxies, container_host, parse_proxies, parse_service_proxies, resolve_service_proxies, Proxy, NO_PROXY, PROXY_SERVICES};

@@ -171,8 +171,9 @@ pub struct Preflight {
     pub skipped_symlinks: Vec<String>,
     /// Matrix rows that will be stamped into the manifest.
     pub matrix: Vec<MatrixRow>,
-    /// Non-fatal findings (running service with no config in the
-    /// backup, size guard lifted by explicit override, ...).
+    /// Non-fatal findings (e.g. a running service with no config in
+    /// the backup). Size is reported via `total_bytes`, never warned
+    /// about or refused: there is no backup size guard.
     pub warnings: Vec<String>,
 }
 
@@ -209,8 +210,9 @@ fn config_only_excluded(rel: &str, is_dir: bool) -> bool {
         Some("transcode" | "transcoding-temp" | "sidecar-archive" | "cache" | "logs") => {
             return true;
         }
-        // FlareSolverr is stateless; nothing legitimate persists.
-        Some("config") if parts.get(1) == Some(&"flaresolverr") => return true,
+        // FlareSolverr is stateless and watchtower is removed:
+        // neither is ever a backup subject.
+        Some("config") if matches!(parts.get(1), Some(&"flaresolverr" | &"watchtower")) => return true,
         Some("config") => {}
         _ => return false,
     }
@@ -331,36 +333,16 @@ fn matrix_rows<'a>(
     rows
 }
 
-/// Largest `config/<service>` contributor, for size-guard messages.
-fn largest_service<'a>(sized: impl Iterator<Item = (&'a str, u64)>) -> Option<(String, u64)> {
-    let mut groups: BTreeMap<String, u64> = BTreeMap::new();
-    for (path, size) in sized {
-        let mut parts = path.split('/');
-        if let (Some("config"), Some(svc)) = (parts.next(), parts.next()) {
-            *groups.entry(svc.to_string()).or_default() += size;
-        }
-    }
-    groups.into_iter().max_by_key(|(_, bytes)| *bytes)
-}
-
-fn allow_large_backup() -> bool {
-    std::env::var("NYAMS_BACKUP_ALLOW_LARGE").is_ok_and(|v| v.trim() == "1")
-}
-
 /// Fail-closed guards shared by preflight and create, run before
-/// anything is stopped or written:
-/// - config-only backup without `.env` is unrestorable: refuse.
-/// - config-only (no media) backup over the size cap means non-config
-///   leaked into `config/`: refuse, naming the largest service and
-///   the explicit override. Media backups are exempt.
+/// anything is stopped or written: a config-only backup without
+/// `.env` is unrestorable, and a service name that cannot be recorded
+/// in the matrix would make the archive unverifiable. Size is NOT
+/// guarded: however large the collected tree is, the backup proceeds
+/// and its size is merely reported; leak prevention is the
+/// config-only exclusion policy, not a byte threshold.
 ///
 /// Returns warnings for the caller to surface.
-fn guard_collected(
-    opts: &BackupOptions,
-    total_bytes: u64,
-    paths: &[String],
-    largest: Option<(String, u64)>,
-) -> Result<Vec<String>> {
+fn guard_collected(opts: &BackupOptions, paths: &[String]) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     // Matrix rows are label-token lines; a service name outside that
     // charset (space, tab, …) would stamp an unparseable manifest.
@@ -387,29 +369,6 @@ fn guard_collected(
              Refusing before anything is stopped — check the install dir."
                 .into(),
         ));
-    }
-    if opts.config_only && !opts.includes_media {
-        let cap = nyams_config::BACKUP_SIZE_WARN_BYTES;
-        if total_bytes > cap {
-            let who = largest
-                .map(|(svc, bytes)| format!(" Largest contributor: config/{svc} ({bytes} bytes)."))
-                .unwrap_or_default();
-            if allow_large_backup() {
-                warnings.push(format!(
-                    "config-only backup is {total_bytes} bytes, over the {cap}-byte \
-                     size guard; proceeding only because NYAMS_BACKUP_ALLOW_LARGE=1.{who}"
-                ));
-            } else {
-                return Err(Error::Refused(format!(
-                    "config-only backup would be {total_bytes} bytes, over the \
-                     {cap}-byte size guard: something that is not configuration \
-                     (metadata/images/downloads) leaked into config/.{who} \
-                     Nothing was stopped or written. Remove the bloat, or set \
-                     NYAMS_BACKUP_ALLOW_LARGE=1 for this run if the size is real \
-                     (e.g. a genuinely huge database)."
-                )));
-            }
-        }
     }
     // Running service with no config files in the archive: its state
     // would not come back on restore. Stateless/removed exempt.
@@ -673,14 +632,9 @@ pub fn preflight_backup(opts: &BackupOptions) -> Result<Preflight> {
     }
     let paths: Vec<String> = files.iter().map(|(rel, _, _)| rel.clone()).collect();
     let matrix = matrix_rows(paths.iter().map(String::as_str), &opts.running_services);
-    // Fail-closed guards (size, missing .env) before caller stops stack.
-    let sized: Vec<(&str, u64)> = files
-        .iter()
-        .map(|(rel, path, _)| {
-            (rel.as_str(), fs::metadata(path).map(|m| m.len()).unwrap_or(0))
-        })
-        .collect();
-    let warnings = guard_collected(opts, total, &paths, largest_service(sized.into_iter()))?;
+    // Fail-closed guards (missing .env, matrix-unsafe names) before
+    // the caller stops the stack. No size guard: `total` is reported.
+    let warnings = guard_collected(opts, &paths)?;
     // Exact manifest size: refuse oversize before stopping; create re-checks.
     let mut manifest_bytes = format!(
         "format = 2\nnyams_version = {:?}\ncreated_epoch = {}\ninstall_dir = {:?}\n\
@@ -1196,19 +1150,14 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
         let (sha, size) = sha256_file(path)?;
         entries.push(FileEntry { path: rel.clone(), size, sha256: sha, mode: *mode });
     }
-    // Same fail-closed guards as preflight, re-checked on hashed
-    // sizes: a tree that grew past the cap after preflight (or a
-    // caller that skipped preflight) still cannot produce a bloated
-    // or unrestorable config-only archive.
+    // Same fail-closed guards as preflight, re-checked here so a
+    // caller that skipped preflight still cannot produce an
+    // unrestorable config-only archive. Size is only summed for the
+    // manifest report, never refused or warned about.
     let total_bytes: u64 = entries.iter().try_fold(0u64, |acc, e| acc.checked_add(e.size))
         .ok_or_else(|| Error::Refused("backup size overflow".into()))?;
     let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
-    guard_collected(
-        opts,
-        total_bytes,
-        &paths,
-        largest_service(entries.iter().map(|e| (e.path.as_str(), e.size))),
-    )?;
+    guard_collected(opts, &paths)?;
     let matrix = matrix_rows(paths.iter().map(String::as_str), &opts.running_services);
     let manifest = Manifest { format: 2, nyams_version: opts.nyams_version.clone(),
         created_epoch: opts.epoch, install_dir: opts.install_dir.to_string_lossy().into(),
@@ -1865,14 +1814,6 @@ pub fn restore_dry_run(path: &Path) -> Result<DryRun> {
             warnings.push(
                 "manifest does not claim config-only; metadata/images may be inside".into());
         }
-        if m.config_only && !m.includes_media
-            && m.total_bytes > nyams_config::BACKUP_SIZE_WARN_BYTES
-        {
-            warnings.push(format!(
-                "config-only backup is {} bytes, over the {}-byte size guard \
-                 (created with NYAMS_BACKUP_ALLOW_LARGE=1, or before the guard)",
-                m.total_bytes, nyams_config::BACKUP_SIZE_WARN_BYTES));
-        }
         if m.includes_media {
             warnings.push(
                 "backup includes the media tree; restore replaces media too".into());
@@ -2309,6 +2250,160 @@ mod tests {
     }
 
     #[test]
+    fn realistic_catalog_trees_backup_exactly_the_config() {
+        // End-to-end leak test replacing the size guard: build a
+        // realistic config tree for every catalog service (plus
+        // gluetun/watchtower), back it up, and require the manifest
+        // to contain EXACTLY the config/DB/secret files — any bloat
+        // leak or dropped config fails by name. Walk pruning (whole
+        // excluded dirs) is exercised, not just file classification.
+        let root = std::env::temp_dir()
+            .join(format!("nyams-bk-trees-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let dest = root.join("backups");
+        fs::create_dir_all(&dest).unwrap();
+        // (service, kept, dropped), paths relative to config/<svc>/.
+        let trees: &[(&str, &[&str], &[&str])] = &[
+            ("jellyfin",
+             &["config/system.xml", "data/library.db", "data/jellyfin.db-wal",
+               "data/playlists/favs/playlist.xml",
+               "data/plugins/configurations/Jellyfin.Plugin.Tmdb.xml",
+               "data/plugins/Moonbase_1.0.0.0/meta.json"],
+             &["metadata/library/poster.jpg", "data/trickplay/x.bif", "cache/x.jpg",
+               "log/log_20261224.log", "transcodes/x.ts", "poster.svg",
+               "data/plugins/Moonbase_1.0.0.0/Moonbase.dll",
+               "data/plugins/Moonbase_1.0.0.0/frontend/index.html",
+               "data/plugins/Moonbase_1.0.0.0/frontend/assets/app.js",
+               "data/plugins/Moonbase_1.0.0.0/frontend/assets/app.js.gz"]),
+            ("ferrofin",
+             &["config/system.xml", "data/library.db"],
+             &["metadata/poster.jpg", "data/trickplay/x.bif",
+               "data/plugins/Foo/frontend/index.html", "log/ferrofin.log"]),
+            ("emby",
+             &["config/system.xml", "data/library.db", "plugins/configurations/Foo.xml"],
+             &["metadata/poster.jpg", "logs/embyserver.txt", "transcoding-temp/x.ts",
+               "plugins/Foo/Foo.dll", "plugins/Foo/web/plugin.js"]),
+            ("plex",
+             &["Library/Application Support/Plex Media Server/Preferences.xml",
+               "Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db",
+               "Library/Application Support/Plex Media Server/Plug-in Support/Preferences/foo.xml"],
+             &["Library/Application Support/Plex Media Server/Metadata/Movies/poster.jpg",
+               "Library/Application Support/Plex Media Server/Media/localhost/abc.bundle/Contents/thumb.jpg",
+               "Library/Application Support/Plex Media Server/Cache/PhotoTranscoder/x.jpg",
+               "Library/Application Support/Plex Media Server/Logs/Plex Media Server.log",
+               "Library/Application Support/Plex Media Server/Plug-ins/Foo.bundle/Contents/Code/__init__.py"]),
+            ("silo",
+             &["config.yaml", "settings.json", "secrets/api-key"],
+             &["postgres/base/16384/2619", "postgres/PG_VERSION", "redis/dump.rdb",
+               "redis/appendonlydir/appendonly.aof.1.incr.aof",
+               "meilisearch/data.ms/index", "data.ms/index", "dump.rdb",
+               "cache/x", "logs/silo.log", "metadata/poster.jpg", "trickplay/x.bif"]),
+            ("sonarr",
+             &["config.xml", "sonarr.db", "sonarr.db-wal"],
+             &["MediaCover/1/poster.jpg", "MediaCover/1/fanart.jpg", "logs/sonarr.txt",
+               "logs.db", "Backups/sonarr_backup.zip", "movie.mkv"]),
+            ("radarr",
+             &["config.xml", "radarr.db"],
+             &["MediaCover/1/poster.jpg", "logs/radarr.txt", "logs.db", "Backups/x.zip"]),
+            ("lidarr",
+             &["config.xml", "lidarr.db"],
+             &["MediaCover/1/poster.jpg", "logs/lidarr.txt", "logs.db", "song.flac"]),
+            ("prowlarr",
+             &["config.xml", "prowlarr.db"],
+             &["logs/prowlarr.txt", "logs.db", "cache/x", "Backups/x.zip"]),
+            ("bazarr",
+             &["config/config.yaml", "db/bazarr.db"],
+             &["cache/x", "log/bazarr.log", "restore/bazarr_backup.zip",
+               "subtitles/ep.srt"]),
+            ("seerr",
+             &["settings.json", "db/db.sqlite3"],
+             &["logs/seerr.log", "cache/x", "images/poster.jpg"]),
+            ("qbittorrent",
+             &["qBittorrent/qBittorrent.conf",
+               "qBittorrent/data/BT_backup/abc.fastresume",
+               "qBittorrent/data/BT_backup/abc.torrent"],
+             &["qBittorrent/data/logs/qbittorrent.log",
+               "qBittorrent/data/GeoDB/dbip-country-lite.mmdb",
+               "qBittorrent/data/incomplete/movie.mkv"]),
+            ("sabnzbd",
+             &["sabnzbd.ini", "admin/history1.db", "admin/queue1.sab"],
+             &["downloads/complete/readme.txt", "downloads/incomplete/x.part",
+               "logs/sabnzbd.log", "cache/x"]),
+            ("flaresolverr", &[], &["config.json", "cache/x", "anything.db"]),
+            ("holyarrs",
+             &["secrets/api-key", "secrets/tmdb-token", "settings.json", "holyarrs.db"],
+             &["MediaCover/1/poster.jpg", "metadata/poster.jpg", "trickplay/x.bif",
+               "logs/holyarrs.log", "plugins/Foo/frontend/assets/app.js"]),
+            ("unarr",
+             &["secrets/api-key", "settings.json", "unarr.db"],
+             &["MediaCover/1/poster.jpg", "metadata/poster.jpg", "cache/x",
+               "logs/unarr.log"]),
+            ("scryer",
+             &["secrets/admin-password", "settings.json", "scryer.db"],
+             &["MediaCover/1/poster.jpg", "images/poster.png", "trickplay/x.bif",
+               "logs/scryer.log"]),
+            ("recyclarr",
+             &["recyclarr.yml", "includes/quality.yml"],
+             &["resources/sonarr/quality.json", "logs/recyclarr.log", "cache/x"]),
+            ("unpackerr",
+             &["unpackerr.conf"],
+             &["logs/unpackerr.log", "cache/x"]),
+            ("gluetun",
+             &["wireguard/wg0.conf"],
+             &["servers.json", "forwarded_port", "servers/nordvpn.json"]),
+            ("watchtower", &[], &["config.json", "cache/x", "anything.db"]),
+        ];
+        let mut expected: std::collections::BTreeSet<String> =
+            [".env".to_string()].into_iter().collect();
+        let write = |rel: &str| {
+            let path = install.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x".repeat(2048)).unwrap();
+        };
+        write(".env");
+        // Install-root scratch never enters a config-only backup.
+        write("transcode/session/chunk.ts");
+        write("cache/thumb.jpg");
+        for (svc, keep, drop) in trees {
+            for rel in *keep {
+                let path = format!("config/{svc}/{rel}");
+                write(&path);
+                expected.insert(path);
+            }
+            for rel in *drop {
+                write(&format!("config/{svc}/{rel}"));
+            }
+        }
+        let mut o = opts(&install, &dest);
+        o.running_services = trees.iter()
+            .filter(|(svc, _, _)| !matches!(*svc, "gluetun" | "watchtower"))
+            .map(|(svc, _, _)| svc.to_string()).collect();
+        let pre = preflight_backup(&o).unwrap();
+        assert_eq!(pre.file_count, expected.len(), "{:?}", pre.warnings);
+        assert!(pre.warnings.is_empty(), "{:?}", pre.warnings);
+        let created = create_backup(&o).unwrap();
+        let got: std::collections::BTreeSet<String> =
+            created.manifest.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(got, expected,
+            "leaked: {:?}; dropped: {:?}",
+            got.difference(&expected).collect::<Vec<_>>(),
+            expected.difference(&got).collect::<Vec<_>>());
+        // Matrix names every service with state; stateless/removed
+        // services contribute no files.
+        let services: Vec<&str> =
+            created.manifest.matrix.iter().map(|r| r.service.as_str()).collect();
+        for svc in ["nyams", "jellyfin", "silo", "sonarr", "qbittorrent",
+                    "sabnzbd", "holyarrs", "flaresolverr"] {
+            assert!(services.contains(&svc), "{svc} missing from {services:?}");
+        }
+        assert!(!services.contains(&"watchtower"), "{services:?}");
+        let dry = restore_dry_run(&created.archive).unwrap();
+        assert!(dry.is_safe() && dry.warnings.is_empty(), "{dry:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn matrix_stamped_and_config_only_strict() {
         let (root, install, dest) = seed_install("stamp");
         let pre = preflight_backup(&opts(&install, &dest)).unwrap();
@@ -2342,28 +2437,38 @@ mod tests {
     }
 
     #[test]
-    fn size_guard_and_missing_env_fail_closed() {
+    fn missing_env_refused_but_oversized_backup_proceeds() {
         let (root, install, dest) = seed_install("guard");
         // Missing .env: unrestorable config-only backup refused.
         fs::remove_file(install.join(".env")).unwrap();
         let err = preflight_backup(&opts(&install, &dest)).unwrap_err();
         assert!(err.to_string().contains(".env"), "{err}");
         assert!(create_backup(&opts(&install, &dest)).is_err());
-        fs::write(install.join(".env"), "SECRET=x\n").unwrap();
-        // Oversize config tree: sparse file past the cap, refused at
-        // preflight naming the service + override. (Sparse: no real
-        // 512MiB write; guard reads metadata size.)
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        fs::write(install.join(".env"), "SECRET=<redacted>\n").unwrap();
+        // No size guard: a config tree past the old 512 MiB cap (sparse
+        // DB, e.g. a genuinely huge library database) preflights and
+        // backs up with no refusal and no size warning; the size is
+        // simply reported in preflight/manifest.
         let big = install.join("config/sonarr/huge.db");
         let f = File::create(&big).unwrap();
-        f.set_len(nyams_config::BACKUP_SIZE_WARN_BYTES + 1).unwrap();
+        f.set_len(513 * 1024 * 1024).unwrap();
         drop(f);
-        let err = preflight_backup(&opts(&install, &dest)).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("size guard") && msg.contains("sonarr")
-            && msg.contains("NYAMS_BACKUP_ALLOW_LARGE"), "{msg}");
-        assert!(create_backup(&opts(&install, &dest)).is_err());
-        // Nothing published, no markers left behind.
-        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        let pre = preflight_backup(&opts(&install, &dest)).unwrap();
+        assert!(pre.total_bytes > 512 * 1024 * 1024, "{}", pre.total_bytes);
+        assert!(!pre.warnings.iter().any(|w| w.to_ascii_lowercase().contains("size")),
+            "{:?}", pre.warnings);
+        // Create itself also proceeds. Release-only: hashing+gzip of
+        // 513 MiB in a debug build takes ~35 s, and preflight above
+        // (where the CLI used to refuse) plus the shared
+        // `guard_collected` already pin the no-guard behaviour.
+        #[cfg(not(debug_assertions))]
+        {
+            let created = create_backup(&opts(&install, &dest)).unwrap();
+            assert_eq!(created.manifest.total_bytes, pre.total_bytes);
+            assert!(created.manifest.files.iter()
+                .any(|f| f.path == "config/sonarr/huge.db" && f.size > 512 * 1024 * 1024));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
