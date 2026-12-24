@@ -43,7 +43,7 @@ pub(super) fn reconcile_primary_arr(app:&App,desired:&DesiredState,t:&Arc<dyn Tr
 }
 
 fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->String{
-    let port=app.cfg.holyarrs_port.unwrap_or(6262);
+    let port=app.cfg.holyarrs_host_port();
     let base=format!("http://127.0.0.1:{port}/api/v1");
     let key=&app.cfg.holyarrs_api_key;
     if key.trim().is_empty(){return "HolyArrs: wiring failed: HOLYARRS_API_KEY not set".into();}
@@ -158,7 +158,7 @@ fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Str
 }
 
 fn reconcile_scryer(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->String{
-    let port=app.cfg.scryer_port.unwrap_or(8082);
+    let port=app.cfg.scryer_host_port();
     let url=format!("http://127.0.0.1:{port}/graphql");
     let gql=|query:&str,vars:Value,token:&str|->Result<Value,String>{
         let body=json!({"query":query,"variables":vars});

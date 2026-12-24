@@ -2698,3 +2698,35 @@ fn bazarr_disabled_by_set_keeps_config_untouched() {
     assert_eq!(api.probes(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scryer_wiring_uses_resolved_host_port() {
+    // Regression: wiring posted GraphQL to 127.0.0.1:8082 while
+    // compose publishes canonical 8181 (or persisted SCRYER_PORT).
+    for persisted in [None, Some(9999)] {
+        let (mut app, _dir) = adopt_app("scryer-port");
+        app.cfg.primary_arr_stack = "scryer".into();
+        app.cfg.scryer_enabled = true;
+        app.cfg.scryer_port = persisted;
+        app.cfg.scryer_admin_password = "admin-pass".into();
+        app.cfg.scryer_api_key = String::new();
+        let desired = DesiredState {
+            tv_root: "/data/Series".into(),
+            movies_root: "/data/Movies".into(),
+            music_root: "/data/Music".into(),
+            torrent_save_root: "/data/downloads".into(),
+            categories: Default::default(),
+            services: vec!["scryer".into()],
+            lan_exposed: Vec::new(),
+            media_servers: Vec::new(),
+            primary_media_server: None,
+            media_server_ports: Default::default(),
+        };
+        let mock = Arc::new(MockTransport::new("admin", "admin-pass"));
+        let t: Arc<dyn Transport> = mock.clone();
+        let _ = super::primary_arr::reconcile_primary_arr(&app, &desired, &t);
+        let want = format!("http://127.0.0.1:{}/graphql", persisted.unwrap_or(8181));
+        assert!(mock.requested(&want), "persisted={persisted:?} want {want}");
+        assert!(!mock.requested("127.0.0.1:8082"), "stale 8082 must never be wired");
+    }
+}

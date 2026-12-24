@@ -214,30 +214,9 @@ fn config_only_excluded(rel: &str, is_dir: bool) -> bool {
         Some("config") => {}
         _ => return false,
     }
-    // Directory components: every component of a dir, all but the
-    // last of a file. The service name itself (parts[1]) is never a
-    // policy word, so start after it when present.
-    // Service-scoped bloat dirs (generic names, only bloat there).
-    if let (Some(svc), Some(dir)) = (parts.get(1), parts.get(2)) {
-        let scoped = matches!(
-            (*svc, dir.to_ascii_lowercase().as_str()),
-            ("recyclarr", "resources")
-                | ("bazarr", "restore")
-                | ("gluetun", "servers")
-                | ("sabnzbd", "downloads")
-        );
-        if scoped {
-            return true;
-        }
-    }
-    let dir_parts = if is_dir { &parts[..] } else { &parts[..parts.len() - 1] };
-    if dir_parts.iter().skip(2).any(|part| nyams_config::backup_excluded_dir(part)) {
-        return true;
-    }
-    !is_dir
-        && parts
-            .last()
-            .is_some_and(|name| nyams_config::backup_excluded_config_file(name))
+    // Single policy enforcement point (excluded dirs/files, scoped
+    // bloat, Silo DB data dirs, plugin binaries/frontend).
+    nyams_config::backup_excluded_config_path(rel, is_dir)
 }
 
 /// Never-backed-up labels shared by services with a config dir; each
@@ -246,7 +225,7 @@ fn config_only_excluded(rel: &str, is_dir: bool) -> bool {
 /// here; the config crate does not yet re-export it).
 const MATRIX_NEVER_COMMON: &[&str] = &[
     "metadata", "images", "trickplay", "cache", "logs", "transcode",
-    "own-backups", "plugin-binaries", "subtitle-sidecars",
+    "own-backups", "plugin-binaries", "plugin-frontend", "subtitle-sidecars",
 ];
 const MATRIX_OPT_IN_MEDIA: &[&str] = &["media-tree(--media)"];
 
@@ -267,10 +246,14 @@ fn matrix_row(service: &str) -> MatrixRow {
             MATRIX_OPT_IN_MEDIA,
             MATRIX_NEVER_COMMON,
         ),
+        // Embedded Postgres/Redis/Meilisearch data dirs never; only
+        // the config files beside them are backed up.
         "silo" => (
-            &["database", "settings", "users", "secrets"],
+            &["settings", "config-files", "secrets"],
             MATRIX_OPT_IN_MEDIA,
-            MATRIX_NEVER_COMMON,
+            &["metadata", "images", "trickplay", "cache", "logs", "transcode",
+              "own-backups", "plugin-binaries", "plugin-frontend", "subtitle-sidecars",
+              "postgres-data", "redis-data", "meilisearch-data"],
         ),
         "sonarr" | "radarr" | "lidarr" | "prowlarr" | "holyarrs" | "unarr" | "scryer" => (
             &["database", "config.xml", "settings", "secrets"],
@@ -2275,6 +2258,54 @@ mod tests {
             config_only: true,
             media_root: None,
         }
+    }
+
+    #[test]
+    fn moonbase_frontend_and_silo_postgres_never_enter_backup() {
+        // Regression for the real 0.3.5 backup: 701 MiB uncompressed,
+        // jellyfin 193 MiB (Moonbase plugin frontend; only .dll was
+        // excluded) + silo 141 MiB (embedded Postgres data tree).
+        let (root, install, dest) = seed_install("leaks");
+        let junk = [
+            "config/jellyfin/data/plugins/Moonbase_1.0.0.0/Moonbase.dll",
+            "config/jellyfin/data/plugins/Moonbase_1.0.0.0/helper.exe",
+            "config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/index.html",
+            "config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/app.js",
+            "config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/app.css",
+            "config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/font.woff2",
+            "config/plex/Plug-ins/Foo.bundle/Contents/Code/__init__.py",
+            "config/silo/postgres/base/16384/2619",
+            "config/silo/postgres/PG_VERSION",
+            "config/silo/redis/dump.rdb",
+            "config/silo/meilisearch/data.ms/index",
+        ];
+        let keep = [
+            "config/jellyfin/data/plugins/configurations/Moonbase.xml",
+            "config/jellyfin/data/library.db",
+            "config/plex/Plug-in Support/Preferences/foo.xml",
+            "config/silo/config.yaml",
+            "config/silo/settings.json",
+            "config/lidarr/lidarr.db",
+        ];
+        for rel in junk.iter().chain(keep.iter()) {
+            let path = install.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x".repeat(4096)).unwrap();
+        }
+        let created = create_backup(&opts(&install, &dest)).unwrap();
+        for rel in junk {
+            assert!(!created.manifest.files.iter().any(|f| f.path == rel),
+                "leaked into backup: {rel}");
+        }
+        for rel in keep {
+            assert!(created.manifest.files.iter().any(|f| f.path == rel),
+                "config dropped from backup: {rel}");
+        }
+        // Silo matrix row must not claim database/users are included.
+        let silo = matrix_row("silo");
+        assert!(!silo.included.contains(&"database".to_string()));
+        assert!(silo.never.contains(&"postgres-data".to_string()));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -289,7 +289,7 @@ fn catalog(
           configured: plain(c.flaresolverr_mode, &c.flaresolverr_external_url), core: true,
           primary: false, lan: lan_of("flaresolverr"), dormant: false });
     push(Svc { name: "holyarrs".into(), label: "HolyArrs", description: "All-in-one Arr replacement (~150 MB RAM)",
-          port: Some(c.holyarrs_port.unwrap_or(6262)), enabled: enabled_of("holyarrs", c.holyarrs_enabled), mode: Mode::Local,
+          port: Some(c.holyarrs_host_port()), enabled: enabled_of("holyarrs", c.holyarrs_enabled), mode: Mode::Local,
           external_url: String::new(), configured, core: false,
           primary: c.primary_arr_stack == "holyarrs", lan: lan_of("holyarrs"), dormant: false });
     push(Svc { name: "unarr".into(), label: "Unarr", description: "Light Arr clones, keep Bazarr/Seerr (~110 MB RAM)",
@@ -297,7 +297,7 @@ fn catalog(
           external_url: String::new(), configured, core: false,
           primary: c.primary_arr_stack == "unarr", lan: lan_of("unarr"), dormant: false });
     push(Svc { name: "scryer".into(), label: "Scryer", description: "Anime-first Arr alternative, music stays Lidarr (~200 MB RAM)",
-          port: Some(c.scryer_port.unwrap_or(8181)), enabled: enabled_of("scryer", c.scryer_enabled), mode: Mode::Local,
+          port: Some(c.scryer_host_port()), enabled: enabled_of("scryer", c.scryer_enabled), mode: Mode::Local,
           external_url: String::new(), configured, core: false,
           primary: c.primary_arr_stack == "scryer", lan: lan_of("scryer"), dormant: false });
     push(Svc { name: "unpackerr".into(), label: "Unpackerr", description: "Extracts completed downloads for Sonarr/Radarr",

@@ -23,9 +23,11 @@ pub use manifest::{
 pub use registry::{
     allocate_media_ports, lan_opt_in_services, media_server_spec, parse_connections,
     parse_lan_services, providers_for, render_connections, resolve_connections, role_provider,
-    service_roles, service_spec, ConnectionChoice, ConnectionOverride, ConnectionSource,
+    resolved_host_port, service_roles, service_spec, ConnectionChoice, ConnectionOverride,
+    ConnectionSource,
     Dependency, MediaServer, MediaServerSpec, Role, RoleProvider, ServiceSpec,
-    CATALOG_SERVICES, MEDIA_PORT_CLUSTER_BASE, MEDIA_SERVER_REGISTRY, ROLE_PROVIDERS,
+    CATALOG_SERVICES, HOLYARRS_CANONICAL_HOST_PORT, MEDIA_PORT_CLUSTER_BASE,
+    MEDIA_SERVER_REGISTRY, ROLE_PROVIDERS, SCRYER_CANONICAL_HOST_PORT,
     SERVICE_REGISTRY,
 };
 pub use qbittorrent::{
@@ -36,8 +38,10 @@ pub use qbittorrent::{
 };
 
 pub use backup_policy::{
-    backup_excluded_config_file, backup_excluded_dir, backup_matrix_for, classify_backup_path,
+    backup_excluded_config_file, backup_excluded_config_path, backup_excluded_dir,
+    backup_matrix_for, classify_backup_path,
     BackupClass, ServiceBackupMatrix, BACKUP_EXCLUDE_CONFIG_SUFFIXES, BACKUP_EXCLUDE_DIR_NAMES,
+    BACKUP_EXCLUDE_PLUGIN_SUFFIXES,
     BACKUP_SIZE_WARN_BYTES, MATRIX_NEVER_COMMON, MATRIX_OPT_IN_COMMON, SERVICE_BACKUP_MATRIX,
 };
 pub use proxy::{cast_proxies, cast_service_proxies, container_host, parse_proxies, parse_service_proxies, resolve_service_proxies, Proxy, NO_PROXY, PROXY_SERVICES};

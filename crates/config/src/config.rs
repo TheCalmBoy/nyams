@@ -998,6 +998,21 @@ impl Config {
         }
     }
 
+    /// Resolved HolyArrs host port: persisted `HOLYARRS_PORT` when
+    /// set, else canonical. The one resolution compose, verifier,
+    /// doctor, dashboard and wiring share.
+    pub fn holyarrs_host_port(&self) -> u16 {
+        crate::resolved_host_port("holyarrs", self.holyarrs_port)
+            .unwrap_or(crate::HOLYARRS_CANONICAL_HOST_PORT)
+    }
+
+    /// Resolved Scryer host port: persisted `SCRYER_PORT` when set,
+    /// else canonical 8181 (container listens on 8080).
+    pub fn scryer_host_port(&self) -> u16 {
+        crate::resolved_host_port("scryer", self.scryer_port)
+            .unwrap_or(crate::SCRYER_CANONICAL_HOST_PORT)
+    }
+
     fn set_explicit_media_port(&mut self, server: MediaServer, port: Option<u16>) {
         match server {
             MediaServer::Jellyfin => self.jellyfin_port = port,
@@ -1033,6 +1048,15 @@ impl Config {
         }
         if local(self.qbittorrent_enabled, self.qbittorrent_mode) {
             reserved.insert(6881); // torrent peer port, tcp+udp
+        }
+        // Alt-Arr stacks publish their resolved (persisted or
+        // canonical) host port; the media allocator must not hand
+        // it to a clustered media server.
+        if self.holyarrs_enabled {
+            reserved.insert(self.holyarrs_host_port());
+        }
+        if self.scryer_enabled {
+            reserved.insert(self.scryer_host_port());
         }
         let enabled = self.effective_enabled_media_servers();
         for server in MediaServer::ALL {

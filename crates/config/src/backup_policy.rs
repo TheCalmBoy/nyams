@@ -35,7 +35,9 @@ pub const BACKUP_EXCLUDE_DIR_NAMES: &[&str] = &[
     "updates",
     "codecs",
     "drivers",
-    // Silo cache/search indexes; its Postgres DB beside them is kept.
+    // Silo cache/search indexes. Its Postgres/Redis/Meilisearch data
+    // dirs are excluded service-scoped in `backup_excluded_config_path`
+    // (a `postgres/` dir under another service may be its real DB).
     "redis",
     "meilisearch",
     // Scratch / transient state.
@@ -70,7 +72,40 @@ pub const BACKUP_EXCLUDE_DIR_NAMES: &[&str] = &[
 /// secrets never carry these suffixes.
 pub const BACKUP_EXCLUDE_CONFIG_SUFFIXES: &[&str] = &[
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".bif",
-    ".log", ".dll", ".bundle", ".nfo", ".mmdb", ".pyc", ".cwasm", ".log.gz", ".restore", ".pid", ".srt", ".ass", ".ssa", ".vtt",
+    ".avif", ".log", ".dll", ".exe", ".so", ".dylib", ".pdb", ".bundle", ".nfo", ".mmdb",
+    ".pyc", ".wasm", ".cwasm", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    // Redis persistence snapshots (Silo's embedded Redis): cache state,
+    // regenerable, never configuration.
+    ".rdb", ".aof",
+    ".log.gz", ".restore", ".pid", ".srt", ".ass", ".ssa", ".vtt",
+];
+
+/// Frontend/code asset suffixes excluded only under a `plugins/` (or
+/// Plex `Plug-ins/`) directory: a plugin's shipped web UI (Moonbase's
+/// frontend was ~193 MiB of a real 0.3.5 backup) is re-downloaded with
+/// the plugin, while plugin *configuration* (`configurations/*.xml`,
+/// `*.json`, `*.db` beside them) is kept. Scoped to plugins because
+/// the same suffixes elsewhere could be a custom service's own files.
+pub const BACKUP_EXCLUDE_PLUGIN_SUFFIXES: &[&str] = &[
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".css", ".scss", ".less",
+    ".html", ".htm", ".svg", ".map", ".webmanifest",
+];
+
+/// Directory names that hold a plugin's shipped frontend bundle when
+/// they appear under `plugins/`; excluded whole (extensionless assets
+/// inside would slip past the suffix list).
+const BACKUP_EXCLUDE_PLUGIN_ASSET_DIRS: &[&str] =
+    &["wwwroot", "webroot", "frontend", "dist", "assets", "static"];
+
+/// Silo's embedded database/search data directories, excluded whole
+/// under `config/silo/` at any depth: the all-in-one image keeps
+/// Postgres/Redis/Meilisearch data beside its config files in the
+/// single `/config` volume, and the Postgres tree alone was
+/// 141 MiB / 3511 files of a real backup. Silo config files outside
+/// these dirs are kept. Scoped to silo: another service's `postgres/`
+/// may be a database config-only backups deliberately keep.
+const SILO_EXCLUDED_DATA_DIRS: &[&str] = &[
+    "postgres", "postgresql", "pgdata", "redis", "meilisearch", "meili", "valkey",
 ];
 
 /// True when a directory with this name is excluded from config-only
@@ -97,6 +132,102 @@ pub fn backup_excluded_config_file(name: &str) -> bool {
         )
         || lower.contains(".db.pre-")
         || lower.contains(".db-20")
+        // Versioned native libraries (`libfoo.so.1.2`) shipped by plugins.
+        || lower.contains(".so.")
+}
+
+/// Path-aware config-only exclusion for one install-relative path
+/// (`config/<service>/...`); `is_dir` says whether the last component
+/// is a directory. This is the single enforcement point shared by
+/// backup creation, classification, pre-update snapshots and doctor:
+/// excluded dir names at any depth, service-scoped bloat dirs, Silo's
+/// embedded DB/search data dirs, plugin binaries/frontend assets
+/// (keeping plugin configurations), Plex `.bundle` plugin packages,
+/// and excluded file suffixes. Paths outside `config/` are not this
+/// function's business and return `false`.
+pub fn backup_excluded_config_path(rel: &str, is_dir: bool) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.first().copied() != Some("config") {
+        return false;
+    }
+    // FlareSolverr is stateless; nothing legitimate persists.
+    if parts.get(1) == Some(&"flaresolverr") {
+        return true;
+    }
+    // Directory components: every component of a dir, all but the last
+    // of a file. `config` and the service name are never policy words.
+    let dir_parts: &[&str] = if is_dir {
+        &parts[..]
+    } else {
+        &parts[..parts.len().saturating_sub(1)]
+    };
+    let sub_dirs: &[&str] = if dir_parts.len() > 2 { &dir_parts[2..] } else { &[] };
+    // Service-scoped bloat dirs (generic names, only bloat there).
+    if let (Some(svc), Some(dir)) = (parts.get(1), parts.get(2)) {
+        let scoped = matches!(
+            (*svc, dir.to_ascii_lowercase().as_str()),
+            ("recyclarr", "resources")
+                | ("bazarr", "restore")
+                | ("gluetun", "servers")
+                | ("sabnzbd", "downloads")
+        );
+        if scoped {
+            return true;
+        }
+    }
+    // Silo embedded Postgres/Redis/Meilisearch data, at any depth.
+    if parts.get(1) == Some(&"silo")
+        && sub_dirs
+            .iter()
+            .any(|p| SILO_EXCLUDED_DATA_DIRS.contains(&p.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    if sub_dirs.iter().any(|p| backup_excluded_dir(p)) {
+        return true;
+    }
+    // Plex plugin packages are directories (`Plug-ins/Foo.bundle/...`):
+    // code/resources inside are re-downloadable, unlike the plugin
+    // data/preferences under `Plug-in Support/`, which are kept.
+    if sub_dirs
+        .iter()
+        .any(|p| p.to_ascii_lowercase().ends_with(".bundle"))
+    {
+        return true;
+    }
+    // Plugin scope: first `plugins`/`plug-ins` component, unless what
+    // follows is the configurations subtree (plugin config, kept).
+    let plugin_at = sub_dirs.iter().position(|p| {
+        matches!(p.to_ascii_lowercase().as_str(), "plugins" | "plug-ins" | "plugin")
+    });
+    let in_plugin_assets = match plugin_at {
+        Some(i) => !matches!(
+            sub_dirs.get(i + 1).map(|p| p.to_ascii_lowercase()).as_deref(),
+            Some("configurations" | "configuration" | "config")
+        ),
+        None => false,
+    };
+    if in_plugin_assets {
+        let i = plugin_at.unwrap();
+        if sub_dirs[i + 1..]
+            .iter()
+            .any(|p| BACKUP_EXCLUDE_PLUGIN_ASSET_DIRS.contains(&p.to_ascii_lowercase().as_str()))
+        {
+            return true;
+        }
+        if !is_dir {
+            if let Some(name) = parts.last() {
+                let lower = name.to_ascii_lowercase();
+                if BACKUP_EXCLUDE_PLUGIN_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+                    return true;
+                }
+            }
+        }
+    }
+    !is_dir
+        && parts
+            .last()
+            .is_some_and(|name| backup_excluded_config_file(name))
 }
 
 /// Latest-archive size above which doctor warns the backup is not
@@ -160,7 +291,7 @@ pub struct ServiceBackupMatrix {
 #[allow(dead_code)]
 pub const MATRIX_NEVER_COMMON: &[&str] = &[
     "metadata", "images", "trickplay", "cache", "logs", "transcode",
-    "own-backups", "plugin-binaries", "subtitle-sidecars",
+    "own-backups", "plugin-binaries", "plugin-frontend", "subtitle-sidecars",
 ];
 
 /// Opt-in area shared by every service: the media tree itself, only
@@ -187,7 +318,10 @@ pub const SERVICE_BACKUP_MATRIX: &[ServiceBackupMatrix] = &[
     ServiceBackupMatrix { service: "ferrofin", included: MATRIX_INCLUDED_MEDIA_SERVER, opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
     ServiceBackupMatrix { service: "emby", included: MATRIX_INCLUDED_MEDIA_SERVER, opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
     ServiceBackupMatrix { service: "plex", included: &["database", "settings", "users", "playlists", "secrets"], opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
-    ServiceBackupMatrix { service: "silo", included: &["database", "settings", "users", "secrets"], opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
+    // Silo's embedded Postgres/Redis/Meilisearch data dirs are never
+    // backed up (config files beside them are); its users/library
+    // live in that Postgres tree, so they are not "included" either.
+    ServiceBackupMatrix { service: "silo", included: &["settings", "config-files", "secrets"], opt_in: MATRIX_OPT_IN_COMMON, never: &["metadata", "images", "trickplay", "cache", "logs", "transcode", "own-backups", "plugin-binaries", "plugin-frontend", "subtitle-sidecars", "postgres-data", "redis-data", "meilisearch-data"] },
     ServiceBackupMatrix { service: "sonarr", included: MATRIX_INCLUDED_ARR, opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
     ServiceBackupMatrix { service: "radarr", included: MATRIX_INCLUDED_ARR, opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
     ServiceBackupMatrix { service: "lidarr", included: MATRIX_INCLUDED_ARR, opt_in: MATRIX_OPT_IN_COMMON, never: MATRIX_NEVER_COMMON },
@@ -238,24 +372,7 @@ pub fn classify_backup_path(rel: &str) -> BackupClass {
         Some("config") => {}
         _ => return BackupClass::Included,
     }
-    if let (Some(svc), Some(dir)) = (parts.get(1), parts.get(2)) {
-        let scoped = matches!(
-            (*svc, dir.to_ascii_lowercase().as_str()),
-            ("recyclarr", "resources")
-                | ("bazarr", "restore")
-                | ("gluetun", "servers")
-                | ("sabnzbd", "downloads")
-        );
-        if scoped {
-            return BackupClass::Never;
-        }
-    }
-    // Directory components below `config/<service>/` (all but the file).
-    let dir_parts = if parts.len() > 3 { &parts[2..parts.len() - 1] } else { &[] };
-    if dir_parts.iter().any(|p| backup_excluded_dir(p)) {
-        return BackupClass::Never;
-    }
-    if parts.last().is_some_and(|name| backup_excluded_config_file(name)) {
+    if backup_excluded_config_path(rel, false) {
         return BackupClass::Never;
     }
     BackupClass::Included
@@ -340,6 +457,77 @@ mod tests {
         ] {
             assert_eq!(classify_backup_path(path), want, "{path}");
         }
+    }
+
+    #[test]
+    fn plugin_frontend_and_silo_data_never_but_configs_kept() {
+        use BackupClass::*;
+        for (path, want) in [
+            // Moonbase-style Jellyfin plugin: binaries + shipped frontend.
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/Moonbase.dll", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/helper.exe", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/libnative.so", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/libnative.so.1.2", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/index.html", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/app.js", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/app.css", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/logo.svg", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend/assets/font.woff2", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/wwwroot/chunk.wasm", Never),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/dist/extensionless-asset", Never),
+            // Plugin configuration/data beside the binaries is kept.
+            ("config/jellyfin/data/plugins/configurations/Moonbase.xml", Included),
+            ("config/jellyfin/data/plugins/configurations/Moonbase.json", Included),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/meta.json", Included),
+            ("config/jellyfin/data/plugins/Moonbase_1.0.0.0/plugin-data.db", Included),
+            // Emby/Ferrofin/Servarr share the plugins/ layout.
+            ("config/emby/plugins/Foo/web/plugin.js", Never),
+            ("config/emby/plugins/configurations/Foo.xml", Included),
+            ("config/ferrofin/data/plugins/Foo/Foo.dll", Never),
+            ("config/sonarr/plugins/Foo/ui/index.html", Never),
+            // Plex .bundle packages are dirs; Plug-in Support is data.
+            ("config/plex/Plug-ins/Foo.bundle/Contents/Code/__init__.py", Never),
+            ("config/plex/Plug-ins/Foo.bundle/Contents/Resources/icon.png", Never),
+            ("config/plex/Plug-in Support/Preferences/com.plexapp.agents.foo.xml", Included),
+            ("config/plex/Plug-in Support/Data/com.plexapp.plugins.foo/data.db", Included),
+            // Frontend suffixes outside plugins are not policed.
+            ("config/customsvc/www/index.html", Included),
+            ("config/customsvc/app.js", Included),
+            // Silo embedded DB/search data dirs, any depth; config kept.
+            ("config/silo/postgres/base/16384/2619", Never),
+            ("config/silo/postgres/PG_VERSION", Never),
+            ("config/silo/data/postgresql/main/global/pg_control", Never),
+            ("config/silo/pgdata/postmaster.pid", Never),
+            ("config/silo/redis/dump.rdb", Never),
+            ("config/silo/dump.rdb", Never),
+            ("config/silo/appendonly.aof", Never),
+            ("config/silo/meilisearch/data.ms/index", Never),
+            ("config/silo/config.yaml", Included),
+            ("config/silo/settings.json", Included),
+            ("config/silo/.env", Included),
+            // Scoped to silo: another service's postgres/ is its DB.
+            ("config/customsvc/postgres/base/16384/2619", Included),
+            // Genuine large DBs stay (lidarr 222 MiB on the real PC).
+            ("config/lidarr/lidarr.db", Included),
+        ] {
+            assert_eq!(classify_backup_path(path), want, "{path}");
+            assert_eq!(backup_excluded_config_path(path, false), want == Never, "{path}");
+        }
+        // Directory form (walk pruning): the dirs themselves excluded.
+        for dir in ["config/silo/postgres", "config/silo/redis",
+                    "config/jellyfin/data/plugins/Moonbase_1.0.0.0/frontend",
+                    "config/plex/Plug-ins/Foo.bundle"] {
+            assert!(backup_excluded_config_path(dir, true), "{dir}");
+        }
+        for dir in ["config/silo", "config/jellyfin/data/plugins",
+                    "config/jellyfin/data/plugins/configurations",
+                    "config/plex/Plug-in Support"] {
+            assert!(!backup_excluded_config_path(dir, true), "{dir}");
+        }
+        // Silo matrix must not claim its Postgres users/db are included.
+        let silo = backup_matrix_for("silo");
+        assert!(!silo.included.contains(&"database"), "{silo:?}");
+        assert!(silo.never.contains(&"postgres-data"), "{silo:?}");
     }
 
     #[test]

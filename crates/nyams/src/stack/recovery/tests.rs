@@ -226,3 +226,63 @@ fn recovery_deadline_caps_escalation() {
     assert_eq!(calls.matches(" up -d").count(), 1, "{calls}");
     assert!(!calls.contains("rm --force"), "{calls}");
 }
+
+#[test]
+fn scryer_verifier_agrees_with_compose_default_and_persisted() {
+    // Regression (user PC, predates 0.3.5): compose published
+    // scryer 127.0.0.1:8181->8080 but the verifier expected
+    // 127.0.0.1:8082->8080, so the recovery ladder force-recreated
+    // a healthy container and `nyams start` exited 1 every time.
+    // Verifier, compose generation and the config resolution must
+    // name the same host port, default and persisted alike.
+    assert_eq!(
+        nyams_compose::SCRYER_CANONICAL_HOST_PORT,
+        nyams_config::SCRYER_CANONICAL_HOST_PORT,
+        "zero-dep mirror consts must not drift"
+    );
+    assert_eq!(
+        nyams_compose::HOLYARRS_CANONICAL_HOST_PORT,
+        nyams_config::HOLYARRS_CANONICAL_HOST_PORT
+    );
+    for persisted in [None, Some(9999)] {
+        let (mut app, _dir) = tmp_app("scryer-port", false);
+        app.cfg.scryer_enabled = true;
+        app.cfg.scryer_port = persisted;
+        let want = persisted.unwrap_or(8181);
+        assert_eq!(app.cfg.scryer_host_port(), want);
+        let desired = vec!["scryer".to_string()];
+        let expected = expected_ports(&app, "scryer", &desired);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(
+            (expected[0].host_ip.as_str(), expected[0].host, expected[0].container),
+            ("127.0.0.1", want, 8080)
+        );
+        // Generated compose publishes exactly what the verifier
+        // expects (start regenerates compose, healing a stale file).
+        let compose_cfg = super::super::compose_config(&app).unwrap();
+        assert_eq!(compose_cfg.scryer_port, want);
+        let rendered = nyams_compose::render(&compose_cfg).unwrap();
+        assert!(
+            rendered
+                .compose_yaml
+                .contains(&format!("127.0.0.1:{want}:8080")),
+            "{}",
+            rendered.compose_yaml
+        );
+        // A running container on the published port is healthy:
+        // no recovery ladder, no exit 1.
+        let containers = vec![running("scryer", vec![pm("127.0.0.1", want, 8080, "tcp")])];
+        assert!(
+            unhealthy_from_containers(&app, &desired, &desired, &containers).is_empty(),
+            "persisted={persisted:?}"
+        );
+    }
+    // HolyArrs shares the persisted-or-canonical rule.
+    let (mut app, _dir) = tmp_app("holyarrs-port", false);
+    app.cfg.holyarrs_enabled = true;
+    app.cfg.holyarrs_port = Some(7777);
+    let desired = vec!["holyarrs".to_string()];
+    let expected = expected_ports(&app, "holyarrs", &desired);
+    assert_eq!((expected[0].host, expected[0].container), (7777, 6262));
+    assert_eq!(super::super::compose_config(&app).unwrap().holyarrs_port, 7777);
+}

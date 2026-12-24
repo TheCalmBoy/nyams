@@ -956,22 +956,23 @@ fn plan_service_snapshot(install_dir: &Path, service: &str) -> Result<SnapshotPl
             if meta.file_type().is_symlink() {
                 plan.skipped.push(format!("symlink {}", rel.display()));
             } else if meta.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if nyams_config::backup_excluded_dir(&name)
-                    || matches!(
-                        (service, name.as_str()),
-                        ("recyclarr", "resources")
-                            | ("bazarr", "restore")
-                            | ("gluetun", "servers")
-                            | ("sabnzbd", "downloads")
-                    )
-                {
+                // Same path-aware policy as backup creation: plugin
+                // frontend/bundles and Silo DB data dirs must not bloat
+                // the pre-update undo snapshot either.
+                let rel_str = format!(
+                    "config/{service}/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                );
+                if nyams_config::backup_excluded_config_path(&rel_str, true) {
                     continue;
                 }
                 stack.push(path);
             } else if meta.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if nyams_config::backup_excluded_config_file(&name) {
+                let rel_str = format!(
+                    "config/{service}/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                );
+                if nyams_config::backup_excluded_config_path(&rel_str, false) {
                     continue;
                 }
                 plan.bytes = plan.bytes.saturating_add(meta.len());

@@ -179,7 +179,14 @@ pub(crate) fn media_host_port(
         if MEDIA_SERVERS.contains(name) || !set.contains(name) {
             continue;
         }
-        if let Some((host, _)) = builtin_web_port(name) {
+        // Alt-Arr reservations follow the resolved persisted port,
+        // not the canonical the compose file may not publish.
+        let host = match *name {
+            "holyarrs" => Some(cfg.holyarrs_host_port()),
+            "scryer" => Some(cfg.scryer_host_port()),
+            _ => builtin_web_port(name).map(|(host, _)| host),
+        };
+        if let Some(host) = host {
             reserved.insert(host);
         }
     }

@@ -115,8 +115,10 @@ pub(super) fn builtin_web_port(service: &str) -> Option<(u16, u16)> {
         "seerr" => (5055, 5055),
         "qbittorrent" => (8081, 8081),
         "sabnzbd" => (8080, 8080),
-        "holyarrs" => (6262, 6262),
-        "scryer" => (8082, 8080),
+        // Canonical host ports; `expected_ports` overrides the host
+        // side with the resolved persisted port for these two.
+        "holyarrs" => (nyams_config::HOLYARRS_CANONICAL_HOST_PORT, 6262),
+        "scryer" => (nyams_config::SCRYER_CANONICAL_HOST_PORT, 8080),
         _ => return None,
     })
 }
@@ -181,10 +183,18 @@ pub(super) fn expected_ports(app: &App, service: &str, desired: &[String]) -> Ve
         // Concurrent media servers share container ports (8096
         // family): the host side follows the enabled-set assignment
         // (primary keeps the canonical port), never a fixed guess.
-        let host = enabled_set(&app.cfg)
-            .ok()
-            .and_then(|set| media_host_port(&app.cfg, &set, service))
-            .unwrap_or(canonical_host);
+        // Alt-Arr host ports are persisted-or-canonical, exactly as
+        // compose generation resolved them; verifying against the
+        // canonical alone failed every start for a persisted port
+        // (and Scryer's stale 8082 failed even the default).
+        let host = match service {
+            "holyarrs" => app.cfg.holyarrs_host_port(),
+            "scryer" => app.cfg.scryer_host_port(),
+            _ => enabled_set(&app.cfg)
+                .ok()
+                .and_then(|set| media_host_port(&app.cfg, &set, service))
+                .unwrap_or(canonical_host),
+        };
         let mut ports = vec![ExpectedPort {
             host_ip: bind(service),
             host,

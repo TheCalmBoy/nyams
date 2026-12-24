@@ -355,16 +355,42 @@ pub fn states(ctx: &Ctx) -> Vec<Outcome> {
     out
 }
 
+/// Expected host port for the port-holder check. Alt-Arr stacks
+/// resolve persisted-or-canonical exactly as compose generation
+/// does (`HOLYARRS_PORT` / `SCRYER_PORT` in .env, else canonical
+/// 6262 / 8181); a hardcoded copy here once named Scryer 8082,
+/// a port nothing publishes. An unparseable persisted value falls
+/// back to canonical — env lint reports the bad value itself.
+fn expected_host_port(ctx: &Ctx, svc: &str) -> Option<u16> {
+    let persisted = |key: &str| {
+        ctx.get(key)
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|port| *port != 0)
+    };
+    match svc {
+        "holyarrs" => nyams_config::resolved_host_port(svc, persisted("HOLYARRS_PORT")),
+        "scryer" => nyams_config::resolved_host_port(svc, persisted("SCRYER_PORT")),
+        _ => [
+            ("jellyfin", 8096), ("ferrofin", 8096), ("emby", 8096), ("plex", 32400),
+            ("silo", 8090), ("sonarr", 8989), ("radarr", 7878), ("lidarr", 8686),
+            ("prowlarr", 9696), ("bazarr", 6767), ("seerr", 5055),
+            ("qbittorrent", 8081), ("sabnzbd", 8080),
+        ]
+        .iter()
+        .find(|(name, _)| *name == svc)
+        .map(|(_, port)| *port),
+    }
+}
+
 /// Name foreign holder of expected ports for not-running services.
 pub fn port_holders(ctx: &Ctx) -> Vec<Outcome> {
     let rows = parse_ps(&ctx.ps_snapshot);
     let running: std::collections::BTreeSet<String> = rows.iter().filter(|r| r.state=="running").map(|r| r.name.clone()).collect();
-    let ports: &[(&str,u16)] = &[("jellyfin",8096),("ferrofin",8096),("emby",8096),("plex",32400),("silo",8090),("sonarr",8989),("radarr",7878),("lidarr",8686),("prowlarr",9696),("bazarr",6767),("seerr",5055),("qbittorrent",8081),("sabnzbd",8080),("holyarrs",6262),("scryer",8082)];
     let mut out=Vec::new();
     for svc in expected_services(ctx) {
         if running.iter().any(|n| n==&svc || n.ends_with(&format!("-{svc}"))) { continue; }
-        if let Some((_,port)) = ports.iter().find(|(n,_)| *n==svc) {
-            if let Some(holder)=holder_name(*port) {
+        if let Some(port) = expected_host_port(ctx, &svc) {
+            if let Some(holder)=holder_name(port) {
                 out.push(Outcome::fail("ports.holder",S,format!("{svc} cannot start: host port {port} held by {holder} — not a nyams container"),"stop that process yourself or move the service port in Settings, then nyams start; nyams will not kill it"));
             }
         }
@@ -466,6 +492,22 @@ mod tests {
             out.iter().any(|o| o.id == "container.lidarr" && o.status == Status::Skip),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn alt_arr_expected_port_resolves_persisted_or_canonical() {
+        // Regression: doctor named Scryer 8082 while compose
+        // publishes canonical 8181 (or the persisted SCRYER_PORT).
+        let mut c = ctx("", "");
+        assert_eq!(expected_host_port(&c, "scryer"), Some(8181));
+        assert_eq!(expected_host_port(&c, "holyarrs"), Some(6262));
+        c.env.insert("SCRYER_PORT".into(), "9999".into());
+        c.env.insert("HOLYARRS_PORT".into(), "7777".into());
+        assert_eq!(expected_host_port(&c, "scryer"), Some(9999));
+        assert_eq!(expected_host_port(&c, "holyarrs"), Some(7777));
+        c.env.insert("SCRYER_PORT".into(), "bogus".into());
+        assert_eq!(expected_host_port(&c, "scryer"), Some(8181));
+        assert_eq!(expected_host_port(&c, "unpackerr"), None);
     }
 
     #[test]

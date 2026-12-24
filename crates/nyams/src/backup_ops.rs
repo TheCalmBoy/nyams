@@ -1757,7 +1757,9 @@ mod tests {
                 "data/trickplay/ep.bif", "data/subtitles/ep.srt",
                 "logs/app.log", "MediaCover/1/poster.jpg",
                 "sidecar-archive/x/thumb.jpg", "Backups/db.zip",
-                "plugins/Foo/Foo.dll", "data/library.db.pre-ferrofin"] {
+                "plugins/Foo/Foo.dll", "plugins/Foo/frontend/assets/app.js",
+                "plugins/Foo/frontend/index.html", "plugins/Foo/helper.exe",
+                "data/library.db.pre-ferrofin"] {
                 let path = dir.join(junk);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, "bloat").unwrap();
@@ -1769,6 +1771,14 @@ mod tests {
             fs::create_dir_all(dir.join("plugins/configurations")).unwrap();
             fs::write(dir.join("plugins/configurations/Foo.xml"), "<foo/>").unwrap();
         }
+        // Silo embedded DB/search data beside its config files.
+        for junk in ["postgres/base/16384/2619", "postgres/PG_VERSION",
+            "redis/dump.rdb", "meilisearch/data.ms/index"] {
+            let path = install.join("config/silo").join(junk);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "bloat").unwrap();
+        }
+        fs::write(install.join("config/silo/config.yaml"), "silo: true").unwrap();
         fs::write(install.join(".env"), "SECRET=canary").unwrap();
         let dest = root.join("backups");
         fs::create_dir_all(&dest).unwrap();
@@ -1793,7 +1803,7 @@ mod tests {
         for svc in services {
             for junk in ["metadata/", "images/", "trickplay/", "subtitles/",
                 "logs/", "MediaCover/", "sidecar-archive/", "Backups/",
-                "Foo.dll", ".db.pre-"] {
+                "Foo.dll", "app.js", "index.html", "helper.exe", ".db.pre-"] {
                 assert!(!created.manifest.files.iter().any(|f|
                     f.path.starts_with(&format!("config/{svc}/")) && f.path.contains(junk)),
                     "{svc} bloat {junk} in backup");
@@ -1805,6 +1815,13 @@ mod tests {
                     f.path == format!("config/{svc}/{keep}")), "{svc} {keep} missing");
             }
         }
+        for junk in ["config/silo/postgres/", "config/silo/redis/",
+            "config/silo/meilisearch/"] {
+            assert!(!created.manifest.files.iter().any(|f| f.path.starts_with(junk)),
+                "silo data {junk} in backup");
+        }
+        assert!(created.manifest.files.iter().any(|f| f.path == "config/silo/config.yaml"),
+            "silo config file missing");
         // Size report names every service.
         let report = service_size_report(&created.manifest);
         for svc in services.iter().filter(|s| **s != "flaresolverr") {

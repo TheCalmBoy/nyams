@@ -383,6 +383,26 @@ pub fn allocate_media_ports(
     Ok(out)
 }
 
+/// Canonical host ports for the alt-Arr stacks whose host port is
+/// persisted in `.env` (`HOLYARRS_PORT` / `SCRYER_PORT`, empty =
+/// canonical). Compose generation, the start verifier, doctor,
+/// dashboard and wiring must all resolve through
+/// [`resolved_host_port`] / `Config::scryer_host_port` — a stale
+/// hardcoded copy (Scryer 8082 in the verifier/doctor/wiring vs
+/// 8181 in compose) made every `nyams start` exit 1 with all
+/// containers up.
+pub const HOLYARRS_CANONICAL_HOST_PORT: u16 = 6262;
+pub const SCRYER_CANONICAL_HOST_PORT: u16 = 8181;
+
+/// Resolved host port for a non-media service: the persisted
+/// allocation when recorded (never moved), else the registry
+/// canonical port. `None` for services that publish nothing.
+pub fn resolved_host_port(service: &str, persisted: Option<u16>) -> Option<u16> {
+    persisted
+        .filter(|port| *port != 0)
+        .or_else(|| service_spec(service).and_then(|s| s.canonical_host_port))
+}
+
 /// Non-media row: canonical host port (allocator reservation) + LAN
 /// policy. Media servers are in [`MEDIA_SERVER_REGISTRY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,9 +427,9 @@ pub const SERVICE_REGISTRY: &[ServiceSpec] = &[
     ServiceSpec { name: "qbittorrent", canonical_host_port: Some(8081), lan_opt_in: true, lan_by_default: false, implements: &[Role::DownloadClient], dependencies: &[] },
     ServiceSpec { name: "sabnzbd", canonical_host_port: Some(8080), lan_opt_in: true, lan_by_default: false, implements: &[Role::DownloadClient], dependencies: &[] },
     ServiceSpec { name: "flaresolverr", canonical_host_port: Some(8191), lan_opt_in: true, lan_by_default: false, implements: &[], dependencies: &[] },
-    ServiceSpec { name: "holyarrs", canonical_host_port: Some(6262), lan_opt_in: true, lan_by_default: false, implements: &[Role::ArrStack, Role::Subtitles], dependencies: &[dep(Role::DownloadClient, false, &[]), dep(Role::Indexer, false, &["prowlarr"]), dep(Role::MediaServer, false, &["jellyfin", "ferrofin", "emby", "plex"])] },
+    ServiceSpec { name: "holyarrs", canonical_host_port: Some(HOLYARRS_CANONICAL_HOST_PORT), lan_opt_in: true, lan_by_default: false, implements: &[Role::ArrStack, Role::Subtitles], dependencies: &[dep(Role::DownloadClient, false, &[]), dep(Role::Indexer, false, &["prowlarr"]), dep(Role::MediaServer, false, &["jellyfin", "ferrofin", "emby", "plex"])] },
     ServiceSpec { name: "unarr", canonical_host_port: Some(18989), lan_opt_in: true, lan_by_default: false, implements: &[Role::ArrStack, Role::Indexer], dependencies: &[dep(Role::DownloadClient, false, &[])] },
-    ServiceSpec { name: "scryer", canonical_host_port: Some(8181), lan_opt_in: true, lan_by_default: false, implements: &[Role::ArrStack, Role::Subtitles], dependencies: &[dep(Role::DownloadClient, false, &["qbittorrent"]), dep(Role::Indexer, false, &["prowlarr"]), dep(Role::MediaServer, false, &["jellyfin", "ferrofin"])] },
+    ServiceSpec { name: "scryer", canonical_host_port: Some(SCRYER_CANONICAL_HOST_PORT), lan_opt_in: true, lan_by_default: false, implements: &[Role::ArrStack, Role::Subtitles], dependencies: &[dep(Role::DownloadClient, false, &["qbittorrent"]), dep(Role::Indexer, false, &["prowlarr"]), dep(Role::MediaServer, false, &["jellyfin", "ferrofin"])] },
     // Never published, never LAN.
     ServiceSpec { name: "unpackerr", canonical_host_port: None, lan_opt_in: false, lan_by_default: false, implements: &[], dependencies: &[dep_sub(Role::ArrStack, true, &["arr"]), dep(Role::DownloadClient, true, &[])] },
     ServiceSpec { name: "recyclarr", canonical_host_port: None, lan_opt_in: false, lan_by_default: false, implements: &[], dependencies: &[dep_sub(Role::ArrStack, true, &["arr"])] },

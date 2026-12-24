@@ -815,7 +815,7 @@ pub fn backup_coverage(ctx: &Ctx) -> Vec<Outcome> {
     let mut unreadable=Vec::new();
     let mut stack=vec![ctx.install_dir.join("config")];
     let mut budget=4000usize;
-    while let Some(dir)=stack.pop(){ if budget==0{break;} budget-=1; match std::fs::read_dir(&dir){Ok(rd)=>{for e in rd.flatten(){let path=e.path(); if path.is_dir() && !nyams_config::backup_excluded_dir(&e.file_name().to_string_lossy()){stack.push(path);}}},Err(_)=>unreadable.push(dir.strip_prefix(&ctx.install_dir).unwrap_or(&dir).display().to_string())}}
+    while let Some(dir)=stack.pop(){ if budget==0{break;} budget-=1; match std::fs::read_dir(&dir){Ok(rd)=>{for e in rd.flatten(){let path=e.path(); if path.is_dir() && !nyams_config::backup_excluded_config_path(&path.strip_prefix(&ctx.install_dir).unwrap_or(&path).to_string_lossy().replace('\\',"/"),true){stack.push(path);}}},Err(_)=>unreadable.push(dir.strip_prefix(&ctx.install_dir).unwrap_or(&dir).display().to_string())}}
     if !unreadable.is_empty(){out.push(Outcome::warn("backup.permission",S,format!("unreadable config dir(s) backup will skip: {}",unreadable.join(", ")),"fix ownership: podman unshare chown -R $(id -u):$(id -g) <path>"));}
     out.push(if has_archive {
         Outcome::pass("backup.exists", S, "backup archive present (contains secrets: keep private)")

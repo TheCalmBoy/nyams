@@ -71,6 +71,14 @@ pub const MEDIA_SERVER_REGISTRY: &[MediaServerSpec] = &[
 /// Cluster base for additional media servers' host ports.
 pub const MEDIA_PORT_CLUSTER_BASE: u16 = 8096;
 
+/// Canonical alt-Arr host ports (mirror of nyams-config's
+/// `HOLYARRS_CANONICAL_HOST_PORT` / `SCRYER_CANONICAL_HOST_PORT`;
+/// zero-dep crates, nyams tests pin equality). Callers pass the
+/// resolved persisted-or-canonical port in `Config`; these are
+/// only the defaults when nothing was persisted.
+pub const HOLYARRS_CANONICAL_HOST_PORT: u16 = 6262;
+pub const SCRYER_CANONICAL_HOST_PORT: u16 = 8181;
+
 pub const KNOWN_SERVICES: &[&str] = &[
     "jellyfin","ferrofin","emby","plex","silo","seerr","sonarr","radarr","lidarr","bazarr",
     "prowlarr","qbittorrent","sabnzbd","flaresolverr","unpackerr","recyclarr","watchtower","holyarrs","unarr","scryer",
@@ -413,8 +421,8 @@ impl Default for Config {
             holyarrs: false,
             unarr: false,
             scryer: false,
-            holyarrs_port: 6262,
-            scryer_port: 8181,
+            holyarrs_port: HOLYARRS_CANONICAL_HOST_PORT,
+            scryer_port: SCRYER_CANONICAL_HOST_PORT,
             holyarrs_metadata_mode: "own".into(),
             unpackerr: false,
             recyclarr: false,

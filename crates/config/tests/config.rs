@@ -1586,3 +1586,25 @@ fn manifest_migration_and_grade_honesty_spot_checks() {
     assert!(ferrofin.migration.note.contains("one-way"));
     assert!(!ferrofin.migration.checked);
 }
+
+#[test]
+fn alt_arr_host_port_resolves_persisted_or_canonical() {
+    // Regression: compose/dashboard published Scryer on canonical
+    // 8181 while verifier/doctor/wiring hardcoded 8082, so every
+    // start exited 1 with all containers up. One resolution now:
+    // persisted SCRYER_PORT/HOLYARRS_PORT wins, else canonical.
+    let cfg = Config::defaults(&ctx());
+    assert_eq!(cfg.scryer_port, None);
+    assert_eq!(cfg.scryer_host_port(), 8181);
+    assert_eq!(cfg.holyarrs_host_port(), 6262);
+    assert_eq!(
+        nyams_config::service_spec("scryer").unwrap().canonical_host_port,
+        Some(nyams_config::SCRYER_CANONICAL_HOST_PORT)
+    );
+    let cfg = parse("SCRYER_PORT=9999\nHOLYARRS_PORT=7777\n");
+    assert_eq!(cfg.scryer_host_port(), 9999, "persisted allocation respected");
+    assert_eq!(cfg.holyarrs_host_port(), 7777);
+    assert_eq!(nyams_config::resolved_host_port("scryer", None), Some(8181));
+    assert_eq!(nyams_config::resolved_host_port("scryer", Some(9999)), Some(9999));
+    assert_eq!(nyams_config::resolved_host_port("unpackerr", None), None);
+}
