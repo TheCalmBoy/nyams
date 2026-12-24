@@ -136,14 +136,13 @@ check("Expand/Collapse toggle labels in source",
       appJs.includes('expanded ? "Collapse" : "Expand"'));
 
 for (const [name, needle] of [
-  ["queue title/detail wrap anywhere", ".queue strong,.queue p"],
-  ["feed label/detail wrap anywhere", ".feed strong,.feed p"],
-  ["activity op/detail wrap anywhere", ".act-op,.act-detail p"],
+  ["queue title wraps at word boundaries", ".queue strong,.feed strong,.act-op"],
+  ["queue/feed detail wraps anywhere (unbroken server text)", ".queue p,.feed p,.act-detail p"],
   ["hero verdict/detail wrap anywhere", ".hero h2,.hero p"],
   ["toast message wraps anywhere", ".toast span"],
   ["error banner wraps anywhere", ".err-banner"],
   ["dialog heading wraps anywhere", "dialog h2"],
-  ["path/kv/doc-fix wrap anywhere", ".path,.kv dd,.doc-fix"],
+  ["path/kv/doc-fix wrap anywhere", ".kv dd,.doc-fix"],
   ["overflow-wrap:anywhere present", "overflow-wrap:anywhere"],
   ["queue/feed/hero text min-width:0", ".queue-text,.feed-text,.hero-text"],
   ["toast span can shrink beside dismiss", ".toast span{min-width:0;flex:1 1 auto}"],
@@ -177,8 +176,8 @@ const state = over => sandbox.normalizeState({
   engineError: null, ...over,
 });
 const machine = d => render(sandbox.Machine, { d });
-const hero = d => render(sandbox.Hero, { d, act: () => {}, busy: false,
-  score: null, verdict: "Needs a fix", level: "bad",
+const hero = d => render(sandbox.StackSummary, { d, act: () => {}, busy: false,
+  verdict: "Needs a fix",
   doc: { pass: 0, warn: 0, fail: 0, skip: 0, scored: 0 }, stoppedEnabled: 0 });
 
 /* podman ps failed: backend sends resources 0/0 + engineError */
@@ -187,7 +186,7 @@ const down = state({ engineError: podmanError,
 check("engineError: Machine shows — not 0%/0 MB",
       machine(down).includes("—") && !machine(down).includes("0%") && !/0\s*MB/.test(machine(down)),
       machine(down));
-check("engineError: Hero RAM chip shows — not 0 MB",
+check("engineError: summary RAM fact shows — not 0 MB",
       hero(down).includes("RAM") && hero(down).includes("—") &&
       hero(down).includes("12 GB") && !/0\s*MB/.test(hero(down)), hero(down));
 check("engineError: aria labels say unknown",
@@ -569,7 +568,7 @@ check("null stats: Machine — everywhere, no 0%/0 MB, disk unknown",
       machine(nullStats).includes("CPU unknown") &&
       machine(nullStats).includes("Disk unknown") &&
       machine(nullStats).includes("free"), machine(nullStats));
-check("null stats: Hero RAM — / host, Disk —",
+check("null stats: summary RAM — / host, Disk —",
       hero(nullStats).includes("RAM") && hero(nullStats).includes("—") &&
       hero(nullStats).includes("12 GB") && hero(nullStats).includes("Disk") &&
       !/0\s*MB/.test(hero(nullStats)),
@@ -671,25 +670,27 @@ check("8096 port warning only for shared-port enabled pair",
         MEDIA_SERVERS_ENABLED: "jellyfin,emby" })) || ""));
 const catalogText = render(sandbox.MediaCatalog, {
   cfg: catalogCfg, cfgErr: "", act: () => {}, busy: false, hostBytes: 12e9 });
-check("catalog renders Primary badge, LAN state, RAM estimates",
-      catalogText.includes("Primary") && catalogText.includes("LAN on") &&
-      catalogText.includes("LAN off") && catalogText.includes("MB RAM idle (estimate)") &&
-      catalogText.includes("Make Plex the primary media server") &&
-      catalogText.includes("media-catalog"));
+check("catalog cards: only not-enabled servers, one-liner + Enable",
+      catalogText.includes("Available to enable") &&
+      catalogText.includes("Enable Ferrofin") && catalogText.includes("Enable Emby") &&
+      !catalogText.includes("Enable Jellyfin") && !catalogText.includes("Enable Plex") &&
+      catalogText.includes("MB RAM idle (estimate)") &&
+      catalogText.includes("catalog-card"));
 check("catalog renders RAM warning when heavy",
       render(sandbox.MediaCatalog, { cfg: catalogCfg, cfgErr: "", act: () => {},
         busy: false, hostBytes: 2e9 }).includes("RAM warning"));
 const primaryCard = card(svc({ name: "jellyfin", title: "Jellyfin",
   primary: true, lan: true, memoryBytes: 3e9 }), false);
-check("service card: Primary + LAN + High RAM badges",
+check("service row: plain Primary/LAN text + High RAM warning word, no pills",
       primaryCard.includes("Primary") && primaryCard.includes("LAN") &&
-      primaryCard.includes("High RAM"));
+      primaryCard.includes("High RAM") && !primaryCard.includes("badge"));
 const secondaryCard = render(sandbox.ServiceCard, {
   s: svc({ name: "plex", title: "Plex", primary: false, lan: false }),
   act: () => {}, busy: false, hostBytes: 12e9, engineDown: false });
-check("service card: Make primary + LAN off for secondary",
-      secondaryCard.includes("Make Plex the primary media server") &&
-      secondaryCard.includes("Loopback") && secondaryCard.includes("LAN off"));
+check("service row: Make primary + LAN off in More menu for secondary",
+      secondaryCard.includes("Make primary — Plex") &&
+      secondaryCard.includes("Loopback") && secondaryCard.includes("LAN off") &&
+      secondaryCard.includes("More actions for Plex"));
 check("primary/lan action payloads wired in act()",
       appJs.includes('postAction({ kind: "primary", service: svc })') &&
       appJs.includes('postAction({ kind: "lan", service: svc, enabled: !obj.lan })'));
@@ -718,27 +719,28 @@ check("settings VAAPI select wired load -> form -> save -> clean",
       appJs.includes('<option value="on">') &&
       appJs.includes('<option value="off">'));
 const stylesCss = readFileSync(join(here, "styles.css"), "utf8");
-check("arr catalog: primary/trial/fallback cards, migration steps, one-click actions",
+check("arr catalog: primary/trial/fallback cards, one-click actions",
       appJs.includes("function ArrCatalog") &&
       appJs.includes("Try side-by-side") &&
       appJs.includes("Switch back to primary") &&
-      appJs.includes("migration-steps") &&
+      appJs.includes("catalog-card") &&
       appJs.includes('kind: "arr-trial"') &&
       appJs.includes('kind: "arr-primary"') &&
       appJs.includes("config/data on disk"));
-check("hero counts running of enabled, queue chip, role badges, On/Off switch",
+check("summary counts running of enabled, operations, plain role, On/Off switch",
       appJs.includes("enabled running") &&
       appJs.includes("operation(s) running") &&
       appJs.includes("function RoleBadge") &&
+      appJs.includes('class="role-text"') &&
       appJs.includes('s.enabled ? "On" : "Off"'));
 check("service rows wrap badges/buttons, never overflow (all viewports)",
       stylesCss.includes(".svc-actions{flex-wrap:wrap") &&
       stylesCss.includes(".svc-id h3{display:flex;flex-wrap:wrap") &&
       stylesCss.includes("@media (max-width:700px)") &&
       stylesCss.includes("@media (max-width:1180px)"));
-check("catalog styles: primary badge, LAN badge, RAM warning, rows",
-      stylesCss.includes(".badge.primary") && stylesCss.includes(".badge.lan") &&
-      stylesCss.includes(".ram-warn") && stylesCss.includes(".catalog-row"));
+check("catalog styles: cards, RAM warning, neutral tile",
+      stylesCss.includes(".catalog-card") && stylesCss.includes(".catalog-one") &&
+      stylesCss.includes(".ram-warn") && stylesCss.includes(".mono{width:36px"));
 
 /* ---- 9. 0.3.5 P0 surfaces: operations, plan, connections,
  * catalog badges, backup matrix, update hold/undo. Fixtures are
@@ -887,10 +889,12 @@ check("connections grouped per dependent",
         "Sonarr,Seerr,Bazarr,Radarr" &&
       sandbox.groupConnections(connNorm.items)[0].rows.length === 2);
 const connText = render(sandbox.Connections, { d: connState });
-check("connections view: groups, kinds, status text, counts",
+check("connections view: plain sentence, kind label, status text, counts",
       connText.includes("Sonarr") && connText.includes("Seerr") &&
-      connText.includes("download-client") && connText.includes("failed") &&
-      connText.includes("connected") && connText.includes(messy));
+      connText.includes("uses") && connText.includes("download client") &&
+      connText.includes("Failed") && connText.includes("Needs attention") &&
+      connText.includes("wired in configuration") && connText.includes("Wired") &&
+      connText.includes(messy));
 check("connections absent: honest empty, nothing guessed",
       !sandbox.normalizeConnections({ services: [] }).reported &&
       render(sandbox.Connections, { d: { services: [] } })
@@ -933,13 +937,13 @@ check("media catalog rows pick up grade/migration meta by name",
       sandbox.mergeCatalogMeta(sandbox.mediaCatalogRows(catalogCfg),
         [{ name: "plex", grade: "C", migrationStatus: "manual" }])
         .find(r => r.name === "plex").grade === "C");
-check("service card shows grade/migration/held/undo badges when reported",
+check("service row: dossier off the row, held is one warning word, grade in Manage",
       (() => { const t = card(svc({ grade: "B", migrationStatus: "fresh",
           updateHeld: true, updateUndo: { available: true } }), false);
-        /* CatalogBadges is a subcomponent (stub flatten drops it);
-           its own render is asserted above — here: wiring + inline badges. */
-        return t.includes("Update held") && t.includes("Undo available") &&
-          appJs.includes("<${CatalogBadges} item=${s}/>"); })());
+        return t.includes("Update held") && !t.includes("Grade B") &&
+          !t.includes("Undo available") && !t.includes("badge") &&
+          appJs.includes("<dt>Trust</dt>") &&
+          !appJs.includes("<${CatalogBadges} item=${s}/>"); })());
 
 /* backup matrix + restore dry-run */
 const backupState = {
@@ -1016,16 +1020,19 @@ check("update-undo confirm payload exact; hold payload wired",
         '{"kind":"update-undo","service":"sonarr","confirm":"undo"}' &&
       appJs.includes('kind: "update-hold", service: svc, enabled: !held') &&
       appJs.includes('expected: "undo"'));
-check("settings mounts backups + updates panels; activity mounts operations",
+check("settings panes mount backups + updates; activity mounts operations",
       appJs.includes("<${BackupsPanel}") && appJs.includes("<${UpdatesPanel}") &&
-      appJs.includes("<${OperationsPanel}"));
+      appJs.includes("<${OperationsPanel}") &&
+      appJs.includes('["media", "Media & LAN"]') &&
+      appJs.includes('pane === "danger"') &&
+      appJs.includes("settings-nav"));
 
 /* overflow guardrails for the new surfaces (static, as §1) */
 for (const [name, needle] of [
   ["op/conn/plan/backup/upd rows min-width:0", ".op-row,.conn-row,.plan-step,.backup-row,.upd-row{min-width:0}"],
-  ["op/conn/plan/upd main wraps anywhere", ".op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:anywhere}"],
-  ["grade/migration badges wrap", ".badge.grade,.badge.migration{white-space:normal;overflow-wrap:anywhere"],
-  ["matrix cells wrap", ".matrix td,.matrix th{overflow-wrap:anywhere;min-width:0}"],
+  ["op/conn/plan/upd main min-width:0 + word-boundary wrap", ".op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:break-word}"],
+  ["grade/migration badges never split mid-word", ".badge.grade,.badge.migration{white-space:normal;overflow-wrap:normal;word-break:normal"],
+  ["matrix cells wrap at word boundaries", ".matrix td,.matrix th{overflow-wrap:break-word;min-width:0}"],
   ["diff old/new wrap", ".diff-old,.diff-new{overflow-wrap:anywhere;min-width:0}"],
 ]) check(`css: ${name}`, injectedCss.includes(needle), `missing ${needle}`);
 check("new-surface styles: stacked matrix + wrap rows at narrow widths",
@@ -1034,6 +1041,111 @@ check("new-surface styles: stacked matrix + wrap rows at narrow widths",
       stylesCss.includes("attr(data-label)") &&
       stylesCss.includes(".op-row,.conn-row,.upd-row{display:grid;grid-template-columns:minmax(0,1fr) auto") &&
       stylesCss.includes(".diff-row{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr) auto minmax(0,1fr)"));
+
+/* ---- 10. 0.3.7 real-screenshot bugs + antislop ----
+ * 1 sev.skip pills vs skip-link, 2 login@320 (template, checked in
+ * the browser suite), 3 backup matrix scroll-not-squeeze,
+ * 4 raw epochs, 5 crushed badges/nav at 320, 6 connections honesty,
+ * plus axe label-content-name-mismatch + light contrast. */
+const stylesCss037 = readFileSync(join(here, "styles.css"), "utf8");
+check("bug1: skip-link scoped to a.skip, sev.skip pills stay on-screen",
+      stylesCss037.includes("a.skip{position:absolute;left:-999px") &&
+      !/(^|\n)\.skip\{/.test(stylesCss037) &&
+      stylesCss037.includes(".sev.skip{color:var(--muted)}"));
+check("bug3: matrix scrolls at readable min-width, Note capped, short cells nowrap",
+      stylesCss037.includes(".matrix-inclusion{min-width:720px;table-layout:fixed}") &&
+      stylesCss037.includes(".matrix-archives{min-width:920px}") &&
+      stylesCss037.includes(".matrix-inclusion col.note{width:340px}") &&
+      stylesCss037.includes("table-layout:fixed") &&
+      stylesCss037.includes("white-space:nowrap}") &&
+      appJs.includes('class="matrix matrix-inclusion"') &&
+      appJs.includes('class="matrix matrix-archives"'));
+check("bug4: fmtWhen humanises epochs, leaves counts/human text alone",
+      !/^\d+$/.test(sandbox.fmtWhen(1798107456)) &&
+      sandbox.fmtWhen(1798107456).includes("2026") &&
+      !/^\d+$/.test(sandbox.fmtWhen("1766500000")) &&
+      !/^\d+$/.test(sandbox.fmtWhen(1766500000000)) &&
+      sandbox.fmtWhen("queued") === "queued" &&
+      sandbox.fmtWhen(42) === "42" && sandbox.fmtWhen("") === "" &&
+      sandbox.fmtWhen(null) === "");
+const epochBackupText = render(sandbox.BackupsPanel, { act: () => {}, busy: false,
+  d: { backups: [{ file: "nyams-backup-x.tar.gz", when: 1798107456,
+                   sizeBytes: 1234, includes: ["config"], verified: true }] } });
+const epochUpdText = render(sandbox.UpdatesPanel, { act: () => {}, busy: false,
+  d: { services: [svc({ updateHeld: true, updateUndo: { available: true,
+        from: "digest sha256:abc", when: 1766500000 } })] } });
+check("bug4: backup/update rows show dates, not raw epochs",
+      !epochBackupText.includes("1798107456") &&
+      !epochUpdText.includes("1766500000") &&
+      epochBackupText.includes("2026") && epochUpdText.includes("202"));
+check("bug5: narrow rows give identity full width; badges/nav never crush",
+      stylesCss037.includes('@container (max-width:560px)') &&
+      stylesCss037.includes('grid-template-areas:"id id" "status port"') &&
+      stylesCss037.includes("nav{grid-template-columns:repeat(3,minmax(0,1fr))}") &&
+      stylesCss037.includes(".badge,.pill,.chip,.sev{overflow-wrap:normal;word-break:normal"));
+const connDownText = render(sandbox.Connections, { d: {
+  engineError: "Podman is not responding",
+  services: [{ name: "qbittorrent", title: "qBittorrent", enabled: true,
+               mode: "local", state: "unknown" }],
+  connections: [{ dependent: "Sonarr", provider: "qBittorrent",
+                  kind: "download-client", status: "connected" }] } });
+check("bug6: engine down = wired (config only), live reachability unknown",
+      connDownText.includes("Wired (config only)") &&
+      connDownText.includes("live reachability is unknown") &&
+      connDownText.includes("Provider right now:") &&
+      connDownText.includes("unknown (Podman not responding)") &&
+      !connDownText.includes(" connected ·"), connDownText.slice(600, 1600));
+check("axe: accessible names contain visible text (nav/theme/actions)",
+      appJs.includes("`Overview ${warn} need") &&
+      appJs.includes('class="nav-label"') &&
+      appJs.includes("theme — switch to") &&
+      appJs.includes("Make primary — ${s.title}") &&
+      appJs.includes("LAN on") && appJs.includes("Undo update… —") &&
+      appJs.includes("Release hold") &&
+      !appJs.includes("aria-label=${`Undo last update of") &&
+      !appJs.includes("Switch to ${themeName"));
+check("axe: light warn badge contrast pair fixed",
+      stylesCss037.includes('html[data-theme="light"] .badge.warn{color:#fff}'));
+check("antislop: flat, radius<=8 token, no glass/gradient surfaces",
+      stylesCss037.includes("--radius:8px") &&
+      !stylesCss037.includes("backdrop-filter") &&
+      !stylesCss037.includes("radial-gradient") &&
+      !stylesCss037.includes("linear-gradient"));
+check("reference patterns: staged apply + queue truth labelled",
+      appJs.includes("Staged changes — not applied yet") &&
+      appJs.includes("Staged only — nothing below is applied") &&
+      appJs.includes("Queue truth:"));
+
+/* ---- 11. reference redesign: hierarchy, vocabulary, flat ---- */
+check("status vocabulary: desired vs observed, unknown-stale, external, off",
+      sandbox.statusView({ enabled: true, mode: "local", state: "running" }).label === "Running" &&
+      sandbox.statusView({ enabled: true, mode: "local", state: "stopped" }).label === "On, stopped" &&
+      sandbox.statusView({ enabled: false, mode: "local", state: "stopped" }).label === "Off (data kept)" &&
+      sandbox.statusView({ enabled: true, mode: "external", state: "running" }).label === "External" &&
+      sandbox.statusView({ enabled: true, mode: "local", state: "unknown" }).label.includes("Unknown") &&
+      sandbox.statusView({ enabled: true, mode: "local", state: "running" }, true).label.includes("stale") &&
+      sandbox.statusView({ enabled: true, mode: "local", state: "degraded" }).label === "Degraded");
+check("plain language: env-var instructions rewritten, display names",
+      !sandbox.plainDetail("following arr meanwhile — pin it with CONNECTIONS=bazarr.arr-stack=arr to make the choice explicit").includes("CONNECTIONS") &&
+      !sandbox.plainDetail("pin one with CONNECTIONS=bazarr.arr-stack=<provider> or change the primary").includes("CONNECTIONS") &&
+      sandbox.displayName("qbittorrent") === "qBittorrent" &&
+      sandbox.displayName("sonarr", [{ name: "sonarr", title: "Sonarr" }]) === "Sonarr" &&
+      sandbox.kindLabel("arr-stack") === "Arr stack");
+check("overview slim: no ring, no duplicated service table, open+stack+rail",
+      !appJs.includes('class="ring') && !appJs.includes("function Hero") &&
+      appJs.includes("function OpenApps") && appJs.includes("function StackPanel") &&
+      !/function Overview[\s\S]*?<\$\{ServiceTable\}/.test(appJs.slice(appJs.indexOf("function Overview"), appJs.indexOf("function queueDetailView"))));
+check("flat tokens: no gradients, no hue tiles, neutral surfaces",
+      !stylesCss037.includes("conic-gradient") &&
+      !appJs.includes("const COLORS") && !appJs.includes("monoText") &&
+      stylesCss037.includes("--bg:#0d1117") && stylesCss037.includes("--surface:#151b24"));
+check("services: stat filter tiles + grouped rows",
+      appJs.includes("stat-tile") && appJs.includes("function groupServices") &&
+      sandbox.groupServices([{ name: "sonarr" }, { name: "jellyfin" }, { name: "zzz" }])
+        .map(g => g.label).join(",") === "Media servers,TV, movies and music,Other");
+check("settings: sub-nav panes + staged save bar, no mega-form",
+      appJs.includes("settings-layout") && appJs.includes("save-bar") &&
+      stylesCss037.includes(".settings-nav-item.selected"));
 
 /* ---- 7. generated page in sync, placeholders intact ----
  * Mirror crates/dashboard/build.rs: inline css + vendor + app.js

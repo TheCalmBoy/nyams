@@ -151,13 +151,80 @@ pub(super) fn seerr_inject_arr(app:&App, existing:&str, host_network:bool)->Resu
         let hostname=if host_network{"127.0.0.1"}else{host};
         let port=if host_network && primary=="unarr"{port+10000}else{port};
         let base=if primary=="holyarrs"{format!("/{kind}")}else{String::new()};
-        let entry=serde_json::json!({"id":0,"name":format!("{} (NYAMS)",kind),"hostname":hostname,"port":port,"useSsl":false,"apiKey":key,"baseUrl":base,"activeProfileId":1,"activeProfileName":"HD-1080p","activeDirectory":root_folder,"is4k":false,"isDefault":true,"syncEnabled":true,"preventSearch":false,"enableSeasonFolders":true,"minimumAvailability":"released"});
-        let arr=obj.entry(kind).or_insert_with(||serde_json::json!([]));
-        if let Some(list)=arr.as_array_mut(){
-            if let Some(existing)=list.iter_mut().find(|e|e.get("name").and_then(|v|v.as_str()).is_some_and(|n|n.contains("(NYAMS)"))){*existing=entry;}
-            else{list.push(entry);}
+        // Dedupe: exactly one non-4K entry per kind, pointing at
+        // the primary. The real stack carried LAN-IP + container
+        // duplicates (both default, both erroring in the download
+        // tracker); replacing only the (NYAMS) entry left them.
+        // A deliberate 4K entry is preserved but repointed at the
+        // same primary endpoint; duplicate 4K entries collapse.
+        let old_list:Vec<serde_json::Value>=obj.get(kind)
+            .and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        let preserved_id=old_list.iter()
+            .find(|e|e.get("name").and_then(|v|v.as_str()).is_some_and(|n|n.contains("(NYAMS)")))
+            .or_else(||old_list.first())
+            .and_then(|e|e.get("id").and_then(serde_json::Value::as_i64))
+            .unwrap_or(0);
+        let entry=serde_json::json!({"id":preserved_id,"name":format!("{} (NYAMS)",kind),"hostname":hostname,"port":port,"useSsl":false,"apiKey":key,"baseUrl":base,"activeProfileId":1,"activeProfileName":"HD-1080p","activeDirectory":root_folder,"is4k":false,"isDefault":true,"syncEnabled":true,"preventSearch":false,"enableSeasonFolders":true,"minimumAvailability":"released"});
+        let mut list=vec![entry];
+        if let Some(four_k)=old_list.iter().find(|e|
+            e.get("is4k").and_then(serde_json::Value::as_bool)==Some(true)
+        ){
+            let mut four_k=four_k.clone();
+            if let Some(o)=four_k.as_object_mut(){
+                o.insert("hostname".into(),serde_json::json!(hostname));
+                o.insert("port".into(),serde_json::json!(port));
+                o.insert("useSsl".into(),serde_json::json!(false));
+                o.insert("apiKey".into(),serde_json::json!(key));
+                o.insert("baseUrl".into(),serde_json::json!(base));
+                o.insert("isDefault".into(),serde_json::json!(true));
+            }
+            list.push(four_k);
         }
+        obj.insert(kind.to_string(),serde_json::Value::Array(list));
     }
+    let updated=serde_json::to_string_pretty(&root).map_err(|e|e.to_string())?+"\n";
+    let old:serde_json::Value=serde_json::from_str(existing).map_err(|e|e.to_string())?;
+    if old==root{Ok(None)}else{Ok(Some(updated))}
+}
+
+/// Seerr's own outbound proxy (settings.json `main.proxy`; the
+/// node app does not reliably honour HTTP_PROXY env). Driven by
+/// the SERVICE_PROXIES assignment for seerr — e.g.
+/// PROXIES=main=http://127.0.0.1:7897 + SERVICE_PROXIES=seerr=main
+/// renders host.containers.internal:7897 inside the container —
+/// with local service names bypassed so HolyArrs/Ferrofin traffic
+/// never goes through the proxy. No assignment: untouched.
+pub(super) fn seerr_inject_proxy(app:&App, existing:&str)->Result<Option<String>,String>{
+    let resolved=nyams_config::resolve_service_proxies(&app.cfg.proxies,&app.cfg.service_proxies)
+        .map_err(|e|format!("proxy assignment invalid: {e}"))?;
+    let Some(proxy)=resolved.get("seerr") else { return Ok(None) };
+    if proxy.is_socks(){
+        return Err(format!(
+            "proxy {} assigned to Seerr is SOCKS, which Seerr's proxy              settings do not support; assign an http proxy to seerr              in SERVICE_PROXIES",
+            proxy.name
+        ));
+    }
+    let mut root:serde_json::Value=serde_json::from_str(existing).map_err(|e|e.to_string())?;
+    let obj=root.as_object_mut().ok_or("settings not object")?;
+    let main=obj.entry("main").or_insert_with(||serde_json::json!({}));
+    let main_obj=main.as_object_mut().ok_or("settings main not object")?;
+    let existing_proxy=main_obj.get("proxy").cloned().unwrap_or_else(||serde_json::json!({}));
+    let mut bypass:Vec<String>=existing_proxy.get("bypassFilter")
+        .and_then(serde_json::Value::as_str).unwrap_or("")
+        .split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_string).collect();
+    for name in ["holyarrs","ferrofin","jellyfin","sonarr","radarr","lidarr","unarr","scryer","prowlarr","host.containers.internal","localhost","127.0.0.1"]{
+        if !bypass.iter().any(|b|b==name){bypass.push(name.to_string());}
+    }
+    let mut proxy_obj=existing_proxy.as_object().cloned().unwrap_or_default();
+    proxy_obj.insert("enabled".into(),serde_json::json!(true));
+    proxy_obj.insert("hostname".into(),serde_json::json!(nyams_config::container_host(&proxy.host)));
+    proxy_obj.insert("port".into(),serde_json::json!(proxy.port));
+    proxy_obj.insert("useSsl".into(),serde_json::json!(proxy.scheme=="https"));
+    proxy_obj.insert("user".into(),serde_json::json!(proxy.username));
+    proxy_obj.insert("password".into(),serde_json::json!(proxy.password));
+    proxy_obj.insert("bypassFilter".into(),serde_json::json!(bypass.join(",")));
+    proxy_obj.insert("bypassLocalAddresses".into(),serde_json::json!(true));
+    main_obj.insert("proxy".into(),serde_json::Value::Object(proxy_obj));
     let updated=serde_json::to_string_pretty(&root).map_err(|e|e.to_string())?+"\n";
     let old:serde_json::Value=serde_json::from_str(existing).map_err(|e|e.to_string())?;
     if old==root{Ok(None)}else{Ok(Some(updated))}
@@ -270,11 +337,12 @@ pub(super) fn reconcile_seerr_with(
     };
     match seerr_inject_arr(app,&updated,host_network){
         Ok(Some(v))=>updated=v,
-        Ok(None)=>{
-            if updated==existing {
-                return Some(format!("Seerr: media server already points at primary {primary} ({}) and Arr servers wired{secondary_note}",ep.url()));
-            }
-        }
+        Ok(None)=>{}
+        Err(e)=>return Some(format!("Seerr: wiring failed: {e}")),
+    }
+    match seerr_inject_proxy(app,&updated){
+        Ok(Some(v))=>updated=v,
+        Ok(None)=>{},
         Err(e)=>return Some(format!("Seerr: wiring failed: {e}")),
     }
     let note = note.map(|n| format!("; {n}")).unwrap_or_default();

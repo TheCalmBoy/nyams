@@ -1487,7 +1487,9 @@ fn doctor_legacy_host_net_stack_warns_per_service_incl_seerr() {
         assert!(row.fix.as_deref().unwrap_or("").contains("restart"), "{row:?}");
     }
     assert!(!has(&out, "container.lidarr", Status::Fail), "disabled lidarr must not FAIL: {out:?}");
-    assert!(has(&out, "container.watchtower", Status::Pass));
+    // Watchtower is removed: a still-running legacy container is a
+    // leftover FAIL even if stale .env enables it, never PASS.
+    assert!(has(&out, "container.watchtower", Status::Fail), "{out:?}");
     let legacy_compose = "services:\n  sonarr:\n    network_mode: host\n    ports:\n      - \"0.0.0.0:8989:8989\"\n  seerr:\n    network_mode: host\n";
     let ctx = doctor_ctx(&legacy_env(), legacy_compose, "");
     let out = config::compose_drift(&ctx);

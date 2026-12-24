@@ -345,3 +345,46 @@ fn legacy_migration_keeps_alt_arr_stacks() {
     assert_eq!(enabled_set(&app.cfg).unwrap().services, before.services);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fallback_grabbing_is_the_non_primary_stack_both_ways() {
+    let (mut app, dir) = tmp_app("set-fallback", false);
+    app.cfg.sonarr_enabled = true;
+    app.cfg.radarr_enabled = true;
+    app.cfg.lidarr_enabled = true;
+    app.cfg.holyarrs_enabled = true;
+    app.cfg.unarr_enabled = true;
+    app.cfg.scryer_enabled = true;
+    // Alt primary: original Arr grabbing services are fallback.
+    for primary in ["holyarrs", "unarr", "scryer"] {
+        app.cfg.primary_arr_stack = primary.into();
+        let set = enabled_set(&app.cfg).unwrap();
+        assert_eq!(effective_primary_arr(&app.cfg, &set), primary);
+        let fallback = fallback_grabbing_services(&app.cfg, &set);
+        assert!(
+            fallback.contains(&"sonarr")
+                && fallback.contains(&"radarr")
+                && fallback.contains(&"lidarr")
+                && !fallback.contains(&primary),
+            "{primary} primary: {fallback:?}"
+        );
+    }
+    // Original primary: every enabled alt stack is fallback/trial.
+    app.cfg.primary_arr_stack = "arr".into();
+    let set = enabled_set(&app.cfg).unwrap();
+    assert_eq!(
+        fallback_grabbing_services(&app.cfg, &set),
+        vec!["holyarrs", "unarr", "scryer"]
+    );
+    // Declared-but-disabled alt primary: original stays effective,
+    // enabled alt stacks are the fallback, original is not.
+    app.cfg.primary_arr_stack = "holyarrs".into();
+    app.cfg.holyarrs_enabled = false;
+    let set = enabled_set(&app.cfg).unwrap();
+    assert_eq!(effective_primary_arr(&app.cfg, &set), "arr");
+    assert_eq!(
+        fallback_grabbing_services(&app.cfg, &set),
+        vec!["unarr", "scryer"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

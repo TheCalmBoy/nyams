@@ -21,20 +21,21 @@ pub(super) fn reconcile_primary_arr(app:&App,desired:&DesiredState,t:&Arc<dyn Tr
     let primary=app.cfg.primary_arr_stack.as_str();
     let mut lines=Vec::new();
     match primary{
-        "holyarrs" if service_enabled(app,"holyarrs")=>lines.push(reconcile_holyarrs(app,desired,t)),
+        "holyarrs" if service_enabled(app,"holyarrs")=>lines.push(reconcile_holyarrs(app,desired,t,true)),
         "unarr" if service_enabled(app,"unarr")=>lines.push("Unarr: primary; personalities wired via Arr reconcile endpoints (sonarr/radarr/lidarr/prowlarr ports +10000), Bazarr/Seerr follow Unarr".into()),
-        "scryer" if service_enabled(app,"scryer")=>lines.push(reconcile_scryer(app,desired,t)),
+        "scryer" if service_enabled(app,"scryer")=>lines.push(reconcile_scryer(app,desired,t,true)),
         "arr"=>{},
         other=>lines.push(format!("warning: Primary Arr stack {other} is not enabled; original Arr keeps running. Enable {other} (Try side-by-side) or set PRIMARY_ARR_STACK=arr")),
     }
-    // Trial stacks get wired too (libraries/downloaders), but their
-    // failures are warnings: they must never fail Apply/start while
-    // the primary stack is healthy.
+    // Trial stacks get wired too (libraries/media), but their
+    // downloaders are disabled, never created/enabled: exactly one
+    // stack grabs. Their failures are warnings: they must never
+    // fail Apply/start while the primary stack is healthy.
     if primary!="holyarrs" && service_enabled(app,"holyarrs"){
-        lines.push(format!("warning: trial — {}",reconcile_holyarrs(app,desired,t)));
+        lines.push(format!("warning: trial — {}",reconcile_holyarrs(app,desired,t,false)));
     }
     if primary!="scryer" && service_enabled(app,"scryer"){
-        lines.push(format!("warning: trial — {}",reconcile_scryer(app,desired,t)));
+        lines.push(format!("warning: trial — {}",reconcile_scryer(app,desired,t,false)));
     }
     if primary!="unarr" && service_enabled(app,"unarr"){
         lines.push("info: Unarr trial enabled; personalities on Arr ports +10000, primary stack untouched".into());
@@ -42,7 +43,7 @@ pub(super) fn reconcile_primary_arr(app:&App,desired:&DesiredState,t:&Arc<dyn Tr
     if lines.is_empty(){None}else{Some(lines.join("\n"))}
 }
 
-fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->String{
+fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>,is_primary:bool)->String{
     let port=app.cfg.holyarrs_host_port();
     let base=format!("http://127.0.0.1:{port}/api/v1");
     let key=&app.cfg.holyarrs_api_key;
@@ -61,27 +62,94 @@ fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Str
         match req(t,"HolyArrs","POST",&format!("{base}/library-folders"),key,Some(json!({"path":path,"kind":kind,"label":kind}))){
             Ok(_)=>notes.push(format!("folder {path}")),Err(e) if e.contains("409")=>{},Err(e)=>errors.push(format!("folder {path}: {e}"))}
     }
-    // downloaders qBit + SAB
+    // Downloaders qBit + SAB. Primary only: a trial/fallback
+    // HolyArrs must not grab, so existing downloaders are paused
+    // and none are created. Matching is by name OR kind+URL: a
+    // migration-created downloader for the same qBit under another
+    // name is adopted (kept name), never duplicated.
     let dls=req(t,"HolyArrs","GET",&format!("{base}/downloaders"),key,None).map(|v|arr_list(&v,"downloaders")).unwrap_or_default();
+    if !is_primary {
+        let mut paused=Vec::new();
+        for dl in &dls {
+            if dl.get("paused").and_then(Value::as_bool)==Some(true)
+                || dl.get("enabled").and_then(Value::as_bool)==Some(false) { continue; }
+            if let Some(id)=dl.get("id").and_then(Value::as_i64) {
+                let name=dl.get("name").and_then(Value::as_str).unwrap_or("downloader").to_string();
+                // Pause endpoint first (sources use it); fall back
+                // to read-modify-write paused/enabled flags.
+                if req(t,"HolyArrs","POST",&format!("{base}/downloaders/{id}/pause"),key,None).is_ok() {
+                    paused.push(name);
+                } else {
+                    let mut merged=dl.clone();
+                    if let Some(o)=merged.as_object_mut() {
+                        o.insert("paused".into(),json!(true));
+                        o.insert("enabled".into(),json!(false));
+                    }
+                    match req(t,"HolyArrs","PUT",&format!("{base}/downloaders/{id}"),key,Some(merged)) {
+                        Ok(_)=>paused.push(name),
+                        Err(e)=>errors.push(format!("pause downloader {name}: {e}")),
+                    }
+                }
+            }
+        }
+        notes.push(if paused.is_empty() {
+            "downloaders disabled (not primary; cannot grab)".into()
+        } else {
+            format!("paused downloader(s) {} (not primary; cannot grab)",paused.join(", "))
+        });
+    } else {
     let mut dl_specs=Vec::new();
     if service_enabled(app,"qbittorrent"){
-        dl_specs.push(json!({"name":"qBittorrent (NYAMS)","kind":"qbittorrent","url":"http://qbittorrent:8081","username":"admin","secret":app.cfg.qbittorrent_password,"allow_local_network":true,"category":"holyarrs","priority":1,"path_map":[{"theirs":desired.torrent_save_root,"ours":desired.torrent_save_root}],"tags":[]}));
+        // External qBit is the host process: loopback in .env means
+        // host.containers.internal from inside the container, with
+        // the external username — never the local qbittorrent:8081
+        // (that overwrote the working external downloader).
+        let (url,username)=match app.cfg.qbittorrent_mode {
+            nyams_config::Mode::Local=>("http://qbittorrent:8081".to_string(),"admin".to_string()),
+            nyams_config::Mode::External=>{
+                let raw=app.cfg.qbittorrent_external_url.trim().trim_end_matches('/');
+                let url=raw
+                    .replace("://127.0.0.1","://host.containers.internal")
+                    .replace("://localhost","://host.containers.internal");
+                (url,app.cfg.qbittorrent_external_username.clone())
+            }
+        };
+        if !url.is_empty() {
+            dl_specs.push(json!({"name":"qBittorrent (NYAMS)","kind":"qbittorrent","url":url,"username":username,"secret":app.cfg.qbittorrent_password,"allow_local_network":true,"paused":false,"enabled":true,"category":"holyarrs","category_shows":"tv","category_movies":"movies","category_music":"music","priority":1,"path_map":[{"theirs":desired.torrent_save_root,"ours":desired.torrent_save_root}],"tags":[]}));
+        }
     }
     if service_enabled(app,"sabnzbd") && !app.cfg.sabnzbd_api_key.trim().is_empty(){
-        dl_specs.push(json!({"name":"SABnzbd (NYAMS)","kind":"sabnzbd","url":"http://sabnzbd:8080","secret":app.cfg.sabnzbd_api_key,"allow_local_network":true,"category":"holyarrs","priority":2,"path_map":[{"theirs":desired.torrent_save_root,"ours":desired.torrent_save_root}],"tags":[]}));
+        dl_specs.push(json!({"name":"SABnzbd (NYAMS)","kind":"sabnzbd","url":"http://sabnzbd:8080","secret":app.cfg.sabnzbd_api_key,"allow_local_network":true,"paused":false,"enabled":true,"category":"holyarrs","priority":2,"path_map":[{"theirs":desired.torrent_save_root,"ours":desired.torrent_save_root}],"tags":[]}));
     }
     for spec in dl_specs{
         let name=spec["name"].as_str().unwrap_or("").to_string();
-        if let Some(existing)=dls.iter().find(|d|d.get("name").and_then(Value::as_str)==Some(name.as_str())){
+        let kind=spec["kind"].as_str().unwrap_or("");
+        let url=spec["url"].as_str().unwrap_or("");
+        let matches:Vec<&Value>=dls.iter().filter(|d|
+            d.get("name").and_then(Value::as_str)==Some(name.as_str())
+            || (d.get("kind").and_then(Value::as_str)==Some(kind)
+                && d.get("url").and_then(Value::as_str).is_some_and(|u|u.trim_end_matches('/')==url.trim_end_matches('/')))
+        ).collect();
+        if matches.len()>1 {
+            errors.push(format!("duplicate {kind} downloaders for {url} ({}); nyams updated the first and did not create another — remove the duplicate in HolyArrs",matches.iter().filter_map(|d|d.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(existing)=matches.first(){
             if let Some(id)=existing.get("id").and_then(Value::as_i64){
-                let mut merged=existing.clone();
-                if let (Some(o),Some(s))=(merged.as_object_mut(),spec.as_object()){for(k,v)in s{o.insert(k.clone(),v.clone());}}
+                let mut merged=(*existing).clone();
+                if let (Some(o),Some(sp))=(merged.as_object_mut(),spec.as_object()){
+                    for(k,v)in sp{
+                        // Adopted downloader keeps its own name.
+                        if k=="name" && existing.get("name").and_then(Value::as_str).is_some_and(|n|n!=name) { continue; }
+                        o.insert(k.clone(),v.clone());
+                    }
+                }
                 match req(t,"HolyArrs","PUT",&format!("{base}/downloaders/{id}"),key,Some(merged)){Ok(_)=>notes.push(format!("downloader {name}")),Err(e)=>errors.push(format!("downloader {name}: {e}"))}
                 let _=req(t,"HolyArrs","POST",&format!("{base}/downloaders/{id}/test"),key,None);
             }
         }else{
             match req(t,"HolyArrs","POST",&format!("{base}/downloaders"),key,Some(spec)){Ok(v)=>{notes.push(format!("downloader {name}"));if let Some(id)=v.get("id").and_then(Value::as_i64){let _=req(t,"HolyArrs","POST",&format!("{base}/downloaders/{id}/test"),key,None);}},Err(e)=>errors.push(format!("downloader {name}: {e}"))}
         }
+    }
     }
     // Prowlarr bridge for indexers
     if service_enabled(app,"prowlarr") && !app.cfg.prowlarr_api_key.trim().is_empty(){
@@ -157,7 +225,7 @@ fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Str
     else{format!("HolyArrs: wiring failed: {}; done: {}",errors.join("; "),notes.join(", "))}
 }
 
-fn reconcile_scryer(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->String{
+fn reconcile_scryer(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>,is_primary:bool)->String{
     let port=app.cfg.scryer_host_port();
     let url=format!("http://127.0.0.1:{port}/graphql");
     let gql=|query:&str,vars:Value,token:&str|->Result<Value,String>{
@@ -199,8 +267,14 @@ fn reconcile_scryer(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Strin
         let vars=json!({"i":{"name":"Prowlarr (NYAMS)","providerType":"prowlarr","isEnabled":true,"enableInteractiveSearch":true,"enableAutoSearch":true,"config":[{"key":"base_url","stringValue":"http://prowlarr:9696"},{"key":"api_key","secretValue":app.cfg.prowlarr_api_key}]}});
         match gql(q,vars,&token){Ok(_)=>notes.push("Prowlarr indexer".into()),Err(e) if e.contains("exist")||e.contains("duplicate")=>notes.push("Prowlarr indexer present".into()),Err(e)=>errors.push(format!("indexer: {e}"))}
     }
-    // download client qBit via plugin type qbittorrent, fallback Weaver note
-    if service_enabled(app,"qbittorrent"){
+    // Download client qBit via plugin type qbittorrent. Primary
+    // only: a trial/fallback Scryer must not grab, so no client is
+    // created for it (an existing client from a previous primary
+    // stint has no documented disable mutation; whole-stack start
+    // does not start a fallback Scryer).
+    if !is_primary {
+        notes.push("download client not wired (not primary; cannot grab)".into());
+    } else if service_enabled(app,"qbittorrent"){
         let q="mutation($i:CreateDownloadClientConfigInput!){createDownloadClientConfig(input:$i){id name}}";
         let vars=json!({"i":{"name":"qBittorrent (NYAMS)","clientType":"qbittorrent","isEnabled":true,"config":[{"key":"base_url","stringValue":"http://qbittorrent:8081"},{"key":"username","stringValue":"admin"},{"key":"password","secretValue":app.cfg.qbittorrent_password}]}});
         match gql(q,vars,&token){Ok(_)=>notes.push("qBit download client".into()),Err(e)=>errors.push(format!("qBit client (install qBit WASM plugin in Scryer if missing): {e}"))}

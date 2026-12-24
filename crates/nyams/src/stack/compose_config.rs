@@ -221,6 +221,8 @@ pub(crate) fn compose_config_from(
         holyarrs_port: cfg.holyarrs_host_port(),
         scryer_port: cfg.scryer_host_port(),
         holyarrs_metadata_mode: cfg.holyarrs_metadata_mode.clone(),
+        holyarrs_allow_fakeip: cfg.holyarrs_allow_fakeip,
+        holyarrs_tmdb_token_set: !cfg.holyarrs_tmdb_token.trim().is_empty(),
         unpackerr: set.contains("unpackerr"),
         recyclarr: set.contains("recyclarr"),
         // Legacy Watchtower is removed, not configurable: never render

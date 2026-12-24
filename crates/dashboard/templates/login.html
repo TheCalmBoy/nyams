@@ -3,31 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#111827">
+<meta name="theme-color" content="#0d1117">
 <title>Sign in · NYAMS</title>
 <style nonce="{{NONCE}}">
   :root { color-scheme: dark; }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#111827; color:#e5e7eb;
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0d1117; color:#e8edf5;
          font:16px/1.5 system-ui, sans-serif; }
-  main { width:min(360px, calc(100vw - 32px)); }
+  main { width:min(360px, calc(100vw - 32px)); min-width:0; }
   h1 { font-size:22px; margin:0 0 4px; }
-  p { color:#9ca3af; margin:0 0 20px; font-size:14px; }
+  p { color:#a7b3c4; margin:0 0 20px; font-size:14px; overflow-wrap:break-word; }
+  #hint { overflow-wrap:anywhere; }
   .error { background:#7f1d1d; color:#fecaca; border-radius:8px; padding:10px 12px; margin:0 0 16px; font-size:14px; }
   .error a { color:inherit; font-weight:600; overflow-wrap:anywhere; }
   label { display:block; font-size:14px; margin-bottom:6px; }
-  .row { display:flex; gap:8px; }
-  input { flex:1; min-height:44px; padding:0 12px; border-radius:8px; border:1px solid #374151;
-          background:#1f2937; color:inherit; font-size:16px; }
-  input:focus-visible, button:focus-visible { outline:2px solid #60a5fa; outline-offset:2px; }
-  button { min-height:44px; padding:0 16px; border-radius:8px; border:1px solid #374151;
-           background:#1f2937; color:inherit; cursor:pointer; }
-  button[type=submit] { width:100%; margin-top:16px; background:#2563eb; border-color:#2563eb; font-weight:600; }
+  .row { display:flex; gap:8px; min-width:0; }
+  input { flex:1 1 auto; min-width:0; min-height:44px; padding:0 12px; border-radius:8px; border:1px solid #26303d;
+          background:#0a0e13; color:inherit; font-size:16px; }
+  input:focus-visible, button:focus-visible { outline:2px solid #7ea6ff; outline-offset:2px; }
+  button { flex:none; min-height:44px; padding:0 16px; border-radius:8px; border:1px solid #26303d;
+           background:#151b24; color:inherit; cursor:pointer; touch-action:manipulation; }
+  button[type=submit] { width:100%; margin-top:16px; background:#2456c8; border-color:#2456c8; color:#fff; font-weight:600; }
 </style>
 </head>
 <body>
 <main>
-  <h1>NYAMS</h1>
-  <p>Enter the admin password to open the dashboard.</p>
+  <h1>Nyams</h1>
+  <p>Media stack manager. Enter the admin password to open the dashboard.</p>
   {{ERROR}}
   <form method="post" action="/login">
     <input type="hidden" name="csrf" value="{{CSRF}}">
@@ -38,7 +40,7 @@
              autocomplete="current-password" aria-describedby="hint">
       <button type="button" id="toggle" aria-pressed="false" aria-controls="password">Show</button>
     </div>
-    <p id="hint">Stored as <code>NYAMS_ADMIN_PASSWORD</code> in <code>~/.config/nyams/.env</code>. No username — this is a single-admin tool.</p>
+    <p id="hint">Password only — no username. This is a single-admin tool on your own machine.</p>
     <button type="submit">Sign in</button>
   </form>
 </main>

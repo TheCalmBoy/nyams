@@ -63,7 +63,7 @@ pub fn proxy_bypasses_host(no_proxy: &str, host: &str) -> bool {
 /// Patterns that must bypass a persisted proxy (wildcard syntax):
 /// own services are never proxied; bare service names are not
 /// recognised by the local-address check.
-pub const PROXY_BYPASS_HOSTS: [&str; 18] = [
+pub const PROXY_BYPASS_HOSTS: [&str; 21] = [
     "host.containers.internal",
     "host.docker.internal",
     "192.168.*",
@@ -82,12 +82,15 @@ pub const PROXY_BYPASS_HOSTS: [&str; 18] = [
     "ferrofin",
     "seerr",
     "flaresolverr",
+    "holyarrs",
+    "unarr",
+    "scryer",
 ];
 
 /// Core bypass hosts as one value; full list enumerates 172.16/12 +
 /// CGNAT ranges (wildcards cannot express ranges; `172.*` would
 /// bypass public addresses).
-pub const PROXY_BYPASS_FILTER: &str = "host.containers.internal,host.docker.internal,192.168.*,10.*,localhost,127.0.0.1,127.*,::1,sonarr,radarr,lidarr,prowlarr,qbittorrent,bazarr,jellyfin,ferrofin,seerr,flaresolverr";
+pub const PROXY_BYPASS_FILTER: &str = "host.containers.internal,host.docker.internal,192.168.*,10.*,localhost,127.0.0.1,127.*,::1,sonarr,radarr,lidarr,prowlarr,qbittorrent,bazarr,jellyfin,ferrofin,seerr,flaresolverr,holyarrs,unarr,scryer";
 
 /// Old persisted regex: recognise/replace only, never written again.
 const OLD_PROXY_BYPASS_REGEX: &str = r"^(host\.containers\.internal|192\.168\..*|10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|localhost|127\.0\.0\.1|::1|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*|sonarr|radarr|lidarr|prowlarr|qbittorrent|bazarr|jellyfin|seerr|flaresolverr)$";

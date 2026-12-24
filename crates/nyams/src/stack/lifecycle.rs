@@ -24,6 +24,52 @@ pub(super) fn append(out: &mut String, text: &str) {
     out.push_str(text);
 }
 
+/// Whole-stack operations (no services named) act on the desired
+/// set minus the fallback Arr stack's grabbing services: a whole
+/// `nyams start` must never restart fallback grabbing alongside
+/// the primary (the 0.3.5 real-stack failure). Explicitly named
+/// services pass through untouched — naming the fallback is the
+/// trial/browse path, and reconcile still disables its download
+/// clients while it is not primary.
+pub(super) fn expand_whole_stack(
+    app: &App,
+    requested: &[String],
+    desired: &[String],
+) -> (Vec<String>, Option<String>) {
+    if !requested.is_empty() {
+        return (requested.to_vec(), None);
+    }
+    let fallback: Vec<&str> = super::enabled_set(&app.cfg)
+        .map(|set| super::fallback_grabbing_services(&app.cfg, &set))
+        .unwrap_or_default();
+    let excluded: Vec<String> = desired
+        .iter()
+        .filter(|svc| fallback.contains(&svc.as_str()))
+        .cloned()
+        .collect();
+    if excluded.is_empty() {
+        return (Vec::new(), None);
+    }
+    let services: Vec<String> = desired
+        .iter()
+        .filter(|svc| !fallback.contains(&svc.as_str()))
+        .cloned()
+        .collect();
+    let primary = super::enabled_set(&app.cfg)
+        .map(|set| super::effective_primary_arr(&app.cfg, &set).to_string())
+        .unwrap_or_else(|_| "arr".to_string());
+    (
+        services,
+        Some(format!(
+            "info: fallback {} not started by whole-stack operation \
+             ({primary} is primary; its data is kept and reconcile \
+             disables its download clients so it cannot grab — start \
+             it explicitly by name to browse/trial it)",
+            excluded.join(", ")
+        )),
+    )
+}
+
 fn append_warnings(out: &mut String, rendered: &Rendered) {
     for warning in &rendered.warnings {
         append(out, &format!("warning: {warning}"));
@@ -102,6 +148,11 @@ pub fn start(app: &App, services: &[String]) -> Result<String, String> {
             return Ok(out);
         }
     }
+    let (services, fallback_note) =
+        expand_whole_stack(app, &services, &rendered.desired.services);
+    if let Some(note) = fallback_note {
+        append(&mut out, &note);
+    }
     let tenants = vpn_tenants(app, &rendered.desired.services);
     let gluetun_named = services.iter().any(|s| s == "gluetun");
     let services = expand_gluetun_tenants(&services, &rendered.desired.services, &tenants);
@@ -166,6 +217,11 @@ pub fn recycle(app: &App, services: &[String]) -> Result<String, String> {
             unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
             rendered.desired.services.join(", ")
         ));
+    }
+    let (services, fallback_note) =
+        expand_whole_stack(app, &services, &rendered.desired.services);
+    if let Some(note) = fallback_note {
+        append(&mut out, &note);
     }
     let tenants = vpn_tenants(app, &rendered.desired.services);
     let services = expand_gluetun_tenants(&services, &rendered.desired.services, &tenants);
@@ -311,6 +367,11 @@ pub fn restart(app: &App, services: &[String]) -> Result<String, String> {
             append(&mut out, &crate::autostart::ensure_dashboard(app));
             return Ok(out);
         }
+    }
+    let (services, fallback_note) =
+        expand_whole_stack(app, &services, &rendered.desired.services);
+    if let Some(note) = fallback_note {
+        append(&mut out, &note);
     }
     let tenants = vpn_tenants(app, &rendered.desired.services);
     let services = expand_gluetun_tenants(&services, &rendered.desired.services, &tenants);

@@ -1483,3 +1483,38 @@ fn arr_alternatives_catalog_render() {
     }
     assert!(!y.contains("HOLYARRS_TMDB_TOKEN:"), "secret in env\n{y}");
 }
+
+#[test]
+fn seerr_scryer_healthchecks_use_in_image_wget_not_curl() {
+    // Both images lack curl: a curl healthcheck marked them
+    // unhealthy while their APIs answered 200.
+    let mut c = minimal();
+    c.seerr = true;
+    c.scryer = true;
+    let y = render(&c).unwrap().compose_yaml;
+    let seerr = service_block(&y, "seerr");
+    assert!(seerr.contains("wget"), "{seerr}");
+    assert!(seerr.contains("/api/v1/settings/public"), "{seerr}");
+    assert!(!seerr.contains("curl"), "{seerr}");
+    let scryer = service_block(&y, "scryer");
+    assert!(scryer.contains("wget"), "{scryer}");
+    assert!(scryer.contains("127.0.0.1:8080/health"), "{scryer}");
+    assert!(!scryer.contains("\"curl\""), "{scryer}");
+}
+
+#[test]
+fn holyarrs_fakeip_and_tmdb_secret_file_env_are_conditional() {
+    let mut c = minimal();
+    c.holyarrs = true;
+    let y = render(&c).unwrap().compose_yaml;
+    let block = service_block(&y, "holyarrs");
+    // No TMDB token configured: no dangling secret-file reference.
+    assert!(!block.contains("FILE__HOLYARRS_TMDB_KEY"), "{block}");
+    assert!(!block.contains("HOLYARRS_ALLOW_FAKEIP"), "{block}");
+    c.holyarrs_tmdb_token_set = true;
+    c.holyarrs_allow_fakeip = true;
+    let y = render(&c).unwrap().compose_yaml;
+    let block = service_block(&y, "holyarrs");
+    assert!(block.contains("FILE__HOLYARRS_TMDB_KEY: /config/secrets/tmdb-token"), "{block}");
+    assert!(block.contains("HOLYARRS_ALLOW_FAKEIP: \"1\"") || block.contains("HOLYARRS_ALLOW_FAKEIP: 1"), "{block}");
+}

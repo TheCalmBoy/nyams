@@ -4,23 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0f1420">
+<meta name="theme-color" content="#0b0f17">
 <title>Nyams · Overview</title>
 <script nonce="{{NONCE}}">try{var t=localStorage.getItem("nyams-theme");if(t)document.documentElement.dataset.theme=t;
 else if(matchMedia("(prefers-color-scheme: light)").matches)document.documentElement.dataset.theme="light";}catch(e){}</script>
 <style>
-:root{color-scheme:dark;--bg:#0b0f17;--bg2:#0e1420;--surface:#131b29;--surface2:#182338;--rule:#26334d;--text:#eef2fa;--muted:#9fb0c9;--accent:#7ea6ff;--accent-bg:#2b4fae;--on-accent:#fff;--green:#5fd598;--amber:#f2c879;--red:#ff9d94;--danger-bg:#4a2326;--radius:14px;font-family:ui-sans-serif,system-ui,"Segoe UI",sans-serif}
-html[data-theme="light"]{color-scheme:light;--bg:#eef1f6;--bg2:#e6ebf3;--surface:#fff;--surface2:#eef2f8;--rule:#c9d4e4;--text:#172338;--muted:#4c5d76;--accent:#2450b8;--accent-bg:#2450b8;--green:#14663f;--amber:#7a4d00;--red:#9c2b2b;--danger-bg:#fdeceb}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(1100px 520px at 78% -10%,#1c2c52 0,transparent 60%),var(--bg);color:var(--text);line-height:1.45}
-html[data-theme="light"] body{background:var(--bg)}
+:root{color-scheme:dark;--bg:#0d1117;--bg2:#10161f;--surface:#151b24;--surface2:#1c242f;--inset:#0a0e13;--rule:#26303d;--border-strong:#3a4656;--text:#e8edf5;--muted:#a7b3c4;--faint:#8b98ab;--accent:#7ea6ff;--accent-bg:#2456c8;--on-accent:#fff;--green:#5fd598;--amber:#f2c879;--red:#ff9d94;--danger-bg:#3a1d1a;--ok-bg:#14301f;--warn-bg:#33270f;--radius:8px;--radius-lg:12px;font-family:ui-sans-serif,system-ui,"Segoe UI",sans-serif}
+html[data-theme="light"]{color-scheme:light;--bg:#f4f6f9;--bg2:#eef1f6;--surface:#fff;--surface2:#eef1f6;--inset:#fff;--rule:#d3dae4;--border-strong:#aeb9c8;--text:#172338;--muted:#4c5d76;--faint:#5b6b82;--accent:#2450b8;--accent-bg:#2450b8;--green:#14663f;--amber:#7a4d00;--red:#9c2b2b;--danger-bg:#fdeceb;--ok-bg:#e6f4ec;--warn-bg:#fbf0d9}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);line-height:1.45}
 a{color:var(--accent)}button,input,select{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
-.skip{position:absolute;left:-999px;top:0;background:var(--surface);padding:10px 14px;z-index:40}.skip:focus{left:8px;top:8px}
+a.skip{position:absolute;left:-999px;top:0;background:var(--surface);padding:10px 14px;z-index:40}a.skip:focus{left:8px;top:8px}
 /* ---- shell: sidebar + content (desktop-first) ---- */
 .shell{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
-aside.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px;padding:22px 16px;border-right:1px solid var(--rule);background:color-mix(in srgb,var(--bg2) 88%,transparent);backdrop-filter:blur(8px)}
+aside.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px;padding:22px 16px;border-right:1px solid var(--rule);background:var(--bg2)}
 .brand{font-weight:850;letter-spacing:.08em;font-size:20px;padding:2px 10px 4px}.brand small{display:block;font-weight:450;letter-spacing:0;color:var(--muted);font-size:12.5px;margin-top:2px}
-.brand .mark{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#3b6fe0,#7ea6ff);color:#fff;margin-right:9px;vertical-align:-8px;font-size:16px}
+.brand .mark{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:9px;background:var(--accent-bg);color:#fff;margin-right:9px;vertical-align:-8px;font-size:16px}
 nav{display:grid;gap:4px;margin-top:20px}nav a{min-height:44px;display:flex;align-items:center;gap:11px;padding:9px 12px;color:var(--muted);text-decoration:none;border-radius:10px;font-weight:550}
 nav a svg{width:18px;height:18px;flex:none}nav a:hover{color:var(--text);background:var(--surface2)}
 nav a[aria-current="page"]{color:var(--text);background:var(--surface2);box-shadow:inset 3px 0 0 var(--accent)}
@@ -39,8 +38,7 @@ h1{font-size:30px;margin:0;letter-spacing:-.02em;text-wrap:balance}h2{font-size:
 .btn.small{min-height:36px;padding:5px 11px;font-size:14px}.btn.ghost{background:transparent}
 .actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 /* ---- hero health ---- */
-.hero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:26px;align-items:center;border:1px solid var(--rule);border-radius:18px;padding:24px 28px;background:linear-gradient(120deg,var(--surface2),var(--surface) 55%);margin-bottom:22px}
-.ring{--p:72;width:118px;height:118px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(var(--amber) calc(var(--p)*1%),var(--surface2) 0);flex:none}
+.hero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:26px;align-items:center;border:1px solid var(--rule);border-radius:8px;padding:24px 28px;background:var(--surface);margin-bottom:22px}
 .ring-in{width:94px;height:94px;border-radius:50%;background:var(--surface);display:grid;place-content:center;text-align:center}
 .ring-in b{font-size:30px;line-height:1;font-variant-numeric:tabular-nums}.ring-in span{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
 .hero h2{font-size:23px;margin:0 0 4px}.hero p{margin:0;color:var(--muted);max-width:56ch}
@@ -156,7 +154,6 @@ aside.side{height:100dvh;overflow-y:auto;overflow-x:hidden}
 aside.side nav,aside.side .brand,.side-foot{flex:none}
 main:focus,h1:focus{outline:none}
 /* Health ring colour = verdict */
-.ring{--ring:var(--amber);background:conic-gradient(var(--ring) calc(var(--p)*1%),var(--surface2) 0)}
 .ring.ok{--ring:var(--green)}.ring.warn{--ring:var(--amber)}
 .ring.bad{--ring:var(--red)}.ring.neutral{--ring:var(--muted)}
 .ring-in b{font-size:26px}
@@ -362,6 +359,282 @@ dialog{max-height:92dvh;overflow:auto}
 @media (forced-colors:active){
   .badge.grade,.badge.migration,.op-row .sev,.conn-row .sev,.plan-preview,.dry-run{border:1px solid CanvasText}
 }
+
+/* ---- 0.3.7 antislop + real-screenshot bug fixes ----
+   Flat dark tokens, one accent (semantic green/amber/red only for
+   status text), radius <= 8px (circles only where the shape is the
+   meaning: dots, switch, health ring), no gradients/glass/glow,
+   no emoji icons. Text breaks at word boundaries; overflow-wrap:
+   anywhere is reserved for unbroken server strings (paths, ids,
+   error detail) so normal words never split mid-word in a narrow
+   column. Reference patterns: Umbrel Connections/staged apply,
+   Runtipi catalog cards/form fields, Arcane status truth/queue. */
+:where(div,section,article,aside,main,li,ul,ol,dl,dt,dd,p,h1,h2,h3,span,
+  button,a,label,td,th,summary,details,fieldset){min-width:0}
+.btn,nav a,.panel,.card,dialog,.arr-card,.plan-preview,.dry-run,.side-status,
+.mono,.field input,.field select,.toast,.err-banner,.ram-warn,pre.logs,
+.confirm-field input,.empty,.matrix tr,.act-detail pre{border-radius:8px}
+.badge,.pill,.chip,.sev,.migration-steps li{border-radius:6px}
+button,a,summary,input,select,label{touch-action:manipulation}
+.badge,.pill,.chip,.sev{overflow-wrap:normal;word-break:normal;hyphens:none}
+.svc-id h3,.catalog-id h3,.arr-card h3{overflow-wrap:break-word;word-break:normal}
+.svc-id p,.catalog-id p{white-space:normal;overflow:visible;display:block;
+  -webkit-line-clamp:none;overflow-wrap:break-word}
+.queue strong,.queue.doctor-list .what strong{overflow-wrap:break-word}
+html[data-theme="light"] .badge.warn{color:#fff}
+.num,.act-when,.feed .when,.matrix td.num{font-variant-numeric:tabular-nums}
+
+/* Backup matrix: scroll, never squeeze. The table keeps a readable
+   minimum width inside its labelled scroll region; short cells
+   (Included/Excluded/service names) never break mid-word, and the
+   Note column is capped so it cannot starve the rest. */
+.matrix-wrap{overflow-x:auto;overscroll-behavior-x:contain}
+.matrix{width:100%}
+.matrix-inclusion{min-width:720px;table-layout:fixed}
+.matrix-inclusion col.note{width:340px}
+.matrix-archives{min-width:920px}
+.matrix th,.matrix td{overflow-wrap:break-word;word-break:normal}
+.matrix-inclusion th[scope="row"],
+.matrix-inclusion td[data-label="Config"],
+.matrix-inclusion td[data-label="Data"],
+.matrix-inclusion td[data-label="Media"]{white-space:nowrap}
+.matrix td[data-label="Note"]{max-width:340px}
+.matrix-archives td[data-label="When"],
+.matrix-archives td[data-label="Size"],
+.matrix-archives td[data-label="Config"],
+.matrix-archives td[data-label="Media"],
+.matrix-archives td[data-label="Verified"]{white-space:nowrap}
+.matrix td.backup-file{overflow-wrap:anywhere;min-width:220px}
+@media (max-width:700px){
+  /* Stacked labelled rows (above) need no minimum table width. */
+  .matrix,.matrix-inclusion,.matrix-archives{min-width:0}
+  .matrix colgroup{display:none}
+  .matrix td[data-label="Note"]{max-width:none;width:auto}
+  .matrix td.backup-file{min-width:0}
+  .matrix-inclusion th[scope="row"],
+  .matrix-inclusion td[data-label="Config"],
+  .matrix-inclusion td[data-label="Data"],
+  .matrix-inclusion td[data-label="Media"],
+  .matrix-archives td[data-label="When"],
+  .matrix-archives td[data-label="Size"]{white-space:normal}
+}
+
+/* Service/catalog rows at narrow panel widths: identity gets the
+   full row (title + badges + description at readable width), then
+   status/port/RAM, then actions. No ~70px badge column. */
+@container (max-width:560px){
+  .svc{grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"id id" "status port" "ram ram" "actions actions";
+    row-gap:8px}
+  .svc-status{justify-self:start}
+  .svc-port{justify-self:end}
+  .svc .ram{text-align:left}
+  .svc-actions{justify-content:flex-start}
+}
+@media (max-width:560px){
+  .catalog-row{grid-template-columns:auto minmax(0,1fr)}
+  .catalog-actions{grid-column:1/-1;justify-content:flex-start}
+  .queue.doctor-list li{grid-template-columns:60px minmax(0,1fr)}
+  .feed li{grid-template-columns:10px minmax(0,1fr)}
+  .feed .when{grid-column:2;text-align:left}
+  .hero{padding:16px;gap:16px}
+  .chips{gap:6px}
+  .chip{padding:3px 9px;font-size:13px}
+}
+
+/* Top nav (<=900px): balanced grid cells, never one item centred
+   alone on its own row. Icons drop at phone width so labels and
+   count badges fit without squeezing. */
+@media (max-width:900px){
+  nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
+  nav a{justify-content:center;padding:8px 6px;gap:6px;white-space:nowrap}
+  nav a .badge{margin-left:0}
+  .side-foot{flex-wrap:wrap}
+}
+@media (max-width:640px){
+  nav{grid-template-columns:repeat(3,minmax(0,1fr))}
+  nav a svg{display:none}
+  nav a{font-size:14px}
+  .brand{font-size:18px}
+  .side-actions{flex-wrap:wrap}
+}
+@media (max-width:420px){
+  nav a{padding:8px 4px;font-size:13.5px}
+  h1{font-size:26px}
+  .hero-actions{grid-template-columns:1fr 1fr}
+}
+@media (forced-colors:active){
+  .matrix-wrap{border:1px solid CanvasText}
+}
+
+@media (max-width:640px){
+  .side-foot{flex:1 1 100%}
+  .side-actions{width:100%}
+  .side-actions .btn{flex:1;justify-content:center;white-space:nowrap}
+}
+.side-actions .btn{white-space:nowrap;justify-content:center}
+.nav-label{display:flex;align-items:center;gap:8px;flex:1;min-width:0}
+.nav-label .badge{margin-left:auto}
+@media (max-width:900px){
+  .nav-label{flex:none}
+  .nav-label .badge{margin-left:0}
+}
+
+/* ---- reference redesign (Beszel rows / Komodo detail / Arcane
+   stat filters / Runtipi catalog / Umbrel connections+staged apply /
+   Dockge one-word status): hierarchy first, flat neutral surfaces,
+   words over pills, dense but readable, no crushed text. ---- */
+body{font-size:14px}
+main{padding:24px;max-width:1200px}
+h1{font-size:22px;line-height:28px;font-weight:650}
+h2{font-size:15px;line-height:20px;font-weight:650}
+.sub{font-size:13px;margin:4px 0 16px}
+.panel,.card{border-radius:var(--radius-lg);padding:16px}
+.btn{border-radius:8px;min-height:40px}
+.btn:hover{border-color:var(--border-strong)}
+.brand .mark{background:var(--surface2);color:var(--muted);border:1px solid var(--rule);border-radius:8px}
+nav a{border-radius:8px;min-height:40px}
+.side-status{border:0;background:transparent;padding:4px 10px;font-size:12.5px}
+.side-status strong{font-size:13px}
+/* neutral letter tile, all services */
+.mono{width:36px;height:36px;border-radius:8px;background:var(--surface2);color:var(--muted);border:1px solid var(--rule);font-size:14px}
+/* status = dot + word, never a pill */
+.status-word{display:inline-flex;align-items:center;gap:7px;font-size:13px;white-space:nowrap;color:var(--muted)}
+.status-word.running,.status-word.ok{color:var(--green)}
+.status-word.warn{color:var(--amber)}
+.status-word.error,.status-word.stopped,.status-word.bad{color:var(--red)}
+.dot.warn{background:var(--amber)}.dot.off,.dot.unknown{background:transparent;border:1.5px solid var(--faint)}
+.dot.busy{background:var(--accent)}.dot.external{background:var(--faint)}
+.role-text{color:var(--faint);font-size:12.5px;font-weight:500;white-space:nowrap}
+.warn-word{color:var(--amber);font-size:12.5px;white-space:nowrap}
+/* service rows: one line of facts */
+.svc{padding:10px 12px;border-radius:8px}
+.svc.is-warn{box-shadow:inset 2px 0 0 var(--amber)}
+.svc.is-bad{box-shadow:inset 2px 0 0 var(--red)}
+.svc-id h3{font-size:14px;font-weight:600}
+.svc-id p{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svc-head{font-size:11px;letter-spacing:.06em;color:var(--faint)}
+.svc-port{font-family:ui-monospace,Consolas,"Liberation Mono",monospace;font-size:12.5px;color:var(--faint)}
+.svc-group{margin-bottom:16px}
+.more-menu{position:relative}
+.more-menu summary{list-style:none;cursor:pointer}
+.more-menu summary::-webkit-details-marker{display:none}
+.more-list{position:absolute;right:0;top:calc(100% + 4px);z-index:20;display:grid;gap:2px;
+  background:var(--surface2);border:1px solid var(--rule);border-radius:8px;padding:6px;min-width:170px}
+.more-list .btn{justify-content:flex-start;width:100%}
+/* stat tiles as filters (Arcane) */
+.stat-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(130px,100%),1fr));gap:10px;margin-bottom:14px}
+.stat-tile{display:grid;gap:2px;text-align:left;padding:12px 14px;border:1px solid var(--rule);
+  border-radius:var(--radius-lg);background:var(--surface);cursor:pointer;color:var(--text);min-height:64px}
+.stat-tile:hover{border-color:var(--border-strong)}
+.stat-tile.selected{border-color:var(--accent)}
+.stat-n{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.1}
+.stat-label{font-size:12px;color:var(--faint)}
+/* catalog cards (Runtipi): icon/name/one-liner/tags */
+.catalog-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:12px;margin-top:12px}
+.catalog-card{border:1px solid var(--rule);border-radius:var(--radius-lg);padding:14px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.catalog-card.is-primary{border-color:var(--accent)}
+.catalog-card-head{display:flex;align-items:center;gap:10px;min-width:0}
+.catalog-card-head h3{margin:0;font-size:15px;overflow-wrap:break-word}
+.catalog-one{margin:0;color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.catalog-meta{margin:0;color:var(--faint);font-size:12.5px;overflow-wrap:break-word}
+.catalog-card-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:6px}
+/* overview summary / open / facts */
+.stack-summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:18px;align-items:start;margin-bottom:16px}
+.facts{display:flex;flex-wrap:wrap;gap:6px 18px;margin:12px 0 0;color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+.facts .dot{display:inline-block;vertical-align:0}
+.summary-actions{display:grid;gap:8px;min-width:170px}
+.summary-actions .btn{justify-content:center}
+.open-list{list-style:none;margin:0;padding:0;display:grid}
+.open-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:12px;align-items:center;
+  padding:10px 4px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent)}
+.open-row:last-child{border-bottom:0}
+.open-id{min-width:0;overflow-wrap:break-word}
+.open-meta{display:block;color:var(--faint);font-size:12.5px;font-variant-numeric:tabular-nums}
+.panel-link{margin:12px 0 0}
+.cols{gap:16px}.rail{gap:16px}
+/* fix cards: left edge severity, plain title, one fix button */
+.queue li.fix-card{border-left:3px solid var(--amber);padding:10px 12px;background:var(--surface2);border-radius:0 8px 8px 0}
+.queue li.fix-card.bad{border-left-color:var(--red)}
+.qn{background:transparent;border:0;width:auto;height:auto;color:var(--amber)}
+.qn.bad{color:var(--red)}
+/* operation + connection rows */
+.op-row,.conn-row{border-radius:8px}
+.conn-row.is-warn{box-shadow:inset 2px 0 0 var(--amber)}
+.conn-row.is-bad{box-shadow:inset 2px 0 0 var(--red)}
+.conn-main .status-word{margin-left:8px}
+.conn-host{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+.op-icon{display:inline-grid;place-items:center;width:22px;height:22px;border:1px solid var(--rule);
+  border-radius:50%;margin-right:8px;font-size:12px;vertical-align:-5px;color:var(--muted)}
+.op-icon.ok{color:var(--green);border-color:var(--green)}
+.op-icon.bad{color:var(--red);border-color:var(--red)}
+.op-icon.warn{color:var(--amber);border-color:var(--amber)}
+.op-main .status-word{margin-left:8px}
+.sev{border:0!important;padding:0!important;text-transform:none;letter-spacing:0;font-size:13px}
+.queue.doctor-list .sev{border:0;text-align:left}
+/* settings sub-nav + staged save bar (Beszel/Umbrel) */
+.settings-layout{display:grid;grid-template-columns:200px minmax(0,1fr);gap:20px;align-items:start}
+.settings-nav{display:grid;gap:2px;position:sticky;top:24px}
+.settings-nav-item{display:flex;align-items:center;gap:8px;min-height:40px;padding:8px 12px;text-align:left;
+  border:0;border-radius:8px;background:transparent;color:var(--muted);cursor:pointer;font:inherit}
+.settings-nav-item:hover{background:var(--surface2);color:var(--text)}
+.settings-nav-item.selected{background:var(--surface2);color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
+.settings-nav-item .badge{margin-left:auto}
+.settings-pane{min-width:0;max-width:860px}
+.save-bar{margin-top:18px;border-top:1px solid var(--rule);padding-top:14px}
+.danger-card{border-color:var(--red)}
+.form-grid{grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
+.field input,.field select{background:var(--inset);border-radius:8px;min-height:40px}
+.field label{font-size:13px;color:var(--text);font-weight:550}
+/* manage = right drawer (Komodo/Dockge), list stays behind */
+dialog{border-radius:var(--radius-lg);box-shadow:0 16px 48px rgb(0 0 0/.5)}
+#manage-title{font-size:18px}
+@media (min-width:641px){
+  dialog:has(>#manage-title){margin:0 0 0 auto;height:100dvh;max-height:100dvh;width:min(560px,92vw);
+    max-width:min(560px,92vw);border-radius:0;border-right:0}
+}
+@media (max-width:1000px){
+  .settings-layout{grid-template-columns:1fr}
+  .settings-nav{display:flex;flex-wrap:wrap;position:static}
+  .settings-nav-item{flex:1 1 auto;justify-content:center}
+  .settings-pane{max-width:none}
+}
+@media (max-width:700px){
+  main{padding:16px 12px 48px}
+  .stack-summary{grid-template-columns:1fr}
+  .summary-actions{grid-template-columns:1fr 1fr;min-width:0}
+  .open-row{grid-template-columns:auto minmax(0,1fr) auto}
+  .open-row .status-word{grid-column:2}
+  .svc-id p{white-space:normal}
+}
+@media (forced-colors:active){
+  .status-word,.role-text,.warn-word{color:CanvasText}
+  .stat-tile.selected,.catalog-card.is-primary{border:2px solid CanvasText}
+  .queue li.fix-card{border-left:3px solid CanvasText}
+}
+
+/* status column fits the full vocabulary word without touching port */
+.svc-head,.svc{grid-template-columns:minmax(190px,1.4fr) 172px 64px 112px auto}
+@container (max-width:900px){
+  .svc-head{display:none}
+  .svc{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"id status" "port ram" "actions actions";row-gap:6px}
+  .svc-actions{justify-content:flex-start;flex-wrap:wrap}
+}
+
+.form-grid{align-items:start}.field input,.field select{height:42px}
+
+@container (max-width:560px){
+  .svc{grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"id id" "status port" "ram ram" "actions actions";row-gap:8px}
+  .svc-status{justify-self:start}.svc-port{justify-self:end}
+  .svc-id p{white-space:normal}
+}
+@media (max-width:700px){
+  .open-row{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"tile id open" "tile status open"}
+  .open-row .mono{grid-area:tile}.open-id{grid-area:id}
+  .open-row .status-word{grid-area:status;white-space:normal}
+  .open-row .btn{grid-area:open}
+}
 </style>
 </head>
 <body>
@@ -456,12 +729,13 @@ const guard = document.createElement("style");
 guard.textContent = `
 .queue-text,.feed-text,.hero-text,.queue .what,.act-detail,.svc-status,.svc-port,
 .ram,.panel,.card,.hero,.rail,.cols>*,.side-status,.brand{min-width:0}
-.queue strong,.queue p,.feed strong,.feed p,.act-op,.act-detail p,.act-detail pre,
-.hero h2,.hero p,.desc,.err-banner,.toast span,.path,.kv dd,.doc-fix,dialog h2,
-.side-host,.empty,.sub,h1,h2,details summary{overflow-wrap:anywhere}
-.btn{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.queue strong,.feed strong,.act-op,.hero h2,.hero p,.desc,.empty,.sub,
+h1,h2,details summary{overflow-wrap:break-word}
+.queue p,.feed p,.act-detail p,.act-detail pre,.err-banner,.toast span,.path,
+.kv dd,.doc-fix,dialog h2,.side-host{overflow-wrap:anywhere}
+.btn{max-width:100%;white-space:normal;overflow-wrap:break-word}
 .queue .btn{text-align:left}
-.chip{max-width:100%;min-width:0;overflow-wrap:anywhere}
+.chip{max-width:100%;min-width:0;overflow-wrap:break-word}
 .toast{max-width:min(92vw,560px)}
 .toast span{min-width:0;flex:1 1 auto}
 .toast-x{flex:none}
@@ -470,7 +744,7 @@ guard.textContent = `
 .feed li{grid-template-columns:10px minmax(0,1fr) minmax(0,auto)}
 .feed .when{white-space:normal;text-align:right;overflow-wrap:anywhere}
 .act-when{white-space:normal;overflow-wrap:anywhere}
-.act-row .sev,.pill{white-space:normal;overflow-wrap:anywhere;text-align:center}
+.act-row .sev,.pill{white-space:normal;overflow-wrap:normal;word-break:normal;text-align:center}
 .ram .num{overflow-wrap:anywhere}
 .gauge b{min-width:0;text-align:right;overflow-wrap:anywhere}
 .kv{grid-template-columns:minmax(0,auto) minmax(0,1fr)}
@@ -488,12 +762,14 @@ dialog .desc{white-space:pre-wrap;overflow-wrap:anywhere}
 .freshness{overflow-wrap:anywhere;min-width:0}
 .freshness .btn{flex:none}
 .op-row,.conn-row,.plan-step,.backup-row,.upd-row{min-width:0}
-.op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:anywhere}
-.op-label,.op-detail,.conn-detail,.plan-detail,.backup-file,.upd-detail{overflow-wrap:anywhere}
+.op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:break-word}
+.op-label{overflow-wrap:break-word}
+.op-detail,.conn-detail,.plan-detail,.backup-file,.upd-detail{overflow-wrap:anywhere}
 .op-actions,.conn-actions,.backup-actions,.upd-actions{display:flex;flex-wrap:wrap;gap:8px;min-width:0;max-width:100%}
-.badge.grade,.badge.migration{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+.badge.grade,.badge.migration{white-space:normal;overflow-wrap:normal;word-break:normal;max-width:100%}
 .matrix-wrap{max-width:100%;min-width:0}
-.matrix td,.matrix th{overflow-wrap:anywhere;min-width:0}
+.matrix td,.matrix th{overflow-wrap:break-word;min-width:0}
+.matrix td.backup-file{overflow-wrap:anywhere}
 .diff-old,.diff-new{overflow-wrap:anywhere;min-width:0}
 `;
 document.head.appendChild(guard);
@@ -733,6 +1009,30 @@ function normalizeState(s) {
 
 const fmtBytes = n => (n == null || !Number.isFinite(n) || n < 0) ? "—" : new Intl.NumberFormat(undefined, { style: "unit", unit: n >= 1e9 ? "gigabyte" : "megabyte", maximumFractionDigits: 1 }).format(n / (n >= 1e9 ? 1e9 : 1e6));
 
+/* Human dates, never raw epochs. Backend timestamps arrive as epoch
+   seconds/ms (number or numeric string), ISO strings, or already-
+   human text ("2026-12-24 10:02 UTC", "queued"). Epoch/ISO values
+   render via Intl in the viewer's locale/timezone; anything that is
+   not a recognisable timestamp is shown verbatim, never guessed. */
+function fmtWhen(v) {
+  if (v === undefined || v === null || v === "") return "";
+  let ms = null;
+  if (typeof v === "number" || /^\d+(\.\d+)?$/.test(String(v).trim())) {
+    const n = Number(v);
+    /* Plausible epoch range only (2001..2286 in s, or ms): a small
+       number is a count/version, not a date — leave it alone. */
+    if (n >= 1e9 && n < 1e11) ms = n * 1000;
+    else if (n >= 1e12 && n < 1e14) ms = n;
+    else return String(v);
+  } else {
+    const t = Date.parse(String(v));
+    if (!Number.isFinite(t)) return String(v);
+    ms = t;
+  }
+  return new Intl.DateTimeFormat(undefined,
+    { dateStyle: "medium", timeStyle: "short" }).format(new Date(ms));
+}
+
 /* Aggregate CPU/RAM/disk honesty. Backend contract (0.2.8): when
    podman ps/stats did not answer, resources.cpuPercent /
    memoryBytes (and the machine.cpu.percent / machine.ram.usedBytes
@@ -786,10 +1086,69 @@ function useRoute() {
   return route;
 }
 
-function Pill({ s }) {
-  const label = !s.enabled ? "Disabled" : s.mode === "external" ? "External" : s.state === "running" ? "Running" : s.state === "stopped" ? "Stopped" : s.state;
-  const cls = !s.enabled ? "disabled" : s.mode === "external" ? "external" : s.state;
-  return html`<span class="pill"><span class="dot ${cls}" aria-hidden="true"></span>${label}</span>`;
+/* One status vocabulary everywhere (spec 3.7): desired state (the
+   switch) is never conflated with observed state (this word).
+   Unknown/stale is said out loud, never rendered as OK or blank. */
+function statusView(s, engineDown) {
+  if (!s.enabled) return { label: "Off (data kept)", cls: "off" };
+  if (s.mode === "external") return { label: "External", cls: "external" };
+  const st = normStatus(s.state);
+  if (engineDown || st === "unknown" || !st)
+    return { label: "Unknown — may be stale", cls: "unknown" };
+  if (st === "running") return { label: "Running", cls: "running" };
+  if (st === "degraded" || st === "warn" || st === "warning")
+    return { label: "Degraded", cls: "warn" };
+  if (st === "starting" || st === "restarting" || st === "created")
+    return { label: "Starting", cls: "busy" };
+  if (st === "stopped" || st === "exited" || st === "dead")
+    return { label: "On, stopped", cls: "stopped" };
+  if (st === "failed" || st === "error" || st === "unreachable")
+    return { label: "Failed", cls: "error" };
+  return { label: s.state, cls: st };
+}
+function Pill({ s, engineDown }) {
+  const v = statusView(s, engineDown);
+  return html`<span class="status-word ${v.cls}"><span class="dot ${v.cls}" aria-hidden="true"></span>${v.label}</span>`;
+}
+/* Display names + plain-language copy: ids and env-var syntax never
+   reach the user as instructions (spec 3.1.6, 4.3). Backend detail
+   strings that mention CONNECTIONS=... are rewritten to the choice
+   the user actually has; the technical original stays out of the row. */
+const DISPLAY_NAMES = { qbittorrent: "qBittorrent", holyarrs: "HolyArrs",
+  flaresolverr: "FlareSolverr", sabnzbd: "SABnzbd", unpackerr: "Unpackerr",
+  recyclarr: "Recyclarr", watchtower: "Watchtower", arr: "Original Arr" };
+function displayName(name, services) {
+  const raw = str(name);
+  const svc = (services || []).find(x =>
+    str(x.name).toLowerCase() === raw.toLowerCase() ||
+    str(x.title).toLowerCase() === raw.toLowerCase());
+  if (svc && svc.title) return svc.title;
+  return DISPLAY_NAMES[raw.toLowerCase()] ||
+    raw.replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+}
+const KIND_LABELS = { "download-client": "Download client",
+  "media-server": "Media server", "arr-stack": "Arr stack",
+  "indexer": "Indexer", "subtitle-source": "Subtitles",
+  "metadata": "Metadata", "requests": "Requests", "connection": "Connection" };
+function kindLabel(k) { return KIND_LABELS[normStatus(k)] ||
+  str(k).replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase()); }
+function plainDetail(text) {
+  return str(text)
+    .replace(/\s*[—-]\s*pin it with CONNECTIONS=[^\s]+ to make the choice explicit/gi,
+      " — it follows the fallback until the primary can be wired in")
+    .replace(/pin one with CONNECTIONS=[^\s]+ or change the primary/gi,
+      "choose a supported provider or change the primary in Services")
+    .replace(/CONNECTIONS pins ([\w.-]+)=([\w-]+) but (\S+) is not enabled; the pin is kept for re-enable and the default is used meanwhile/gi,
+      "Your saved choice for $1 is not enabled; it is kept for when you re-enable it, and the default is used meanwhile")
+    .replace(/CONNECTIONS=[^\s]+/g, "your saved provider choice")
+    .replace(/\bCONNECTIONS\b/g, "saved provider choices")
+    .replace(/\bLAN_SERVICES\b/g, "LAN access setting")
+    .replace(/\bNYAMS_IMAGE_OVERRIDES\b/g, "image override setting")
+    .replace(/arr-stack/gi, "Arr stack")
+    .replace(/\b(holyarrs|unarr|scryer|bazarr|prowlarr|unpackerr|recyclarr|sonarr|radarr|lidarr|seerr|jellyfin|ferrofin|qbittorrent|sabnzbd|flaresolverr)\b/gi,
+      m => displayName(m))
+    .replace(/\barr\b/gi, "Original Arr")
+    .replace(/^primary /, "Primary ");
 }
 
 const normText = t => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -799,13 +1158,8 @@ function dedupeAttention(list) {
 }
 const jobSev = st => st === "succeeded" ? "ok" : (st === "failed" || st === "error") ? "bad"
   : (st === "running" || st === "queued" || st === "pending") ? "warn" : "skip";
-/* Monogram letter must stay legible on light brand colours (radarr amber etc). */
-const monoText = hex => {
-  const n = parseInt(hex.slice(1), 16), [r, g, b] = [n >> 16 & 255, n >> 8 & 255, n & 255]
-    .map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; });
-  return (.2126 * r + .7152 * g + .0722 * b) > .32 ? "#14100a" : "#fff";
-};
-const COLORS = { jellyfin: "#7b5cd6", ferrofin: "#e67e22", sonarr: "#2e9be6", radarr: "#e6b93d", lidarr: "#3fae6a", prowlarr: "#d65c5c", qbittorrent: "#4a7dd6", bazarr: "#c65cd6", seerr: "#5c8ad6", flaresolverr: "#d67b3d", holyarrs: "#c9a227", unarr: "#3fae8a", scryer: "#8a5cd6" };
+/* Letter tiles are one neutral tile for every service (spec 3.2):
+   identity comes from the name, not a 13-hue rainbow. */
 const ICONS = { overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', services: 'M4 6h16M4 12h16M4 18h16', connections: 'M7 7h4v4H7zM13 13h4v4h-4zM11 9h4a2 2 0 0 1 2 2v2M7 15H5a2 2 0 0 1-2-2v-2', activity: 'M3 12h4l3-8 4 16 3-8h4', settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2' };
 /* ---- media catalog: enabled set + primary + per-service LAN ----
    Media servers are a category, not a radio group: any subset may
@@ -917,7 +1271,7 @@ function setWithToggle(raw, service, on) {
 const ROLE_LABEL = { primary: "Primary", trial: "Trial", fallback: "Fallback", secondary: "Secondary", off: "Off" };
 function RoleBadge({ role }) {
   if (!role || role === "secondary") return null;
-  return html`<span class="badge role-${role}" title=${{
+  return html`<span class="role-text" title=${{
     primary: "Primary — new wiring targets this one",
     trial: "Trial side-by-side — not taking over automation",
     fallback: "Fallback — data kept, switch back any time",
@@ -964,7 +1318,10 @@ function gradeView(item) {
     ok: "grade-c", fair: "grade-c", poor: "grade-d", bad: "grade-f", shit: "grade-f" };
   if (letter) cls = `grade-${letter[0]}`;
   else if (wordCls[word.toLowerCase()]) cls = wordCls[word.toLowerCase()];
-  return { label: `Grade ${word}`, cls, title: note || `Catalog grade: ${word}` };
+  /* Backend may send the full phrase ("Grade 6 · checked …"):
+     never render "Grade Grade 6". */
+  return { label: /^grade\b/i.test(word) ? word : `Grade ${word}`, cls,
+           title: note || `Catalog grade: ${word}` };
 }
 /* Migration state: what actually happens to config/data when this
    catalog entry is enabled or made primary. Absent = no badge. */
@@ -1065,19 +1422,33 @@ function OperationsPanel({ d, act, busy }) {
   const { reported, items } = normalizeOperations(d);
   const queued = items.filter(o => normStatus(o.status) === "queued").length;
   const running = items.filter(o => normStatus(o.status) === "running").length;
+  const failed = items.filter(o => ["failed", "error"].includes(normStatus(o.status))).length;
+  const cancelled = items.filter(o => ["cancelled", "canceled"].includes(normStatus(o.status))).length;
+  const completed = items.filter(o => ["completed", "succeeded", "success"].includes(normStatus(o.status))).length;
   return html`<section class="panel ops-panel" aria-label="Operations">
     <h2>Operations ${items.length > 0 && html`<span class="badge" aria-hidden="true">${running} running · ${queued} queued</span>`}</h2>
     ${!reported && items.length === 0 && html`<p class="desc">No operations reported. This Nyams version does not report its operation queue yet — actions you run still land in the history below with their real result.</p>`}
     ${!reported && items.length > 0 && html`<p class="desc" role="status">Queue controls are not reported by this Nyams version, so cancel and retry are not offered here. This is the recorded history:</p>`}
     ${reported && items.length === 0 && html`<p class="desc">Queue is empty — nothing running or waiting.</p>`}
+    ${items.length > 0 && html`<p class="desc" role="status">Queue truth: ${running} running · ${queued} queued · ${failed} failed · ${cancelled} cancelled · ${completed} completed. Statuses are the recorded operation state, not a guess from container state.</p>`}
     ${items.length > 0 && html`<ul class="op-list">${items.map(op => {
       const { canCancel, canRetry } = reported ? operationActions(op.raw) : {};
-      const meta = [op.when, op.service, op.position > 0 ? `position ${op.position} in queue` : "",
+      const st = normStatus(op.status);
+      const word = { succeeded: "Completed", success: "Completed", completed: "Completed",
+        failed: "Failed", error: "Failed", cancelled: "Cancelled", canceled: "Cancelled",
+        queued: "Queued", pending: "Queued", waiting: "Queued", running: "Running",
+        interrupted: "Interrupted" }[st] || displayName(op.status);
+      const icon = word === "Completed" ? "✓" : word === "Failed" ? "×"
+        : word === "Running" ? "…" : word === "Queued" ? "◐" : "–";
+      const meta = [fmtWhen(op.when), op.service ? displayName(op.service) : "",
+        op.position > 0 ? `position ${op.position} in queue` : "",
         op.attempt > 1 ? `attempt ${op.attempt}` : ""].filter(Boolean).join(" · ");
       return html`<li key=${op.id} class="op-row">
-        <div class="op-main"><strong class="op-label">${op.label}</strong>
-          <span class="sev ${jobSev(normStatus(op.status))}">${op.status}</span>
+        <div class="op-main"><span class="op-icon ${jobSev(st)}" aria-hidden="true">${icon}</span>
+          <strong class="op-label">${op.label}</strong>
+          <span class="status-word ${jobSev(st)}">${word}</span>
           ${meta && html`<p class="op-meta">${meta}</p>`}
+          ${word === "Queued" && op.position > 0 && html`<p class="op-meta">Waiting its turn — it runs automatically.</p>`}
           ${op.detail && (op.detail.length > 280
             ? html`<p class="op-detail">${trunc(op.detail, 280)}</p><details><summary>Full detail</summary><p class="op-detail">${op.detail}</p></details>`
             : html`<p class="op-detail">${op.detail}</p>`)}
@@ -1146,22 +1517,55 @@ function Connections({ d }) {
   const { reported, items } = normalizeConnections(d);
   const groups = groupConnections(items);
   const bad = items.filter(c => connectionSev(c.status) === "bad").length;
+  const degraded = items.filter(c => connectionSev(c.status) === "warn").length;
   const ok = items.filter(c => connectionSev(c.status) === "ok").length;
+  /* Status truth, kept separate: a "connected" wiring row is
+     config resolution (the dependent is pointed at that provider),
+     not a live reachability probe. When the engine is down nothing
+     can be live, so the page must say so instead of implying
+     17 working connections to stopped containers. */
+  const engineDown = !!d?.engineError;
+  const providerState = name => {
+    const svc = (d?.services || []).find(x =>
+      String(x.title || "").toLowerCase() === String(name).toLowerCase() ||
+      String(x.name || "").toLowerCase() === String(name).toLowerCase());
+    if (!svc) return "";
+    return !svc.enabled ? "off"
+      : svc.mode === "external" ? "external"
+      : engineDown ? "unknown (Podman not responding)"
+      : statusView(svc, engineDown).label.toLowerCase();
+  };
+  const statusLabel = c => connectionSev(c.status) === "ok"
+    ? (engineDown ? "Wired (config only)" : "Wired")
+    : connectionSev(c.status) === "warn" ? "Degraded"
+    : connectionSev(c.status) === "bad" ? "Failed" : displayName(c.status);
+  const row = (c, i) => html`<li key=${`${c.dependent}|${c.provider}|${c.kind}|${i}`}
+      class="conn-row ${connectionSev(c.status) === "bad" ? "is-bad" : connectionSev(c.status) === "warn" ? "is-warn" : ""}">
+    <div class="conn-main">
+      <strong>${displayName(c.dependent, d?.services)}</strong>${" uses "}
+      <strong>${displayName(c.provider, d?.services)}</strong>${` for ${kindLabel(c.kind).toLowerCase()}`}
+      <span class="status-word ${connectionSev(c.status)}"><span class="dot ${connectionSev(c.status) === "ok" ? "running" : connectionSev(c.status) === "bad" ? "error" : "warn"}" aria-hidden="true"></span>${statusLabel(c)}</span>
+      ${providerState(c.provider) && html`<p class="conn-detail">Provider right now: ${providerState(c.provider)}</p>`}
+      ${c.detail && html`<p class="conn-detail">${plainDetail(c.detail)}</p>`}
+      ${c.host && html`<p class="conn-detail conn-host">${c.host}</p>`}
+    </div></li>`;
+  const attention = items.filter(c => connectionSev(c.status) !== "ok");
   return html`<h1 tabindex="-1">Connections</h1>
-  <p class="sub">Which provider each app actually uses — download clients, indexers, metadata and requests, grouped by the app that depends on them.</p>
+  <p class="sub">Which provider each app uses. Changes are applied by Nyams — no manual Sonarr/Radarr edits.
+    To change a primary, use Services; wiring follows it automatically.</p>
   ${!reported && html`<p class="empty">Connection wiring is not reported by this Nyams version yet. When it is, each app will list its providers here with their real status — nothing is guessed in the meantime. Wiring is still reconciled automatically on start; check Doctor in Settings for wiring problems.</p>`}
   ${reported && items.length === 0 && html`<p class="empty">No connections reported. No app currently depends on another app's provider, or wiring has not run yet — start the stack to reconcile it.</p>`}
   ${items.length > 0 && html`<div>
-    <p class="desc" role="status">${ok} connected · ${bad} failed · ${items.length - ok - bad} other/unknown, across ${groups.length} dependent app${groups.length === 1 ? "" : "s"}.</p>
-    ${groups.map(g => html`<section key=${g.dependent} class="panel conn-group" aria-label=${`Connections for ${g.dependent}`}>
-      <h2>${g.dependent} <span class="badge" aria-hidden="true">${g.rows.length}</span></h2>
-      <ul class="conn-list">${g.rows.map((c, i) => html`<li key=${`${c.provider}|${c.kind}|${i}`} class="conn-row">
-        <div class="conn-main"><strong>${c.provider}</strong>
-          <span class="badge">${c.kind}</span>
-          <span class="sev ${connectionSev(c.status)}">${c.status}</span>
-          ${c.host && html`<p class="conn-detail">${c.host}</p>`}
-          ${c.detail && html`<p class="conn-detail">${c.detail}</p>`}
-        </div></li>`)}</ul>
+    <p class="desc" role="status">${ok} wired in configuration · ${degraded} degraded · ${bad} failed, across ${groups.length} dependent app${groups.length === 1 ? "" : "s"}. “Wired” means the configuration points at that provider — it is not a live reachability check.</p>
+    ${engineDown
+      ? html`<p class="ram-warn" role="alert">Podman is not responding, so live reachability is unknown and nothing below is proven working right now. These rows show configuration wiring only. Start Podman and the stack, then re-check here and on Overview.</p>`
+      : html`<p class="desc" role="status">Live state is separate: check each provider's Running/Stopped state on Overview. A wired connection to a stopped provider will not work until it is running.</p>`}
+    ${attention.length > 0 && html`<section class="panel conn-group" aria-label="Connections needing attention">
+      <h2>Needs attention <span class="badge warn" aria-hidden="true">${attention.length}</span></h2>
+      <ul class="conn-list">${attention.map(row)}</ul></section>`}
+    ${groups.map(g => html`<section key=${g.dependent} class="panel conn-group" aria-label=${`Connections for ${displayName(g.dependent, d?.services)}`}>
+      <h2>${displayName(g.dependent, d?.services)} <span class="badge" aria-hidden="true">${g.rows.length}</span></h2>
+      <ul class="conn-list">${g.rows.map(row)}</ul>
     </section>`)}
   </div>`}`;
 }
@@ -1209,8 +1613,8 @@ function PlanPreview({ diff, plan, planState, onPreview, busy }) {
     <h3>Plan preview — before you apply</h3>
     ${diff.length === 0 && steps.length === 0 && html`<p class="desc">No unsaved changes. Edit configuration above and the exact changes will be listed here before “Save and apply” does anything.</p>`}
     ${diff.length > 0 && html`<div><p class="desc" role="status">${diff.length} configuration change${diff.length === 1 ? "" : "s"} will be saved:</p>
-      <ul class="diff-list">${diff.map(c => html`<li key=${c.key} class="diff-row"
-        aria-label=${`${c.key}: ${c.from} to ${c.to}`}>
+      <p class="desc">Staged only — nothing below is applied until you choose “Save and apply”.</p>
+      <ul class="diff-list">${diff.map(c => html`<li key=${c.key} class="diff-row">
         <code>${c.key}</code>
         <span class="diff-old">${c.from}</span><span aria-hidden="true">→</span>
         <span class="diff-new">${c.to}</span>
@@ -1293,7 +1697,8 @@ function BackupsPanel({ d, act, busy }) {
         <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
       </div></div>`}
     ${matrix !== null && html`<div class="matrix-wrap" tabindex="0" role="region" aria-label="Backup inclusion matrix, scrollable">
-      <table class="matrix"><caption>What a backup includes, per service</caption>
+      <table class="matrix matrix-inclusion"><caption>What a backup includes, per service</caption>
+      <colgroup><col/><col/><col/><col/><col class="note"/></colgroup>
       <thead><tr><th scope="col">Service</th><th scope="col">Config</th><th scope="col">Data</th><th scope="col">Media</th><th scope="col">Note</th></tr></thead>
       <tbody>${matrix.map(r => html`<tr key=${r.service}>
         <th scope="row" data-label="Service">${r.service}</th>
@@ -1303,11 +1708,11 @@ function BackupsPanel({ d, act, busy }) {
         <td data-label="Note">${r.note || "—"}</td></tr>`)}</tbody></table></div>`}
     ${backups !== null && backups.length === 0 && html`<p class="desc">No backup archives reported yet. “Back up now” creates the first one.</p>`}
     ${backups !== null && backups.length > 0 && html`<div class="matrix-wrap" tabindex="0" role="region" aria-label="Backup archives, scrollable">
-      <table class="matrix"><caption>Backup archives</caption>
+      <table class="matrix matrix-archives"><caption>Backup archives</caption>
       <thead><tr><th scope="col">File</th><th scope="col">When</th><th scope="col">Size</th><th scope="col">Config</th><th scope="col">Media</th><th scope="col">Verified</th><th scope="col">Check</th></tr></thead>
       <tbody>${backups.map(b => html`<tr key=${b.file || b.when}>
         <td data-label="File" class="backup-file">${b.file || "—"}</td>
-        <td data-label="When">${b.when || "—"}</td>
+        <td data-label="When" class="num">${fmtWhen(b.when) || "—"}</td>
         <td data-label="Size" class="num">${fmtBytes(b.sizeBytes)}</td>
         <td data-label="Config">${b.includes ? matrixCell(b.includes.has("config")) : "Not reported"}</td>
         <td data-label="Media">${b.includes ? matrixCell(b.includes.has("media")) : "Not reported"}</td>
@@ -1389,60 +1794,66 @@ function UpdatesPanel({ d, act, busy }) {
     ${rows.length > 0 && html`<ul class="upd-list">${rows.map(({ svc, view }) => html`
       <li key=${svc.name} class="upd-row">
         <div class="upd-main"><strong>${svc.title || svc.name}</strong>
-          ${view.held === true && html`<span class="badge warn">Update held</span>`}
-          ${view.held === false && html`<span class="badge">Not held</span>`}
-          ${view.undoAvailable && html`<span class="badge">Undo available</span>`}
-          ${(view.undoFrom || view.undoTo || view.undoWhen) && html`<p class="upd-detail">Last update${view.undoFrom ? ` from ${view.undoFrom}` : ""}${view.undoTo ? ` to ${view.undoTo}` : ""}${view.undoWhen ? ` · ${view.undoWhen}` : ""}</p>`}
+          ${view.held === true && html` <span class="warn-word">Update held</span>`}
+          ${view.held === false && html` <span class="role-text">Not held</span>`}
+          ${view.undoAvailable && html` <span class="role-text">Undo available</span>`}
+          ${(view.undoFrom || view.undoTo || view.undoWhen) && html`<p class="upd-detail">Last update${view.undoFrom ? ` from ${view.undoFrom}` : ""}${view.undoTo ? ` to ${view.undoTo}` : ""}${view.undoWhen ? ` · ${fmtWhen(view.undoWhen)}` : ""}</p>`}
         </div>
         <span class="upd-actions">
           ${view.held !== undefined && html`<button class="btn small" disabled=${busy}
             aria-pressed=${view.held}
-            aria-label=${`${view.held ? "Release update hold on" : "Hold updates for"} ${svc.title || svc.name}`}
+            aria-label=${`${view.held ? "Release hold" : "Hold updates"} — ${svc.title || svc.name}`}
             onClick=${() => act("update-hold", svc)}>${view.held ? "Release hold" : "Hold updates"}</button>`}
           ${view.undoAvailable && html`<button class="btn small" disabled=${busy}
-            aria-label=${`Undo last update of ${svc.title || svc.name}`}
+            aria-label=${`Undo update… — ${svc.title || svc.name}`}
             onClick=${() => act("update-undo", svc)}>Undo update…</button>`}
         </span>
       </li>`)}</ul>`}
   </section>`;
 }
 
+/* Service row (spec 3.6): one line of facts — name + plain role,
+   status word, port, memory — description/bind/one warning word on
+   line two. Grade/migration/untested/held/undo dossier lives in
+   Manage, never in every row. Open is quiet; secondary actions sit
+   in the More menu; the switch shows desired state. */
 function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
-  /* No sample, no number: engine down / state unknown / not running
-     renders "—", even if a payload carries 0s. A sampled 0% CPU on a
-     running service is real and still shows. */
   const sampled = !engineDown && s.state === "running";
-  /* Null stats are unknown ("—"); a sampled 0 is a real zero. */
   const mem = sampled && Number.isFinite(s.memoryBytes) && s.memoryBytes >= 0 ? s.memoryBytes : null;
   const cpu = sampled && Number.isFinite(s.cpuPercent) ? s.cpuPercent : null;
   const ramPct = mem != null && hostBytes ? Math.min(100, mem / hostBytes * 100) : 0;
-  const bg = COLORS[s.name] || "#3b6fe0";
   const isMedia = MEDIA_NAMES.includes(s.name);
   const isPrimary = isMedia && (s.primary === true || s.isPrimary === true);
   const highRam = mem != null && hostBytes > 0 && mem > hostBytes / 5;
-  return html`<article class="svc">
-    <div class="svc-id"><span class="mono" style=${`background:${bg};color:${monoText(bg)}`} aria-hidden="true">${s.title.slice(0, 1)}</span>
-      <div style="min-width:0"><h3 title=${s.title}>${s.title}
-        ${isPrimary ? html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>` : html`<${RoleBadge} role=${s.role}/>`}
-        ${typeof s.lan === "boolean" && html`<span class="badge ${s.lan ? "lan" : ""}" title=${s.lan ? "Reachable on the LAN (plaintext HTTP)" : "Loopback only"}>${s.lan ? "LAN" : "Loopback"}</span>`}
-        ${highRam && html`<span class="badge warn" title=${`${s.title} is using over 20% of host RAM`}>High RAM</span>`}
-        <${CatalogBadges} item=${s}/>
-        ${updateView(s).held === true && html`<span class="badge warn" title="Updates are held for this service">Update held</span>`}
-        ${updateView(s).undoAvailable && html`<span class="badge" title="The last update can be undone from Settings">Undo available</span>`}
-        </h3><p>${s.description}</p></div></div>
-    <span class="svc-status"><${Pill} s=${s}/></span>
+  const mig = migrationView(s);
+  const warnWord = updateView(s).held === true ? "Update held"
+    : highRam ? "High RAM"
+    : (mig && (mig.cls === "migration-bad" || mig.label === "Not migrated"))
+      ? mig.label : "";
+  const role = isPrimary ? "Primary" : (s.role && s.role !== "secondary" ? (ROLE_LABEL[s.role] || "") : "");
+  const bind = typeof s.lan === "boolean" ? (s.lan ? "LAN" : "Loopback") : "";
+  const line2 = [s.description, bind].filter(Boolean).join(" · ");
+  const status = statusView(s, engineDown);
+  return html`<article class="svc ${status.cls === "warn" ? "is-warn" : status.cls === "error" || status.cls === "stopped" ? "is-bad" : ""}">
+    <div class="svc-id"><span class="mono" aria-hidden="true">${s.title.slice(0, 1)}</span>
+      <div style="min-width:0"><h3 title=${s.title}>${s.title}${role && html` <span class="role-text">${role}</span>`}</h3>
+      <p title=${line2}>${line2}${warnWord && html` · <span class="warn-word">${warnWord}</span>`}</p></div></div>
+    <span class="svc-status"><${Pill} s=${s} engineDown=${engineDown}/></span>
     <span class="num svc-port">${s.mode === "external" ? "External" : s.port ? `:${s.port}` : "—"}</span>
     <span class="ram"><span class="num">${mem != null ? fmtBytes(mem) + " RAM" : "—"}${cpu != null ? ` · ${cpu}% CPU` : ""}</span>
       ${hostBytes && mem != null ? html`<span class="meter" role="img" aria-label=${`${s.title} memory ${fmtBytes(mem)} of ${fmtBytes(hostBytes)} host RAM`}><i style=${`width:${ramPct}%`}></i></span>` : ""}</span>
     <span class="svc-actions">
-      ${s.url && html`<a class="btn small primary" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
+      ${s.url && s.enabled && html`<a class="btn small" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
       <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>
-      <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
-      ${isMedia && s.enabled && !isPrimary && html`<button class="btn small ghost" disabled=${busy}
-        aria-label=${`Make ${s.title} the primary media server`} onClick=${() => act("primary", s)}>Make primary</button>`}
-      ${typeof s.lan === "boolean" && html`<button class="btn small ghost" disabled=${busy} aria-pressed=${s.lan}
-        aria-label=${`${s.lan ? "Restrict" : "Allow"} ${s.title} ${s.lan ? "to loopback only" : "on the LAN"}`}
-        onClick=${() => act("lan", s)}>${s.lan ? "LAN on" : "LAN off"}</button>`}
+      <details class="more-menu"><summary class="btn small ghost" aria-label=${`More actions for ${s.title}`}>More</summary>
+        <span class="more-list">
+          <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
+          ${isMedia && s.enabled && !isPrimary && html`<button class="btn small ghost" disabled=${busy}
+            aria-label=${`Make primary — ${s.title} (Seerr and Bazarr follow it)`} onClick=${() => act("primary", s)}>Make primary</button>`}
+          ${typeof s.lan === "boolean" && html`<button class="btn small ghost" disabled=${busy} aria-pressed=${s.lan}
+            aria-label=${`${s.lan ? "LAN on" : "LAN off"} — ${s.title}${s.lan ? " is reachable on the LAN; activate to restrict to loopback only" : " is loopback only; activate to allow on the LAN"}`}
+            onClick=${() => act("lan", s)}>${s.lan ? "LAN on" : "LAN off"}</button>`}
+        </span></details>
       <span class="switch-wrap"><span aria-hidden="true">${s.enabled ? "On" : "Off"}</span>
       <button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled} aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`}
         onClick=${() => act("toggle", s)}></button></span>
@@ -1452,42 +1863,88 @@ function ServiceTable({ list, act, busy, hostBytes, engineDown }) {
   return html`<div><div class="svc-head" aria-hidden="true"><span>Service</span><span>Status</span><span>Port</span><span>Memory · CPU</span><span></span></div>
   ${list.map(s => html`<${ServiceCard} key=${s.name} s=${s} act=${act} busy=${busy} hostBytes=${hostBytes} engineDown=${engineDown}/>` )}</div>`;
 }
+/* Grouped Services (spec 4.2): role groups with plain headers. */
+const SERVICE_GROUPS = [
+  ["Media servers", MEDIA_NAMES],
+  ["Arr stacks", ["holyarrs", "unarr", "scryer"]],
+  ["TV, movies and music", ["sonarr", "radarr", "lidarr"]],
+  ["Downloaders", ["qbittorrent", "sabnzbd"]],
+  ["Indexers", ["prowlarr", "flaresolverr"]],
+  ["Subtitles", ["bazarr"]],
+  ["Requests", ["seerr"]],
+  ["Helpers", ["unpackerr", "recyclarr", "watchtower"]],
+];
+function groupServices(list) {
+  const seen = new Set();
+  const groups = [];
+  for (const [label, names] of SERVICE_GROUPS) {
+    const rows = list.filter(s => names.includes(s.name));
+    rows.forEach(s => seen.add(s.name));
+    if (rows.length) groups.push({ label, rows });
+  }
+  const rest = list.filter(s => !seen.has(s.name));
+  if (rest.length) groups.push({ label: "Other", rows: rest });
+  return groups;
+}
 
-function Hero({ d, act, busy, score, verdict, level, doc, stoppedEnabled }) {
+/* Overview (spec 4.1): is it working, what do I fix, open my apps.
+   No score ring, no duplicated full service list — Services manages,
+   Overview summarizes and links. */
+function StackSummary({ d, act, busy, verdict, doc, stoppedEnabled }) {
   const res = resourceView(d);
   const attn = dedupeAttention(d.attention);
   const enabledCount = d.summary.enabled ?? d.services.filter(x => x.enabled).length;
   const runningEnabled = d.summary.runningEnabled ?? d.summary.running;
-  const ringPct = score != null ? score : (enabledCount ? runningEnabled / enabledCount * 100 : 0);
-  const ringMain = score != null ? score : `${runningEnabled}/${enabledCount}`;
-  const ringLabel = score != null ? "doctor" : "running";
   const detail = attn.length
-    ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue below.`
-    : stoppedEnabled ? `${stoppedEnabled} enabled service${stoppedEnabled > 1 ? "s are" : " is"} stopped. Start the stack, or disable ${stoppedEnabled > 1 ? "them" : "it"} if that is intentional.`
-    : doc.scored ? `Latest doctor checks: ${doc.pass} pass, ${doc.warn} warn, ${doc.fail} fail${doc.skip ? `, ${doc.skip} skipped` : ""}.`
+    ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue.`
+    : stoppedEnabled ? `${stoppedEnabled} enabled service${stoppedEnabled > 1 ? "s are" : " is"} stopped. Start the stack, or switch ${stoppedEnabled > 1 ? "them" : "it"} off if that is intentional.`
+    : doc.scored ? `Doctor: ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail${doc.skip ? ` · ${doc.skip} skipped` : ""}.`
     : "No warnings reported. Doctor results appear in Settings once checks run.";
-  return html`<section class="hero" aria-label="Stack health">
-    <div class="ring ${level}" style=${`--p:${ringPct}`} role="img"
-      aria-label=${score != null ? `Doctor score ${score} of 100 (${doc.pass} pass, ${doc.warn} warn, ${doc.fail} fail) — ${verdict}` : `${runningEnabled} of ${enabledCount} enabled services running — ${verdict}`}>
-      <div class="ring-in"><b>${ringMain}</b><span>${ringLabel}</span></div></div>
-    <div class="hero-text"><h2>${verdict}</h2>
-      <p>${detail}</p>
-      <div class="chips">
-        <span class="chip"><span class="dot running"></span>${runningEnabled}/${enabledCount} enabled running</span>
-        <span class="chip"><span class="dot stopped"></span>${d.summary.stopped} stopped</span>
-        <span class="chip">${d.summary.disabled ?? 0} off (data kept)</span>
-        <span class="chip"><span class="dot external"></span>${d.summary.external} external</span>
-        ${d.jobs.some(j => j.status === "queued" || j.status === "running") && html`<span class="chip">${d.jobs.filter(j => j.status === "running").length} operation(s) running · ${d.jobs.filter(j => j.status === "queued").length} queued</span>`}
-        <span class="chip">Disk ${res.diskUsedPercent != null ? `${res.diskUsedPercent}% · ${fmtBytes(res.diskFreeBytes)} free` : "—"}</span>
-        <span class="chip" title=${res.mem === null ? "Unknown — Podman did not report container stats" : null}>RAM ${fmtBytes(res.mem)} / ${fmtBytes(res.hostMem)}</span>
-        ${doc.scored ? html`<span class="chip">Doctor ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail</span>` : ""}
-      </div></div>
-    <div class="hero-actions">
+  const opsRunning = d.jobs.filter(j => j.status === "running").length;
+  const opsQueued = d.jobs.filter(j => j.status === "queued").length;
+  return html`<section class="panel stack-summary" aria-label="Stack health">
+    <div class="summary-text"><h2>${verdict}</h2><p class="desc">${detail}</p>
+      <p class="facts">
+        <span><span class="dot running" aria-hidden="true"></span> ${runningEnabled}/${enabledCount} enabled running</span>
+        <span>${d.summary.stopped} stopped</span>
+        <span>${d.summary.disabled ?? 0} off (data kept)</span>
+        <span>${d.summary.external} external</span>
+        ${(opsRunning || opsQueued) ? html`<span>${opsRunning} operation(s) running · ${opsQueued} queued</span>` : ""}
+        <span>Disk ${res.diskUsedPercent != null ? `${res.diskUsedPercent}% · ${fmtBytes(res.diskFreeBytes)} free` : "—"}</span>
+        <span title=${res.mem === null ? "Unknown — Podman did not report container stats" : null}>RAM ${fmtBytes(res.mem)} / ${fmtBytes(res.hostMem)}</span>
+        ${doc.scored ? html`<span>Doctor ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail</span>` : ""}
+      </p></div>
+    <div class="summary-actions">
       <button class="btn primary" disabled=${busy} onClick=${() => act("start")}>Start stack</button>
       <button class="btn" disabled=${busy} onClick=${() => act("restart")}>Restart stack</button>
       <button class="btn" disabled=${busy} onClick=${() => act("update")}>Update stack</button>
       <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
     </div></section>`;
+}
+function OpenApps({ d, act, busy }) {
+  const apps = d.services.filter(s => s.enabled &&
+    (MEDIA_NAMES.includes(s.name) || s.name === "seerr"));
+  return html`<section class="panel" aria-label="Open your apps"><h2>Open</h2>
+    ${apps.length ? html`<ul class="open-list">${apps.map(s => html`<li key=${s.name} class="open-row">
+      <span class="mono" aria-hidden="true">${s.title.slice(0, 1)}</span>
+      <span class="open-id"><strong>${s.title}</strong>${(s.primary || s.isPrimary) && html` <span class="role-text">Primary</span>`}
+        <span class="open-meta">${s.port ? `:${s.port}` : ""}${typeof s.lan === "boolean" ? ` · ${s.lan ? "LAN" : "Loopback"}` : ""}</span></span>
+      <${Pill} s=${s} engineDown=${!!d.engineError}/>
+      ${s.url ? html`<a class="btn small" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`
+        : html`<button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>`}
+    </li>`)}</ul>`
+    : html`<p class="desc">No media server or Seerr enabled yet. <a href="#/services">Enable one in Services</a>.</p>`}
+    <p class="desc panel-link"><a href="#/services">All services →</a></p></section>`;
+}
+function StackPanel({ d }) {
+  const primaryMedia = d.services.find(s => MEDIA_NAMES.includes(s.name) &&
+    (s.primary || s.isPrimary));
+  const primaryArr = (d.arrStacks || []).find(x => x.primary);
+  const fallbackArr = (d.arrStacks || []).filter(x => x.enabled && !x.primary);
+  return html`<section class="panel" aria-label="Stack"><h2>Stack</h2>
+    <p class="desc">Primary: ${primaryMedia ? primaryMedia.title : "no media server"}${primaryArr ? ` + ${primaryArr.title}` : ""}.
+    ${fallbackArr.length ? ` Fallback kept: ${fallbackArr.map(x => x.title).join(", ")}.` : ""} Wiring is reconciled automatically — no manual Sonarr/Radarr edits.</p>
+    <p class="desc panel-link"><a href="#/connections">Connections →</a> · <a href="#/settings">Settings →</a></p></section>`;
 }
 
 function doctorCounts(doctor) {
@@ -1499,9 +1956,6 @@ function doctorCounts(doctor) {
 function Overview({ d, act, busy }) {
   const attn = dedupeAttention(d.attention);
   const doc = doctorCounts(d.doctor);
-  /* Score is the doctor pass rate (warn = half), never invented weights.
-     No doctor data -> no score; the ring shows running/total instead. */
-  const score = doc.scored ? Math.round((doc.pass + doc.warn * 0.5) / doc.scored * 100) : null;
   const stoppedEnabled = d.services.filter(s => s.enabled && s.mode !== "external" && s.state === "stopped").length;
   const level = (attn.some(a => a.sev === "bad") || doc.fail) ? "bad"
     : (attn.length || doc.warn || stoppedEnabled) ? "warn" : d.services.length ? "ok" : "neutral";
@@ -1511,11 +1965,11 @@ function Overview({ d, act, busy }) {
     : !d.summary.enabled ? "Nothing enabled"
     : !d.summary.runningEnabled ? "Stack is stopped"
     : d.services.length ? "All healthy" : "No services yet";
-  return html`<div class="overview"><h1 tabindex="-1">Overview</h1><p class="sub">Health, fixes, services and this machine — one screen, nothing buried.</p>
-  <${Hero} d=${d} act=${act} busy=${busy} score=${score} verdict=${verdict} level=${level} doc=${doc} stoppedEnabled=${stoppedEnabled}/>
+  return html`<div class="overview"><h1 tabindex="-1">Overview</h1>
+  <p class="sub">${d.summary.runningEnabled} of ${d.summary.enabled} enabled running. Fixes first, then your apps.</p>
+  <${StackSummary} d=${d} act=${act} busy=${busy} verdict=${verdict} doc=${doc} stoppedEnabled=${stoppedEnabled}/>
   <div class="cols">
-    <section class="panel" aria-label="Services"><h2>Services <span class="badge" aria-hidden="true">${d.services.length}</span></h2>
-      ${d.services.length ? html`<${ServiceTable} list=${d.services} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/>` : html`<p class="desc">No services reported yet.</p>`}</section>
+    <div class="rail"><${OpenApps} d=${d} act=${act} busy=${busy}/><${StackPanel} d=${d}/></div>
     <${Rail} d=${d} act=${act} busy=${busy}/>
   </div></div>`;
 }
@@ -1607,7 +2061,7 @@ function FixQueue({ d, act, busy }) {
           const view = queueDetailView(a, expanded);
           const detailId = `queue-detail-${i}`;
           const fixLabel = a.fix || (a.action === "podman-migrate" ? "Repair Podman" : "Fix");
-          return html`<li key=${key}>
+          return html`<li key=${key} class="fix-card ${a.sev}">
           <span class="qn ${a.sev}" aria-hidden="true">!</span><div class="queue-text"><strong><span class="sr-only">${a.sev === "bad" ? "Problem: " : "Warning: "}</span>${a.title}</strong>
           <p id=${detailId} class="queue-detail ${view.truncated && !expanded ? "collapsed" : ""}">${view.text}</p>
           <div class="queue-actions">
@@ -1630,11 +2084,11 @@ function Machine({ d }) {
 }
 function Feed({ d }) {
   return html`<section class="panel" aria-label="Recent activity"><h2>Recent activity</h2>
-        ${d.jobs.length ? html`<ul class="feed">${d.jobs.map(j => html`<li key=${j.id}><span class="dot ${{ ok: "running", bad: "stopped", warn: "warn", skip: "" }[jobSev(j.status)]}" style="margin-top:7px" aria-hidden="true"></span>
-          <div class="feed-text"><strong>${j.label}</strong> <span class="sev ${jobSev(j.status)}">${j.status}</span>
+        ${d.jobs.length ? html`<ul class="feed">${d.jobs.slice(0, 5).map(j => html`<li key=${j.id}><span class="dot ${{ ok: "running", bad: "stopped", warn: "warn", skip: "" }[jobSev(j.status)]}" style="margin-top:7px" aria-hidden="true"></span>
+          <div class="feed-text"><strong>${j.label}</strong> <span class="status-word ${jobSev(j.status)}">${{ succeeded: "Completed", failed: "Failed", cancelled: "Cancelled", queued: "Queued", running: "Running" }[normStatus(j.status)] || j.status}</span>
           ${String(j.detail || "").length > 160
             ? html`<p>${trunc(j.detail, 160)}</p><details><summary>Full detail</summary><p>${j.detail}</p></details>`
-            : html`<p>${j.detail}</p>`}</div><span class="when">${j.when}</span></li>`)}</ul>`
+            : html`<p>${j.detail}</p>`}</div><span class="when">${fmtWhen(j.when)}</span></li>`)}</ul>`
         : html`<p class="desc">No operations yet. Actions you run will appear here with their real result.</p>`}
         <p style="margin:14px 0 0"><a href="#/activity">All activity →</a></p></section>`;
 }
@@ -1648,40 +2102,35 @@ function Rail({ d, act, busy }) {
    body; actions go through the same act() jobs as service rows. */
 function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes, meta }) {
   const rows = mergeCatalogMeta(mediaCatalogRows(cfg), meta);
+  const available = rows.filter(r => !r.enabled);
   const ramWarn = mediaRamWarning(rows, hostBytes);
   const portWarn = mediaPortWarning(rows);
   const setWarn = cfg && cfg._enabled_set_error
     ? `Enabled-set configuration is invalid: ${cfg._enabled_set_error}`
     : (cfg?._enabled_set_warnings || []).join(" ");
-  return html`<section class="panel media-catalog" aria-label="Media servers">
-    <h2>Media servers <span class="badge" aria-hidden="true">${rows.filter(r => r.enabled).length} enabled</span></h2>
-    <p class="desc">Any subset can run at once — enabling one never disables another.
-      The <strong>Primary</strong> server is the one Seerr requests and Bazarr follow.
-      LAN access is per server (plaintext HTTP, trusted network only).</p>
+  return html`<section class="panel media-catalog" aria-label="Available media servers">
+    <h2>Available to enable</h2>
+    <p class="desc">Media servers you can add side-by-side — enabling one never disables another.
+      Enabled servers are rows above; the Primary is the one Seerr and Bazarr follow.</p>
     ${cfgErr && html`<p class="err-banner" role="alert">Could not load media catalog: ${cfgErr}</p>`}
     ${!cfg && !cfgErr && html`<p class="desc" role="status">Loading media catalog…</p>`}
     ${cfg && html`<div>
-      ${setWarn && html`<p class="ram-warn" role="alert">${setWarn}</p>`}
+      ${setWarn && html`<p class="ram-warn" role="alert">${plainDetail(setWarn)}</p>`}
       ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
       ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
-      <ul class="catalog-rows">${rows.map(r => html`<li key=${r.name} class="catalog-row">
-        <span class="mono" style=${`background:${COLORS[r.name] || "#3b6fe0"};color:${monoText(COLORS[r.name] || "#3b6fe0")}`} aria-hidden="true">${r.title.slice(0, 1)}</span>
-        <div class="catalog-id"><h3>${r.title}
-          ${r.primary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
-          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span>
-          <${CatalogBadges} item=${r}/></h3>
-          <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
-        <span class="catalog-actions">
-          ${r.enabled && !r.primary && html`<button class="btn small ghost" disabled=${busy}
-            aria-label=${`Make ${r.title} the primary media server`}
-            onClick=${() => act("primary", r)}>Make primary</button>`}
-          <button class="btn small ghost" disabled=${busy} aria-pressed=${r.lan}
-            aria-label=${`${r.lan ? "Restrict" : "Allow"} ${r.title} ${r.lan ? "to loopback only" : "on the LAN"}`}
-            onClick=${() => act("lan", r)}>${r.lan ? "LAN on" : "LAN off"}</button>
-          <button class="switch" role="switch" disabled=${busy} aria-checked=${r.enabled}
-            aria-label=${`${r.enabled ? "Disable" : "Enable"} ${r.title}`}
-            onClick=${() => act("toggle", r)}></button>
-        </span></li>`)}</ul>
+      ${available.length ? html`<div class="catalog-grid">${available.map(r => html`
+        <article key=${r.name} class="catalog-card">
+          <div class="catalog-card-head"><span class="mono" aria-hidden="true">${r.title.slice(0, 1)}</span>
+            <h3>${r.title}</h3></div>
+          <p class="catalog-one" title=${r.description}>${r.description}</p>
+          <p class="catalog-meta">Media server · ~${r.ramMb} MB RAM idle (estimate) · port ${r.port}${gradeView(r) ? ` · ${gradeView(r).label.split("·")[0].trim()}` : ""}</p>
+          ${migrationView(r) && html`<p class="catalog-meta">${migrationView(r).label}</p>`}
+          <div class="catalog-card-actions">
+            <button class="btn small" disabled=${busy}
+              aria-label=${`Enable ${r.title}`} onClick=${() => act("toggle", r)}>Enable…</button>
+          </div>
+        </article>`)}</div>`
+      : html`<p class="desc">Every media server is already enabled.</p>`}
     </div>`}
   </section>`;
 }
@@ -1694,41 +2143,32 @@ function ArrCatalog({ d, act, busy }) {
   const stacks = d.arrStacks || [];
   if (!stacks.length) return null;
   const primary = stacks.find(x => x.primary);
-  const trial = stacks.find(x => x.role === "trial");
-  const step = trial ? 2 : 1;
   const urlFor = stack => {
     const svc = d.services.find(x => (stack.members || []).includes(x.name) && x.url);
     return svc ? svc.url : null;
   };
-  return html`<section class="panel arr-catalog" aria-label="Arr stacks">
+  return html`<section class="panel arr-catalog" aria-label="Arr stack catalog">
     <h2>Arr stacks <span class="badge" aria-hidden="true">primary: ${primary ? primary.title : "—"}</span></h2>
-    <p class="desc">One stack is <strong>Primary</strong> — new wiring (downloaders, indexers, requests where supported) targets it. Enabled fallback stacks keep their own wiring and can still grab until you switch them off. Trials start with a fresh empty library — nothing is copied from Original Arr.
-      Others can run as a <strong>Trial</strong> side-by-side or stay as <strong>Fallback</strong> with config/data kept.
-      Enabling a trial never touches the primary's data.</p>
-    <ol class="migration-steps" aria-label="Migration steps">
-      <li aria-current=${step === 1 ? "step" : null} class=${step > 1 ? "done" : ""}>1. Try side-by-side</li>
-      <li aria-current=${step === 2 ? "step" : null}>2. Check library + wiring</li>
-      <li>3. Make primary</li>
-      <li>4. Fallback kept — switch back any time</li>
-    </ol>
-    <div class="arr-grid">${stacks.map(stack => html`
-      <article key=${stack.id} class="arr-card ${stack.primary ? "is-primary" : ""}">
-        <div class="arr-card-head"><h3>${stack.title}</h3><${RoleBadge} role=${stack.role}/><${CatalogBadges} item=${stack}/></div>
-        <p class="desc">${stack.description} · ${stack.ram}</p>
-        <p class="arr-status">
-          ${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off"}
-          · ${stack.configPresent ? "config/data on disk" : "no config/data yet"}
-        </p>
-        <p class="arr-migration">${stack.migration}</p>
-        <div class="arr-actions">
-          ${urlFor(stack) && stack.enabled && html`<a class="btn small primary" href=${urlFor(stack)} target="_blank" rel="noopener noreferrer">Open</a>`}
-          ${!stack.enabled && stack.id !== "arr" && html`<button class="btn small primary" disabled=${busy}
+    <p class="desc">One stack is Primary — new wiring targets it. Trials start with a fresh empty
+      library, nothing copied; the previous primary stays as Fallback with data kept.</p>
+    <div class="catalog-grid">${stacks.map(stack => html`
+      <article key=${stack.id} class="catalog-card ${stack.primary ? "is-primary" : ""}">
+        <div class="catalog-card-head"><span class="mono" aria-hidden="true">${stack.title.slice(0, 1)}</span>
+          <h3>${stack.title}</h3><${RoleBadge} role=${stack.role}/></div>
+        <p class="catalog-one" title=${stack.description}>${stack.description}</p>
+        <p class="catalog-meta">${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off"}
+          · ${stack.configPresent ? "config/data on disk" : "no config/data yet"} · ${stack.ram}${gradeView(stack) ? ` · ${gradeView(stack).label.split("·")[0].trim()}` : ""}</p>
+        <p class="catalog-meta">${stack.migration}</p>
+        <div class="catalog-card-actions">
+          ${urlFor(stack) && stack.enabled && html`<a class="btn small" href=${urlFor(stack)} target="_blank" rel="noopener noreferrer" aria-label=${`Open — ${stack.title} (opens in a new tab)`}>Open</a>`}
+          ${!stack.enabled && stack.id !== "arr" && html`<button class="btn small" disabled=${busy}
+            aria-label=${`Try side-by-side — ${stack.title}`}
             onClick=${() => act("arr-trial", stack)}>Try side-by-side</button>`}
-          ${!stack.primary && html`<button class="btn small ${stack.enabled ? "primary" : "ghost"}" disabled=${busy}
-            aria-label=${`Make ${stack.title} the primary Arr stack`}
+          ${!stack.primary && html`<button class="btn small ${stack.enabled ? "" : "ghost"}" disabled=${busy}
+            aria-label=${`${stack.id === "arr" ? "Switch back to primary" : "Make primary"} — ${stack.title}`}
             onClick=${() => act("arr-primary", stack)}>${stack.id === "arr" ? "Switch back to primary" : "Make primary"}</button>`}
           ${stack.enabled && !stack.primary && stack.id !== "arr" && html`<button class="btn small ghost" disabled=${busy}
-            aria-label=${`Switch off ${stack.title} trial`}
+            aria-label=${`Switch off — ${stack.title} trial`}
             onClick=${() => act("toggle", { name: stack.id, title: stack.title, enabled: true })}>Switch off</button>`}
         </div>
       </article>`)}</div>
@@ -1745,8 +2185,6 @@ function Services({ d, act, busy }) {
     }).catch(e => setCatalogErr(e.message));
   };
   useEffect(loadCatalog, []);
-  /* Catalog actions are jobs; re-read config after they land so
-     toggles/badges show persisted truth, not optimistic guesses. */
   const actAndReload = async (kind, obj) => {
     await act(kind, obj);
     setTimeout(loadCatalog, 1600);
@@ -1756,25 +2194,45 @@ function Services({ d, act, busy }) {
   const needsAttention = s => s.enabled && s.mode !== "external" && s.state !== "running";
   const counts = { running: d.services.filter(s => s.state === "running").length,
     attention: d.services.filter(needsAttention).length,
-    external: d.services.filter(s => s.mode === "external").length };
-  const list = d.services.filter(s => (f === "all" || (f === "attention" ? needsAttention(s) : s.state === f || s.mode === f))
+    off: d.services.filter(s => !s.enabled).length,
+    external: d.services.filter(s => s.mode === "external").length,
+    updates: d.services.filter(s => updateView(s).undoAvailable).length };
+  const list = d.services.filter(s => (f === "all" ||
+      (f === "attention" ? needsAttention(s)
+        : f === "off" ? !s.enabled
+        : f === "updates" ? updateView(s).undoAvailable
+        : s.state === f || s.mode === f))
     && `${s.title} ${s.name} ${s.description} ${s.port || ""} ${s.state} ${s.mode}`.toLowerCase().includes(q.toLowerCase()));
+  const tiles = [["all", "All", d.services.length], ["running", "Running", counts.running],
+    ["attention", "Needs attention", counts.attention], ["off", "Off", counts.off],
+    ["updates", "Updates", counts.updates]];
   return html`<h1 tabindex="-1">Services</h1>
   <p class="sub">Open, restart, read logs, or disable any app. Wiring between apps is reconciled automatically — no manual Sonarr/Radarr edits.</p>
+  <div class="stat-tiles" role="group" aria-label="Filter services by state">
+    ${tiles.map(([key, label, n]) => html`<button key=${key} class="stat-tile ${f === key ? "selected" : ""}"
+      aria-pressed=${f === key} onClick=${() => setF(key)}>
+      <span class="stat-n">${n}</span><span class="stat-label">${label}</span></button>`)}
+  </div>
   <div class="toolbar">
     <div class="field"><label for="q">Search services</label>
       <input id="q" name="q" type="search" autocomplete="off" placeholder="e.g. sonarr…" value=${q} onInput=${e => setQ(e.target.value)}/></div>
     <div class="field"><label for="f">Show</label>
       <select id="f" name="f" value=${f} onChange=${e => setF(e.target.value)}>
         <option value="all">All ${d.services.length}</option><option value="running">Running ${counts.running}</option>
-        <option value="attention">Needs attention ${counts.attention}</option><option value="external">External ${counts.external}</option></select></div>
-    <a class="btn primary" href="/configure#/settings">Edit configuration</a>
+        <option value="attention">Needs attention ${counts.attention}</option>
+        <option value="off">Off ${counts.off}</option><option value="updates">Updates ${counts.updates}</option>
+        <option value="external">External ${counts.external}</option></select></div>
+    <a class="btn" href="/configure#/settings">Edit configuration</a>
   </div>
+  ${list.length ? groupServices(list).map(g => html`
+    <section key=${g.label} class="panel svc-group" aria-label=${g.label}>
+      <h2>${g.label}</h2>
+      <${ServiceTable} list=${g.rows} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/>
+    </section>`)
+    : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}
   <${ArrCatalog} d=${d} act=${act} busy=${busy}/>
   <${MediaCatalog} cfg=${catalogCfg} cfgErr=${catalogErr} act=${actAndReload} busy=${busy}
-    hostBytes=${resourceView(d).hostMem} meta=${d.services}/>
-  ${list.length ? html`<section class="panel" style="margin-top:22px"><${ServiceTable} list=${list} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/></section>`
-    : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
+    hostBytes=${resourceView(d).hostMem} meta=${d.services}/>`;
 }
 
 const trunc = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; };
@@ -1785,9 +2243,9 @@ function Activity({ d, act, busy }) {
   <h2 style="margin-top:26px">History</h2>
   ${d.jobs.length ? html`<div class="panel activity"><div class="act-head" aria-hidden="true"><span>When</span><span>Operation</span><span>Result</span><span>Detail</span></div>
   ${d.jobs.map(j => html`<article class="act-row" key=${j.id}>
-    <span class="act-when">${j.when}</span>
+    <span class="act-when">${fmtWhen(j.when)}</span>
     <strong class="act-op">${j.label}</strong>
-    <span><span class="sev ${jobSev(j.status)}">${j.status}</span></span>
+    <span><span class="status-word ${jobSev(j.status)}">${{ succeeded: "Completed", failed: "Failed", cancelled: "Cancelled", queued: "Queued", running: "Running" }[normStatus(j.status)] || j.status}</span></span>
     <div class="act-detail">${String(j.detail || "").length > 280
       ? html`<p>${trunc(j.detail, 280)}</p><details><summary>Full detail</summary><pre>${j.detail}</pre></details>`
       : html`<p>${j.detail}</p>`}</div>
@@ -1810,6 +2268,9 @@ function Settings({ d, act, say, reload, busy }) {
      a backend without it answers an error, shown honestly in the
      panel instead of pretending the local diff is the whole plan. */
   const [planState, setPlanState] = useState({ status: "idle", plan: null, error: "" });
+  /* Settings sub-nav (spec 4.5): one topic per pane, form state and
+     staged-apply bar persist across panes. */
+  const [pane, setPane] = useState("general");
   const previewPlan = async () => {
     setPlanState({ status: "loading", plan: null, error: "" });
     try {
@@ -1952,27 +2413,41 @@ function Settings({ d, act, say, reload, busy }) {
     return !announced.some(t => t.includes(n) || n.includes(t));
   });
   const suppressedWarnings = allWarnings.length - warnings.length;
+  const panes = [["general", "General"], ["media", "Media & LAN"],
+    ["arr", "Arr stacks"], ["proxies", "Proxies"], ["backups", "Backups"],
+    ["updates", "Updates"], ["health", "Health"], ["danger", "Danger zone"]];
+  const configPane = ["general", "media", "arr", "proxies"].includes(pane);
+  const healthBad = d.doctor.filter(c => c.sev === "bad" || c.sev === "warn").length;
   return html`<h1 tabindex="-1">Settings</h1>
-  <p class="sub">Configuration, health checks, and the dangerous stuff — clearly separated.</p>
-  <h2>Configuration</h2>
-  <div class="card">
+  <p class="sub">One topic at a time. Changes are staged until you save and apply.</p>
+  <div class="settings-layout">
+  <div class="settings-nav" role="group" aria-label="Settings sections">
+    ${panes.map(([key, label]) => html`<button key=${key}
+      class="settings-nav-item ${pane === key ? "selected" : ""}"
+      aria-current=${pane === key ? "page" : null}
+      onClick=${() => setPane(key)}>${label}${key === "health" && healthBad ? html` <span class="badge warn">${healthBad}</span>` : ""}${dirty && configPane && key === pane ? html` <span class="badge warn">unsaved</span>` : ""}</button>`)}
+  </div>
+  <div class="settings-pane">
+  ${configPane && html`<div class="card">
     ${cfgErr && html`<p class="err-banner" role="alert">Could not load configuration: ${cfgErr}
       <button class="btn small" onClick=${loadCfg}>Retry</button></p>`}
     ${!cfg && !cfgErr && html`<p class="desc" role="status">Loading configuration…</p>`}
     ${cfg && form && html`<div>
+      ${pane === "general" && html`<div>
+      <h2>General</h2>
       <dl class="kv">
         <dt>Dashboard</dt><dd>http://${cfg.NYAMS_DASHBOARD_HOST}:${cfg.NYAMS_DASHBOARD_PORT}/ · password-only sign-in${cfg.NYAMS_ADMIN_PASSWORD_SET ? " · password set" : " · no password set"}</dd>
         <dt>Updates</dt><dd>Manual — “Update stack” pulls and recreates; nothing auto-updates in the background</dd>
         <dt>Version</dt><dd>Nyams ${d.version}</dd>
       </dl>
       ${warnings.length > 0 && html`<ul class="queue doctor-list" style="margin-top:12px">
-        ${warnings.map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${w}</strong></div></li>`)}</ul>`}
+        ${warnings.map(w => html`<li key=${w}><span class="sev warn">Warn</span><div class="what"><strong>${plainDetail(w)}</strong></div></li>`)}</ul>`}
       ${suppressedWarnings > 0 && html`<p class="desc">${suppressedWarnings} configuration warning${suppressedWarnings > 1 ? "s are" : " is"} already shown in the fix queue / doctor checks — not repeated here.</p>`}
       <div class="form-grid">
         <div class="field"><label for="cfg-media">Media folder</label>
           <input id="cfg-media" type="text" value=${form.MEDIA_DIRECTORY} onInput=${e => set("MEDIA_DIRECTORY", e.target.value)}/></div>
         <div class="field"><label>Media servers</label>
-          <p class="desc">See the catalog below — any subset can be enabled at once.</p></div>
+          <p class="desc">Enabled set and LAN access live under Media and LAN.</p></div>
         <div class="field"><label for="cfg-vaapi">Hardware transcoding (VAAPI)</label>
           <select id="cfg-vaapi" value=${form.MEDIA_VAAPI} onChange=${e => set("MEDIA_VAAPI", e.target.value)}>
             <option value="auto">Auto — use the iGPU (/dev/dri) when present</option>
@@ -1994,29 +2469,29 @@ function Settings({ d, act, say, reload, busy }) {
         <div class="field"><label for="cfg-qbit-password">qBittorrent password (${cfg.QBITTORRENT_PASSWORD_SET ? "set; blank = keep current" : "not set"})</label>
           <input id="cfg-qbit-password" type="password" autocomplete="new-password" value=${form.QBITTORRENT_PASSWORD} onInput=${e => set("QBITTORRENT_PASSWORD", e.target.value)}/></div>
         <label class="check"><input type="checkbox" checked=${form.USE_VPN} onChange=${e => set("USE_VPN", e.target.checked)}/> Route downloads through VPN (gluetun)</label>
-      </div>
-      <h3>Media servers (enabled set)</h3>
+      </div></div>`}
+      ${pane === "media" && html`<div>
+      <h2>Media and LAN</h2>
       <p class="desc">Check every media server you want running — they run concurrently,
         enabling one never disables another. The <strong>Primary</strong> is the one Seerr
         requests and Bazarr follow. RAM figures are idle estimates; transcoding spikes above them.</p>
       ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
       ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
       <ul class="catalog-rows">${catalogRows.map(r => html`<li key=${r.name} class="catalog-row">
-        <span class="mono" style=${`background:${COLORS[r.name] || "#3b6fe0"};color:${monoText(COLORS[r.name] || "#3b6fe0")}`} aria-hidden="true">${r.title.slice(0, 1)}</span>
+        <span class="mono" aria-hidden="true">${r.title.slice(0, 1)}</span>
         <div class="catalog-id"><h3>${r.title}
-          ${r.primary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
-          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span>
-          <${CatalogBadges} item=${r}/></h3>
+          ${r.primary && html` <span class="role-text" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
+          <span class="role-text">${r.lan ? "LAN" : "Loopback"}</span></h3>
           <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
         <span class="catalog-actions">
           <label class="check"><input type="checkbox" checked=${r.enabled}
-            aria-label=${`Enable ${r.title}`}
+            aria-label=${`Enabled — ${r.title}`}
             onChange=${e => toggleMediaEnabled(r.name, e.target.checked)}/> Enabled</label>
           <label class="check"><input type="radio" name="primary-media" checked=${r.primary}
-            aria-label=${`Make ${r.title} the primary media server`}
+            aria-label=${`Primary — ${r.title} (Seerr and Bazarr follow it)`}
             onChange=${() => makePrimary(r.name)}/> Primary</label>
           <label class="check"><input type="checkbox" checked=${r.lan}
-            aria-label=${`${r.title} on LAN`}
+            aria-label=${`LAN — ${r.title}`}
             onChange=${e => toggleLan(r.name, e.target.checked)}/> LAN</label>
         </span></li>`)}</ul>
       <h3>LAN access (plaintext HTTP)</h3>
@@ -2025,8 +2500,9 @@ function Settings({ d, act, say, reload, busy }) {
         ${[["seerr","Seerr (requests)"],["sonarr","Sonarr (admin)"],["radarr","Radarr (admin)"],["lidarr","Lidarr (admin)"],["bazarr","Bazarr (admin)"],["prowlarr","Prowlarr (admin)"],["qbittorrent","qBittorrent (admin)"],["sabnzbd","SABnzbd (admin)"],["flaresolverr","FlareSolverr (admin)"]].map(([svc,label]) => html`
           <label class="check" key=${svc}><input type="checkbox" checked=${lanSet().has(svc)}
             onChange=${e => toggleLan(svc, e.target.checked)}/> ${label} on LAN</label>`)}
-      </div>
-      <h3>Arr stacks: primary, trial, fallback</h3>
+      </div></div>`}
+      ${pane === "arr" && html`<div>
+      <h2>Arr stacks</h2>
       <p class="desc">Exactly one stack is <strong>Primary</strong> — new wiring targets it; enabled fallbacks can still grab until switched off. Trials start empty, nothing is copied. Checked alternatives run side-by-side as <strong>Trial</strong>; the previous primary stays <strong>Fallback</strong> with data kept. Prefer the one-click Try / Make primary cards on Services. HolyArrs own-metadata needs your TMDB token. Scryer uses hosted metadata (no own-key mode).</p>
       <div class="form-grid">
         <label class="check"><input type="checkbox" checked=${form.HOLYARRS_ENABLED} onChange=${e => set("HOLYARRS_ENABLED", e.target.checked)}/> HolyArrs trial on/off (all-in-one, ~150 MB)</label>
@@ -2043,8 +2519,11 @@ function Settings({ d, act, say, reload, busy }) {
         <div class="field"><label for="cfg-tmdb">HolyArrs TMDB token (${cfg.HOLYARRS_TMDB_TOKEN_SET ? "set; blank = keep" : "not set"})</label>
           <input id="cfg-tmdb" type="password" autocomplete="off" value=${form.HOLYARRS_TMDB_TOKEN} onInput=${e => set("HOLYARRS_TMDB_TOKEN", e.target.value)}/></div>
         <label class="check"><input type="checkbox" checked=${form.SCRYER_SMG_ACK} onChange=${e => set("SCRYER_SMG_ACK", e.target.checked)}/> I understand Scryer sends lookups to its hosted metadata gateway</label>
-      </div>
-      <h3>Per-service proxy</h3>
+      </div></div>`}
+      ${pane === "proxies" && html`<div>
+      <h2>Proxies</h2>
+      <p class="desc">${(() => { const assigned = ["jellyfin","ferrofin","seerr","sonarr","radarr","lidarr","bazarr","prowlarr","qbittorrent","sabnzbd","flaresolverr","holyarrs","unarr","scryer"].filter(x => serviceProxy(x));
+        return assigned.length ? `${assigned.length} service(s) use a proxy; the rest are direct.` : "All services are direct (no proxy)."; })()}</p>
       <p class="desc">Define named proxies, then choose one per service. Unassigned = direct. Loopback proxy (e.g. http://127.0.0.1:7897) means your host proxy and is rewritten for containers. Local/LAN/service traffic always bypasses. Blank proxies field keeps saved proxies${cfg.PROXIES_SET ? " (currently set: " + (cfg._proxy_names || []).join(", ") + ")" : ""}.</p>
       <div class="field"><label for="cfg-proxies">Proxies (name=url; name2=socks5://user:pass@host:port)</label>
         <input id="cfg-proxies" type="password" autocomplete="off" placeholder="main=http://127.0.0.1:7897" value=${form.PROXIES} onInput=${e => set("PROXIES", e.target.value)}/></div>
@@ -2055,10 +2534,12 @@ function Settings({ d, act, say, reload, busy }) {
             <option value="">Direct (no proxy)</option>
             ${proxyNames().map(n => html`<option key=${n} value=${n}>${n}</option>`)}
           </select></div>`)}
-      </div>
+      </div></div>`}
+      <div class="save-bar">
       <${PlanPreview} diff=${configDiff(baseline, form)}
         plan=${planState.status === "loaded" ? planState.plan : planFromState(d, cfg)}
         planState=${planState} onPreview=${previewPlan} busy=${busy || saving}/>
+      ${dirty && html`<p class="ram-warn" role="status">Staged changes — not applied yet. Review the plan preview above, then “Save and apply” to apply them, or “Save only” to keep them staged in configuration.</p>`}
       <div class="actions" style="margin-top:14px">
         <button class="btn primary" disabled=${saving || busy} onClick=${() => save(true)}>${saving ? "Saving…" : "Save and apply"}</button>
         <button class="btn" disabled=${saving || busy} onClick=${() => save(false)}>Save only</button>
@@ -2067,16 +2548,18 @@ function Settings({ d, act, say, reload, busy }) {
         ${dirty && html`<span class="chip dirty" role="status">Unsaved changes</span>`}
       </div>
       <p class="desc">“Save and apply” saves, then queues a stack start so the new configuration, wiring and containers take effect. Dashboard host/port changes restart the dashboard on Save and apply (or next nyams start).</p>
+      </div>
     </div>`}
-  </div>
-  <div style="margin-top:26px"><${BackupsPanel} d=${d} act=${act} busy=${busy}/></div>
-  <div style="margin-top:22px"><${UpdatesPanel} d=${d} act=${act} busy=${busy}/></div>
-  <h2 style="margin-top:26px">Health checks (doctor)</h2>
-  ${d.doctor.length ? html`<${DoctorList} doctor=${d.doctor}/>` : html`<p class="desc">No health checks reported.</p>`}
-  <h2 style="margin-top:26px">Danger zone</h2>
-  <div class="card"><p class="desc">Stop removes containers but keeps all data. Destroy deletes configuration and container data — media files are never touched, and you must type the stack name.</p>
+  </div>`}
+  ${pane === "backups" && html`<${BackupsPanel} d=${d} act=${act} busy=${busy}/>`}
+  ${pane === "updates" && html`<${UpdatesPanel} d=${d} act=${act} busy=${busy}/>`}
+  ${pane === "health" && html`<div><h2>Health checks (doctor)</h2>
+    ${d.doctor.length ? html`<${DoctorList} doctor=${d.doctor}/>` : html`<p class="desc">No health checks reported.</p>`}</div>`}
+  ${pane === "danger" && html`<div><h2>Danger zone</h2>
+  <div class="card danger-card"><p class="desc">Stop removes containers but keeps all data. Destroy deletes configuration and container data — media files are never touched, and you must type the stack name.</p>
     <div class="actions"><button class="btn" disabled=${busy} onClick=${() => act("stop")}>Stop stack</button>
-    <button class="btn danger" disabled=${busy} onClick=${() => act("destroy")}>Destroy stack…</button></div></div>`;
+    <button class="btn danger" disabled=${busy} onClick=${() => act("destroy")}>Destroy stack…</button></div></div></div>`}
+  </div></div>`;
 }
 
 const SEV_LABEL = { ok: "Pass", warn: "Warn", bad: "Fail", skip: "Skip" };
@@ -2103,10 +2586,10 @@ function DoctorList({ doctor }) {
         : { detail: c.detail || c.label },
       expanded);
     const detailId = `doctor-detail-${idPrefix}${i}`;
-    return html`<li key=${key}>
+    return html`<li key=${key} class="fix-card ${c.sev}">
     <span class="sev ${c.sev}">${SEV_LABEL[c.sev] || "Warn"}</span>
     <div class="what"><strong id=${detailId} class="queue-detail">${showSection && c.section ? `${c.section}: ` : ""}${view.text}</strong>
-    ${showFix && c.fix && html`<p class="doc-fix">Fix: ${c.fix}</p>`}
+    ${showFix && c.fix && html`<p class="doc-fix">Fix: ${plainDetail(c.fix)}</p>`}
     ${view.expandable && html`<div class="queue-actions"><button class="btn small ghost"
       aria-expanded=${expanded} aria-controls=${detailId}
       aria-label=${`${expanded ? "Collapse" : "Expand"} full detail — ${c.label || c.id}`}
@@ -2124,21 +2607,22 @@ function DoctorList({ doctor }) {
 }
 
 function Sidebar({ d, route, warn, theme, themeName, act, busy }) {
-  const navLabel = k => k === "overview" && warn > 0 ? `Overview, ${warn} need${warn > 1 ? "" : "s"} attention`
-    : k === "services" ? `Services, ${d.services.length} total` : null;
+  /* Accessible name starts with the exact visible text (label +
+     count badge) so voice control / axe label-content-name match. */
+  const navLabel = k => k === "overview" && warn > 0
+      ? `Overview ${warn} need${warn > 1 ? "" : "s"} attention`
+    : k === "services" ? `Services ${d.services.length} total` : null;
   return html`<aside class="side">
     <div class="brand"><span class="mark" aria-hidden="true">N</span>Nyams<small>media stack manager</small></div>
     <nav aria-label="Main">${routes.map(([k, label]) => html`
       <a key=${k} href=${`#/${k}`} aria-current=${route === k ? "page" : null} aria-label=${navLabel(k)}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${ICONS[k]}/></svg>${label}
-      ${k === "overview" && warn > 0 && html`<span class="badge warn" aria-hidden="true">${warn}</span>`}
-      ${k === "services" && html`<span class="badge" aria-hidden="true">${d.services.length}</span>`}</a>`)}</nav>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${ICONS[k]}/></svg><span class="nav-label">${label}${k === "overview" && warn > 0 ? html` <span class="badge warn">${warn}</span>` : ""}${k === "services" ? html` <span class="badge">${d.services.length}</span>` : ""}</span></a>`)}</nav>
     <div class="side-foot">
       <div class="side-status"><strong>${d.summary.runningEnabled} of ${d.summary.enabled} enabled running</strong>
-        <span class="side-host">${location.host}<br/>Nyams ${d.version}</span></div>
+        <span class="side-host">${location.host} · Nyams ${d.version}</span></div>
       <div class="side-actions">
         <button class="btn small" onClick=${theme} aria-pressed=${themeName === "dark"}
-          aria-label=${`Switch to ${themeName === "dark" ? "light" : "dark"} theme`}>${themeName === "dark" ? "Dark" : "Light"} theme</button>
+          aria-label=${`${themeName === "dark" ? "Dark" : "Light"} theme — switch to ${themeName === "dark" ? "light" : "dark"}`}>${themeName === "dark" ? "Dark" : "Light"} theme</button>
         <button class="btn small" disabled=${busy} onClick=${() => act("signout")}>Sign out</button>
       </div>
     </div>
@@ -2159,7 +2643,7 @@ function Toast({ toast, close }) {
   return html`<div ref=${ref} popover="manual" class="toast-wrap"
     role=${toast && toast.bad ? "alert" : "status"} aria-live=${toast && toast.bad ? "assertive" : "polite"}>
     ${toast && html`<div class="toast ${toast.bad ? "bad" : ""}"><span>${toast.msg}</span>
-      <button class="toast-x" aria-label="Dismiss notification" onClick=${close}>×</button></div>`}
+      <button class="toast-x" onClick=${close}><span aria-hidden="true">×</span><span class="sr-only">Dismiss notification</span></button></div>`}
   </div>`;
 }
 
@@ -2499,9 +2983,15 @@ function App() {
   <${Toast} toast=${toast} close=${() => setToast(null)}/>
   ${manageSvc && html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${() => setManage(null)}>
     <h2 id="manage-title">Manage ${manageSvc.title}</h2>
-    <dl class="kv"><dt>Status</dt><dd>${manageSvc.mode === "external" ? "External" : manageSvc.state}</dd>
+    <p class="desc">${manageSvc.description || ""}</p>
+    <dl class="kv"><dt>Status</dt><dd>${statusView(manageSvc, !!d.engineError).label}${manageSvc.enabled ? "" : " — switch shows desired state: off"}</dd>
+    <dt>Role</dt><dd>${(manageSvc.primary || manageSvc.isPrimary) ? "Primary" : (ROLE_LABEL[manageSvc.role] || "—")}</dd>
+    <dt>Bind</dt><dd>${typeof manageSvc.lan === "boolean" ? (manageSvc.lan ? "LAN (plaintext HTTP)" : "Loopback only") : "—"}${manageSvc.port ? ` · port ${manageSvc.port}` : ""}</dd>
     <dt>Address</dt><dd>${manageSvc.url || "—"}</dd>
     <dt>Memory</dt><dd>${!d.engineError && manageSvc.state === "running" && Number.isFinite(manageSvc.memoryBytes) ? fmtBytes(manageSvc.memoryBytes) : "—"}</dd>
+    <dt>Trust</dt><dd>${[gradeView(manageSvc)?.label, migrationView(manageSvc)?.label,
+      updateView(manageSvc).held === true ? "Update held" : "",
+      updateView(manageSvc).undoAvailable ? "Undo available" : ""].filter(Boolean).join(" · ") || "No grade or migration state reported."}</dd>
     <dt>Wiring</dt><dd>Reconciled automatically on start — download client, mappings, indexers.</dd></dl>
     <div class="actions" style="margin-top:16px">
       <button class="btn" disabled=${busy} onClick=${() => act("restart", manageSvc)}>Restart ${manageSvc.title}</button>
@@ -2511,6 +3001,8 @@ function App() {
         onClick=${() => act("update-hold", manageSvc)}>${updateView(manageSvc).held ? "Release update hold" : "Hold updates"}</button>`}
       ${updateView(manageSvc).undoAvailable && html`<button class="btn" disabled=${busy}
         onClick=${() => act("update-undo", manageSvc)}>Undo update…</button>`}
+      ${MEDIA_NAMES.includes(manageSvc.name) && manageSvc.enabled && !(manageSvc.primary || manageSvc.isPrimary) && html`<button class="btn" disabled=${busy} onClick=${() => act("primary", manageSvc)}>Make primary</button>`}
+      ${typeof manageSvc.lan === "boolean" && html`<button class="btn" disabled=${busy} aria-pressed=${manageSvc.lan} onClick=${() => act("lan", manageSvc)}>${manageSvc.lan ? "LAN on" : "LAN off"}</button>`}
       <button class="btn" disabled=${busy} onClick=${() => act("logs", manageSvc)}>Logs</button>
       <button class="btn danger" disabled=${busy} onClick=${() => act("destroy", manageSvc)}>Destroy…</button>
       <span style="flex:1"></span>

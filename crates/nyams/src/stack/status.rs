@@ -2,7 +2,10 @@ use nyams_config::Mode as CfgMode;
 use nyams_podman::{merge_service_status, ContainerState};
 
 use super::compose_config::compose_config;
-use super::enabled::{enabled_set, BUILTIN_SERVICES, MEDIA_SERVERS};
+use super::enabled::{
+    effective_primary_arr, enabled_set, fallback_grabbing_services, BUILTIN_SERVICES,
+    MEDIA_SERVERS,
+};
 use super::lifecycle::append;
 use super::podman_err;
 use crate::App;
@@ -69,10 +72,19 @@ pub fn status_text(app: &App, services: &[String]) -> Result<(String, bool), Str
     let mut existing = 0usize;
     let mut running = 0usize;
     let mut down: Vec<String> = Vec::new();
+    // Fallback grabbing services are in the compose desired set
+    // (explicit named start = trial/browse) but whole-stack start
+    // deliberately does not start them; a stopped fallback is the
+    // correct state, not "down".
+    let fallback: Vec<&str> = enabled_set(&app.cfg)
+        .map(|set| fallback_grabbing_services(&app.cfg, &set))
+        .unwrap_or_default();
     for row in &merged {
         // Desired (or explicitly named) but not running = down.
         // Orphans outside the desired config do not fail status.
-        let counts = !services.is_empty() || desired.contains(&row.service);
+        let counts = !services.is_empty()
+            || (desired.contains(&row.service)
+                && !fallback.contains(&row.service.as_str()));
         if counts && row.state != ContainerState::Running {
             down.push(row.service.clone());
         }
@@ -139,6 +151,14 @@ pub fn status_text(app: &App, services: &[String]) -> Result<(String, bool), Str
         };
         if row.state == ContainerState::NotCreated && !desired.contains(&row.service) {
             notes.push("unknown service".to_owned());
+        }
+        if services.is_empty() && fallback.contains(&row.service.as_str()) {
+            let primary = enabled_set(&app.cfg)
+                .map(|set| effective_primary_arr(&app.cfg, &set).to_string())
+                .unwrap_or_else(|_| "arr".to_string());
+            notes.push(format!(
+                "fallback ({primary} is primary; not started by whole-stack start, download clients disabled by reconcile)"
+            ));
         }
         append(
             &mut out,
@@ -208,12 +228,17 @@ pub fn status_text(app: &App, services: &[String]) -> Result<(String, bool), Str
             append(&mut out, &format!("warning: {warning}"));
         }
     }
+    let desired_count = if services.is_empty() {
+        desired
+            .iter()
+            .filter(|svc| !fallback.contains(&svc.as_str()))
+            .count()
+    } else {
+        desired.len()
+    };
     append(
         &mut out,
-        &format!(
-            "{running} running, {existing} existing, {} desired",
-            desired.len()
-        ),
+        &format!("{running} running, {existing} existing, {desired_count} desired"),
     );
 
     if existing == 0 {

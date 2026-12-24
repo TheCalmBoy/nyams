@@ -11,7 +11,7 @@ mod qbittorrent;
 mod proxy;
 
 pub use config::{
-    detect_layout, detect_timezone, generate_api_key, generate_password, is_known_key,
+    detect_layout, detect_timezone, generate_api_key, generate_holyarrs_api_key, generate_password, is_known_key,
     random_bytes, Config, ConfigError, DefaultsCtx,
     DetectedLayout, Mode, EXTRA_KNOWN_KEYS,
 };

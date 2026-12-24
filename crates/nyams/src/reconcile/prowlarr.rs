@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use super::{
     Endpoint, ParsedUrl, SharedQbitState, WAIT_READY, apply_host_proxy_fix, arr_specs,
-    endpoint_this_machine, parse_url, prowlarr_endpoint, secret_field_masked, shared_qbit_state,
-    transport,
+    endpoint_this_machine, endpoints::fallback_arr, parse_url, prowlarr_endpoint,
+    secret_field_masked, service_enabled, shared_qbit_state, transport,
 };
 
 pub(super) struct ProwlarrReport {
@@ -493,6 +493,55 @@ pub(super) fn prowlarr_report(
 
     for (kind, service, enabled, mode, external_url, external_key, local_key, ..) in arr_specs(app) {
         if !enabled {
+            // Fallback original Arr: switch Prowlarr sync to it
+            // off, or indexer sync keeps feeding a stack that must
+            // not grab. Application/data kept; switching primary
+            // back restores fullSync via the normal planner.
+            if fallback_arr(app)
+                && app.cfg.primary_arr_stack != "unarr"
+                && service_enabled(app, service)
+            {
+                let managed_name = kind.managed_app_name();
+                if let Some(existing) = actual.iter().find(|a| {
+                    a.get("name").and_then(serde_json::Value::as_str)
+                        == Some(managed_name.as_str())
+                }) {
+                    if existing.get("syncLevel").and_then(serde_json::Value::as_str)
+                        == Some("disabled")
+                    {
+                        lines.push(format!(
+                            "Prowlarr/{}: fallback application sync already \
+                             disabled ({} is primary)",
+                            kind.name(),
+                            app.cfg.primary_arr_stack
+                        ));
+                    } else if let Some(id) = existing
+                        .get("id")
+                        .and_then(serde_json::Value::as_i64)
+                        .filter(|id| *id > 0)
+                    {
+                        let mut payload = serde_json::Value::Object(existing.clone());
+                        payload["syncLevel"] = serde_json::json!("disabled");
+                        match client.update_application(id, &payload) {
+                            Ok(()) => lines.push(format!(
+                                "Prowlarr/{}: fallback application sync \
+                                 disabled ({} is primary); indexers no \
+                                 longer sync to it",
+                                kind.name(),
+                                app.cfg.primary_arr_stack
+                            )),
+                            Err(e) => {
+                                any_error = true;
+                                lines.push(format!(
+                                    "Prowlarr/{}: fallback sync disable \
+                                     failed: {e}",
+                                    kind.name()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
         let desired = match desired_application(

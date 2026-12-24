@@ -108,6 +108,49 @@ impl EnabledSet {
     }
 }
 
+/// Effective primary Arr stack: the declared alt stack only while
+/// it is enabled; a declared-but-disabled alt stack leaves the
+/// original Arr effective (reconcile warns), never a dead primary.
+pub(crate) fn effective_primary_arr<'a>(
+    cfg: &'a nyams_config::Config,
+    set: &EnabledSet,
+) -> &'a str {
+    match cfg.primary_arr_stack.as_str() {
+        alt @ ("holyarrs" | "unarr" | "scryer") if set.contains(alt) => alt,
+        _ => "arr",
+    }
+}
+
+/// Grabbing services of the non-primary Arr stack(s). Exactly one
+/// stack may grab: when an alt stack is primary the original
+/// Sonarr/Radarr/Lidarr are fallback; when the original is primary
+/// every enabled alt stack is fallback/trial. Fallback stays
+/// enabled (data kept, explicit named start still works for
+/// browsing/trial), but whole-stack start/restart/recycle must not
+/// (re)start it and reconcile disables its download clients, so it
+/// can never grab alongside the primary. Shared services
+/// (Prowlarr/Bazarr/Seerr/qBittorrent) are never fallback.
+pub(crate) fn fallback_grabbing_services(
+    cfg: &nyams_config::Config,
+    set: &EnabledSet,
+) -> Vec<&'static str> {
+    let primary = effective_primary_arr(cfg, set);
+    // Every grabbing service that is not the primary stack: the
+    // original trio when an alt stack is primary, every alt stack
+    // when the original (or another alt) is primary.
+    let candidates: &[&str] = match primary {
+        "arr" => &["holyarrs", "unarr", "scryer"],
+        "holyarrs" => &["sonarr", "radarr", "lidarr", "unarr", "scryer"],
+        "unarr" => &["sonarr", "radarr", "lidarr", "holyarrs", "scryer"],
+        _ => &["sonarr", "radarr", "lidarr", "holyarrs", "unarr"],
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|svc| set.contains(svc))
+        .collect()
+}
+
 /// Last value of an untyped `.env` key preserved in `Config::unknown`
 /// (duplicate keys: last wins, matching config load).
 fn unknown_key<'a>(cfg: &'a nyams_config::Config, key: &str) -> Option<&'a str> {

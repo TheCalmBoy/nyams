@@ -1618,7 +1618,7 @@ fn set_arr_primary(app: &App, stack: &str) -> Result<String, String> {
     // a still-running fallback can grab duplicates.
     let stop_note = match crate::stack::stop(&app, &fallback_stop_services(&previous)) {
         Ok(_) => format!(
-            "{} fallback containers stopped so it cannot keep grabbing;              its config/data is kept and it stays enabled — switch back              any time with Make primary on {} (note: a whole-stack start              restarts enabled fallback containers)",
+            "{} fallback containers stopped so it cannot keep grabbing;              its config/data is kept and it stays enabled — switch back              any time with Make primary on {}. A whole-stack start will              not restart it, and reconcile disables its download clients",
             arr_stack_title(&previous),
             arr_stack_title(&previous),
         ),

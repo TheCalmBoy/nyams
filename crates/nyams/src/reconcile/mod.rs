@@ -104,7 +104,8 @@ use self::qbit_adopt::{AdoptCandidate, EnvLogin, adopt_stored_credentials, store
 #[allow(unused_imports)]
 use self::arr_apply::{
     CLIENT_WRITE_RETRY_DEADLINE, applied_client_key, apply_download_client_inner,
-    apply_host_proxy_fix, desired_client_fingerprint, endpoint_this_machine,
+    apply_host_proxy_fix, desired_client_fingerprint,
+    disable_fallback_download_clients, endpoint_this_machine,
     managed_client_masked_noop, own_hosts, path_for_endpoint, reconcile_arr,
 };
 #[allow(unused_imports)]
@@ -240,6 +241,71 @@ pub fn reconcile_all(app: &App) -> String {
     reconcile_all_locked(app)
 }
 
+/// Symmetric fallback disabling the per-app threads cannot cover:
+/// Unarr primary wires its personalities in the threads, so the
+/// original containers are disabled here; Unarr enabled but not
+/// primary has its personalities' clients disabled here (the
+/// threads wire the original stack). HolyArrs/Scryer trial
+/// downloaders are handled in `primary_arr`.
+fn fallback_disable_lines(app: &App, t: &Arc<dyn Transport>) -> Vec<String> {
+    use nyams_arr::ArrKind;
+    use nyams_config::Mode;
+    let c = &app.cfg;
+    let mut lines = Vec::new();
+    type Original<'a> = (
+        ArrKind,
+        &'static str,
+        Mode,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    let originals: [Original<'_>; 3] = [
+        (ArrKind::Sonarr, "sonarr", c.sonarr_mode, &c.sonarr_external_url, &c.sonarr_external_api_key, &c.sonarr_api_key, "SONARR_API_KEY", "SONARR_EXTERNAL_URL", "SONARR_EXTERNAL_API_KEY"),
+        (ArrKind::Radarr, "radarr", c.radarr_mode, &c.radarr_external_url, &c.radarr_external_api_key, &c.radarr_api_key, "RADARR_API_KEY", "RADARR_EXTERNAL_URL", "RADARR_EXTERNAL_API_KEY"),
+        (ArrKind::Lidarr, "lidarr", c.lidarr_mode, &c.lidarr_external_url, &c.lidarr_external_api_key, &c.lidarr_api_key, "LIDARR_API_KEY", "LIDARR_EXTERNAL_URL", "LIDARR_EXTERNAL_API_KEY"),
+    ];
+    if c.primary_arr_stack == "unarr" && service_enabled(app, "unarr") {
+        for (kind, service, mode, eu, ek, lk, lkn, eun, ekn) in originals {
+            if !service_enabled(app, service) {
+                continue;
+            }
+            match arr_endpoint(kind, service, mode, eu, ek, lk, lkn, eun, ekn) {
+                Ok(ep) => lines.push(disable_fallback_download_clients(app, &ep, t, "unarr")),
+                Err(reason) => lines.push(format!(
+                    "{}: fallback download-client disable failed: {reason}; \
+                     it may still grab alongside unarr",
+                    kind.name()
+                )),
+            }
+        }
+    } else if service_enabled(app, "unarr") {
+        // Unarr trial/fallback: personalities must not grab.
+        let primary = if endpoints::fallback_arr(app) {
+            c.primary_arr_stack.clone()
+        } else {
+            "arr".to_string()
+        };
+        for (kind, _service, _mode, _eu, _ek, lk, ..) in originals {
+            if lk.trim().is_empty() {
+                continue;
+            }
+            let ep = Endpoint {
+                kind,
+                service: "unarr",
+                local: true,
+                base: format!("http://127.0.0.1:{}", kind.default_port() + 10000),
+                api_key: lk.to_string(),
+            };
+            lines.push(disable_fallback_download_clients(app, &ep, t, &primary));
+        }
+    }
+    lines
+}
+
 fn reconcile_all_locked(app: &App) -> String {
     // Safety net for entry points that did not provision first
     // (sync-prowlarr, dashboard actions): generate/adopt local
@@ -359,6 +425,25 @@ fn reconcile_all_locked(app: &App) -> String {
             let primary_stack = app.cfg.primary_arr_stack.clone();
             handles.push(scope.spawn(move || {
                 if !enabled {
+                    if fallback && service_enabled(app, service) {
+                        // Enabled fallback: actively disable its
+                        // download clients (stored wiring alone
+                        // would keep grabbing while it runs).
+                        return match arr_endpoint(
+                            kind, service, mode, external_url, external_key,
+                            local_key, lk, eu, ek,
+                        ) {
+                            Ok(ep) => disable_fallback_download_clients(
+                                app, &ep, t, &primary_stack,
+                            ),
+                            Err(reason) => format!(
+                                "{}: fallback download-client disable failed: \
+                                 {reason}; it may still grab alongside \
+                                 {primary_stack}",
+                                kind.name()
+                            ),
+                        };
+                    }
                     if fallback {
                         return format!(
                             "{}: fallback ({} is primary) — not wired, so it                              cannot grab; data kept, switch primary back to re-wire",
@@ -430,6 +515,14 @@ fn reconcile_all_locked(app: &App) -> String {
         lines.push(line);
     }
     lines.extend(arr_lines);
+    match catch_unwind(AssertUnwindSafe(|| fallback_disable_lines(app, &t))) {
+        Ok(extra) => lines.extend(extra),
+        Err(_) => lines.push(
+            "Fallback Arr: internal error disabling download clients \
+             (other apps unaffected)"
+                .to_string(),
+        ),
+    }
     lines.extend(prowlarr_lines);
     match catch_unwind(AssertUnwindSafe(|| primary_arr::reconcile_primary_arr(app, &desired, &t))) {
         Ok(Some(line)) => lines.push(line),

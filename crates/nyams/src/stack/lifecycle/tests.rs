@@ -72,3 +72,30 @@ fn restart_running_service_only_restarts_a_running_container() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn whole_stack_expansion_excludes_fallback_named_passes_through() {
+    let (mut app, dir) = fake_restart_app("whole-fallback", Some("running"));
+    app.cfg.primary_arr_stack = "holyarrs".into();
+    app.cfg.holyarrs_enabled = true;
+    app.cfg.sonarr_enabled = true;
+    app.cfg.radarr_enabled = true;
+    app.cfg.lidarr_enabled = true;
+    let desired: Vec<String> = ["ferrofin", "holyarrs", "sonarr", "radarr", "lidarr", "seerr"]
+        .iter().map(|s| s.to_string()).collect();
+    let (services, note) = expand_whole_stack(&app, &[], &desired);
+    assert_eq!(services, vec!["ferrofin", "holyarrs", "seerr"]);
+    assert!(note.unwrap().contains("sonarr, radarr, lidarr"));
+    // Explicitly named fallback (trial/browse) is untouched.
+    let (services, note) = expand_whole_stack(&app, &["sonarr".into()], &desired);
+    assert_eq!(services, vec!["sonarr"]);
+    assert!(note.is_none());
+    // Symmetric: original primary excludes alt stacks whole-stack.
+    app.cfg.primary_arr_stack = "arr".into();
+    app.cfg.unarr_enabled = true;
+    let desired: Vec<String> = ["sonarr", "holyarrs", "unarr"]
+        .iter().map(|s| s.to_string()).collect();
+    let (services, _) = expand_whole_stack(&app, &[], &desired);
+    assert_eq!(services, vec!["sonarr"]);
+    let _ = fs::remove_dir_all(&dir);
+}

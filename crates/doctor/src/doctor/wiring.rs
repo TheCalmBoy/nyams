@@ -209,6 +209,24 @@ pub fn arr_to_qbit(ctx: &Ctx) -> Vec<Outcome> {
         }
     };
     let rows = super::containers::parse_ps(&ctx.ps_snapshot);
+    // Fallback original Arr: its qBit wiring is deliberately
+    // disabled by reconcile; probing/PASSing it would claim the
+    // fallback can grab. Skip with the truth instead.
+    let primary = super::containers::effective_primary_arr(ctx);
+    if primary != "arr" {
+        return ["sonarr", "radarr", "lidarr"]
+            .iter()
+            .map(|app| {
+                Outcome::skip(
+                    format!("wiring.{app}_qbit"),
+                    S,
+                    format!(
+                        "{app} fallback ({primary} is primary); download                          clients disabled by reconcile, wiring not probed"
+                    ),
+                )
+            })
+            .collect();
+    }
     let apps = [
         ("sonarr", "SONARR_ENABLED", true, "SONARR_MODE"),
         ("radarr", "RADARR_ENABLED", true, "RADARR_MODE"),

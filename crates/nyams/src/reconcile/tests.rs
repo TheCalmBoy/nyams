@@ -2730,3 +2730,143 @@ fn scryer_wiring_uses_resolved_host_port() {
         assert!(!mock.requested("127.0.0.1:8082"), "stale 8082 must never be wired");
     }
 }
+
+#[test]
+fn fallback_download_clients_are_disabled_not_left_grabbing() {
+    // HolyArrs primary, original Sonarr running with an enabled
+    // qBit client: reconcile must PUT enable=false (forceSave),
+    // not merely skip wiring and leave it grabbing.
+    let (mut app, dir) = adopt_app("fallback-disable");
+    app.cfg.primary_arr_stack = "holyarrs".into();
+    app.cfg.holyarrs_enabled = true;
+    let clients = clients_json(&[client_json(
+        "qBittorrent (NYAMS)",
+        "host.containers.internal",
+        8080,
+        "pedi",
+        "pw",
+    )]);
+    let mock = Arc::new(
+        MockTransport::new("pedi", "pw")
+            .with_clients(vec![("127.0.0.1:8989", clients)]),
+    );
+    let t: Arc<dyn Transport> = mock.clone();
+    let ep = Endpoint {
+        kind: ArrKind::Sonarr,
+        service: "sonarr",
+        local: true,
+        base: "http://127.0.0.1:8989".into(),
+        api_key: "sonarr-key".into(),
+    };
+    let line = disable_fallback_download_clients(&app, &ep, &t, "holyarrs");
+    assert!(line.contains("disabled download client"), "{line}");
+    assert!(!report_has_core_failure(&line), "{line}");
+    let bodies = mock.write_bodies("/downloadclient/");
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains(r#""enable":false"#), "{}", bodies[0]);
+    assert!(
+        mock.requested("forceSave=true"),
+        "disable must not connection-test the client it switches off"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seerr_dedupes_to_holyarrs_and_proxy_bypasses_local() {
+    // Real-stack shape: duplicate LAN-IP + container-name entries,
+    // both default, no HolyArrs entry. Result: one entry per kind
+    // at holyarrs:6262/sonarr|radarr with the old-app keys.
+    let (mut app, dir) = adopt_app("seerr-dedupe");
+    app.cfg.primary_arr_stack = "holyarrs".into();
+    app.cfg.holyarrs_enabled = true;
+    app.cfg.holyarrs_oldapp_sonarr_key = "sonarr-oldapp-key".into();
+    app.cfg.holyarrs_oldapp_radarr_key = "radarr-oldapp-key".into();
+    app.cfg.proxies = "main=http://127.0.0.1:7897".into();
+    app.cfg.service_proxies = "seerr=main".into();
+    let existing = serde_json::json!({
+        "main": {"mediaServerType": 2},
+        "jellyfin": {"ip": "ferrofin", "port": 8096},
+        "sonarr": [
+            {"id": 0, "name": "Sonarr", "hostname": "192.168.100.50", "port": 8989, "isDefault": true, "is4k": false},
+            {"id": 1, "name": "Sonarr2", "hostname": "sonarr", "port": 8989, "isDefault": true, "is4k": false}
+        ],
+        "radarr": [
+            {"id": 0, "name": "Radarr", "hostname": "192.168.100.50", "port": 7878, "isDefault": true, "is4k": false},
+            {"id": 1, "name": "Radarr2", "hostname": "radarr", "port": 7878, "isDefault": true, "is4k": false}
+        ]
+    })
+    .to_string();
+    let updated = super::seerr::seerr_inject_arr(&app, &existing, false)
+        .unwrap()
+        .expect("duplicates must be rewritten");
+    let root: serde_json::Value = serde_json::from_str(&updated).unwrap();
+    for (kind, key) in [("sonarr", "sonarr-oldapp-key"), ("radarr", "radarr-oldapp-key")] {
+        let list = root[kind].as_array().unwrap();
+        assert_eq!(list.len(), 1, "{kind} deduped: {list:?}");
+        assert_eq!(list[0]["hostname"], "holyarrs");
+        assert_eq!(list[0]["port"], 6262);
+        assert_eq!(list[0]["baseUrl"], format!("/{kind}"));
+        assert_eq!(list[0]["apiKey"], key);
+        assert_eq!(list[0]["isDefault"], true);
+    }
+    // Idempotent: second pass is a no-op.
+    assert_eq!(
+        super::seerr::seerr_inject_arr(&app, &updated, false).unwrap(),
+        None
+    );
+    // Proxy: Clash on host loopback renders as the container
+    // gateway, with holyarrs/ferrofin bypassed.
+    let proxied = super::seerr::seerr_inject_proxy(&app, &updated)
+        .unwrap()
+        .expect("proxy must be written");
+    let root: serde_json::Value = serde_json::from_str(&proxied).unwrap();
+    let proxy = &root["main"]["proxy"];
+    assert_eq!(proxy["enabled"], true);
+    assert_eq!(proxy["hostname"], "host.containers.internal");
+    assert_eq!(proxy["port"], 7897);
+    let bypass = proxy["bypassFilter"].as_str().unwrap();
+    assert!(bypass.contains("holyarrs"), "{bypass}");
+    assert!(bypass.contains("ferrofin"), "{bypass}");
+    assert_eq!(proxy["bypassLocalAddresses"], true);
+    assert_eq!(
+        super::seerr::seerr_inject_proxy(&app, &proxied).unwrap(),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prowlarr_sync_to_fallback_is_disabled() {
+    let (mut app, dir) = adopt_app("prowlarr-fallback");
+    app.cfg.primary_arr_stack = "holyarrs".into();
+    app.cfg.holyarrs_enabled = true;
+    app.cfg.prowlarr_enabled = true;
+    app.cfg.prowlarr_api_key = "prowlarr-key".into();
+    let applications = serde_json::json!([{
+        "id": 3,
+        "name": ArrKind::Sonarr.managed_app_name(),
+        "syncLevel": "fullSync",
+        "fields": []
+    }])
+    .to_string();
+    let mock = Arc::new(
+        MockTransport::new("pedi", "pw").with_applications(applications),
+    );
+    let t: Arc<dyn Transport> = mock.clone();
+    let state = shared_qbit_state(&app);
+    let report = prowlarr_report(&app, &t, &state);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.contains("fallback application sync disabled")),
+        "{:?}",
+        report.lines
+    );
+    let bodies = mock.write_bodies("/applications/");
+    assert!(
+        bodies.iter().any(|b| b.contains(r#""syncLevel":"disabled""#)),
+        "{bodies:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

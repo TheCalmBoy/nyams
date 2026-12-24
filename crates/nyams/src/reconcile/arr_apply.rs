@@ -109,6 +109,115 @@ pub(super) fn apply_host_proxy_fix(app: &App, ep: &Endpoint, client: &ArrClient)
     }
 }
 
+/// Disable every enabled download client in a fallback Arr app
+/// (original Sonarr/Radarr/Lidarr while an alt stack is primary,
+/// or Unarr personalities while it is not). Stored wiring/data is
+/// kept — switching primary back re-enables via the normal
+/// reconcile planner — but a running fallback can no longer grab.
+/// Force-save PUTs: Servarr must not connection-test a client we
+/// are switching off (qBit may be unreachable from it by design).
+/// A stopped local fallback is dormant, not a failure: whole-stack
+/// start does not start it, and an explicit named start runs this
+/// same reconcile before reporting success.
+pub(super) fn disable_fallback_download_clients(
+    app: &App,
+    ep: &Endpoint,
+    t: &Arc<dyn Transport>,
+    primary: &str,
+) -> String {
+    let name = ep.kind.name();
+    if ep.local {
+        match app.podman.container_state(ep.service) {
+            Ok(Some(state)) if state.is_running() => {}
+            Ok(_) => {
+                return format!(
+                    "{name}: fallback ({primary} is primary) — container not \
+                     running, download clients dormant; data kept, switch \
+                     primary back to re-wire"
+                );
+            }
+            Err(_) => {} // state unknown: probe the API, it decides
+        }
+    }
+    let client = ep.client(t);
+    if ep.local {
+        if let Err(e) = client.wait_ready(WAIT_READY) {
+            return match e {
+                ApiError::Unreachable { .. } => format!(
+                    "{name}: fallback ({primary} is primary) — not reachable, \
+                     download clients dormant; data kept"
+                ),
+                other => format!(
+                    "{name}: fallback download-client disable failed: {other}; \
+                     it may still grab alongside {primary} — fix the API \
+                     key/reachability, then run `nyams start` again"
+                ),
+            };
+        }
+    }
+    let clients = match client.download_clients() {
+        Ok(v) => v,
+        Err(ApiError::Unreachable { .. }) => {
+            return format!(
+                "{name}: fallback ({primary} is primary) — not reachable, \
+                 download clients dormant; data kept"
+            );
+        }
+        Err(e) => {
+            return format!(
+                "{name}: fallback download-client disable failed: {e}; it may \
+                 still grab alongside {primary}"
+            );
+        }
+    };
+    let mut disabled: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for existing in &clients {
+        if existing.get("enable").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        let label = existing
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("download client")
+            .to_string();
+        let Some(id) = existing
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|id| *id > 0)
+        else {
+            errors.push(format!("{label} has no valid id"));
+            continue;
+        };
+        let mut payload = serde_json::Value::Object(existing.clone());
+        payload["enable"] = serde_json::json!(false);
+        match client.update_download_client_force_save(id, &payload) {
+            Ok(()) => disabled.push(label),
+            Err(e) => errors.push(format!("{label}: {e}")),
+        }
+    }
+    if !errors.is_empty() {
+        return format!(
+            "{name}: fallback download-client disable failed: {}; it may \
+             still grab alongside {primary}",
+            errors.join("; ")
+        );
+    }
+    if disabled.is_empty() {
+        format!(
+            "{name}: fallback ({primary} is primary) — download clients \
+             already disabled, cannot grab; data kept"
+        )
+    } else {
+        format!(
+            "{name}: fallback ({primary} is primary) — disabled download \
+             client(s) {} so it cannot grab; data kept, switch primary \
+             back to re-wire",
+            disabled.join(", ")
+        )
+    }
+}
+
 /// Fingerprint of the desired managed download client, recorded
 /// after a successful write (or an already-correct read) so a
 /// masked-password GET can still no-op next start.

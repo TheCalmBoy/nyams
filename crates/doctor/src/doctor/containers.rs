@@ -46,7 +46,60 @@ fn local_enabled(ctx: &Ctx, enabled_env: &str, default: bool, mode_env: &str) ->
         )
 }
 
-/// Services expected to have a local container (external/disabled excluded).
+/// Effective primary Arr stack from .env (declared alt only while
+/// enabled), mirroring nyams' enabled-set resolver.
+pub fn effective_primary_arr(ctx: &Ctx) -> &'static str {
+    let primary = ctx
+        .get("PRIMARY_ARR_STACK")
+        .unwrap_or("arr")
+        .trim()
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "holyarrs" if ctx.enabled("HOLYARRS_ENABLED", false) => "holyarrs",
+        "unarr" if ctx.enabled("UNARR_ENABLED", false) => "unarr",
+        "scryer" if ctx.enabled("SCRYER_ENABLED", false) => "scryer",
+        _ => "arr",
+    }
+}
+
+/// Grabbing services of the non-primary stack(s): enabled, data
+/// kept, but whole-stack start does not start them and reconcile
+/// disables their download clients. Doctor must neither expect
+/// them running nor call them "disabled/external".
+pub fn fallback_grabbing_services(ctx: &Ctx) -> Vec<&'static str> {
+    let all: &[(&str, &str, bool)] = &[
+        ("sonarr", "SONARR_ENABLED", true),
+        ("radarr", "RADARR_ENABLED", true),
+        ("lidarr", "LIDARR_ENABLED", false),
+        ("holyarrs", "HOLYARRS_ENABLED", false),
+        ("unarr", "UNARR_ENABLED", false),
+        ("scryer", "SCRYER_ENABLED", false),
+    ];
+    let primary = effective_primary_arr(ctx);
+    let candidates: Vec<(&str, &str, bool)> = all
+        .iter()
+        .copied()
+        .filter(|(name, _, _)| {
+            if primary == "arr" {
+                matches!(*name, "holyarrs" | "unarr" | "scryer")
+            } else {
+                *name != primary
+            }
+        })
+        .collect();
+    candidates
+        .iter()
+        .filter(|(_, env, default)| ctx.enabled(env, *default))
+        .map(|(name, _, _)| *name)
+        .collect()
+}
+
+/// Services expected to have a local container (external/disabled
+/// and fallback grabbing services excluded). Source of truth is
+/// the canonical enabled keys: MEDIA_SERVERS_ENABLED (concurrent
+/// media set) + *_ENABLED booleans incl. HOLYARRS/UNARR/SCRYER —
+/// omitting the alt stacks made doctor claim them
+/// "disabled/external" while ENABLED=true.
 pub fn expected_services(ctx: &Ctx) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |name: &str| {
@@ -54,15 +107,55 @@ pub fn expected_services(ctx: &Ctx) -> Vec<String> {
             out.push(name.to_string());
         }
     };
-    if local_enabled(ctx, "MEDIA_SERVER_ENABLED", true, "MEDIA_SERVER_MODE") {
-        let media = ctx.get("MEDIA_SERVICE").unwrap_or("jellyfin").trim().to_ascii_lowercase();
-        push(match media.as_str() {
-            "plex" => "plex",
-            "emby" => "emby",
-            "silo" => "silo",
-            "ferrofin" => "ferrofin",
-            _ => "jellyfin",
-        });
+    let fallback = fallback_grabbing_services(ctx);
+    if ctx.enabled("MEDIA_SERVER_ENABLED", true) {
+        // Concurrent set first; legacy single selection otherwise.
+        let media_set: Vec<String> = ctx
+            .get("MEDIA_SERVERS_ENABLED")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|n| n.trim().to_ascii_lowercase())
+                    .filter(|n| {
+                        ["jellyfin", "ferrofin", "emby", "plex", "silo"]
+                            .contains(&n.as_str())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if media_set.is_empty() {
+            let media = ctx.get("MEDIA_SERVICE").unwrap_or("jellyfin").trim().to_ascii_lowercase();
+            // External mode externalises only the primary; with a
+            // single legacy selection that is the whole set.
+            if !matches!(
+                ctx.get("MEDIA_SERVER_MODE").map(|m| m.trim().to_ascii_lowercase()).as_deref(),
+                Some("external")
+            ) {
+                push(match media.as_str() {
+                    "plex" => "plex",
+                    "emby" => "emby",
+                    "silo" => "silo",
+                    "ferrofin" => "ferrofin",
+                    _ => "jellyfin",
+                });
+            }
+        } else {
+            let external_primary = if matches!(
+                ctx.get("MEDIA_SERVER_MODE").map(|m| m.trim().to_ascii_lowercase()).as_deref(),
+                Some("external")
+            ) {
+                ctx.get("PRIMARY_MEDIA_SERVER")
+                    .map(|n| n.trim().to_ascii_lowercase())
+                    .filter(|n| media_set.contains(n))
+                    .or_else(|| media_set.first().cloned())
+            } else {
+                None
+            };
+            for name in &media_set {
+                if Some(name) != external_primary.as_ref() {
+                    push(name);
+                }
+            }
+        }
     }
     for (name, enabled_env, default, mode_env) in [
         ("sonarr", "SONARR_ENABLED", true, "SONARR_MODE"),
@@ -74,17 +167,23 @@ pub fn expected_services(ctx: &Ctx) -> Vec<String> {
         ("sabnzbd", "SABNZBD_ENABLED", false, "SABNZBD_MODE"),
         ("flaresolverr", "FLARESOLVERR_ENABLED", false, "FLARESOLVERR_MODE"),
     ] {
-        if local_enabled(ctx, enabled_env, default, mode_env) {
+        if local_enabled(ctx, enabled_env, default, mode_env)
+            && !fallback.contains(&name)
+        {
             push(name);
         }
     }
+    // Watchtower is removed and never expected, whatever a stale
+    // .env says; a running one is a leftover FAIL below.
     for (name, enabled_env) in [
         ("seerr", "SEERR_ENABLED"),
         ("unpackerr", "UNPACKERR_ENABLED"),
         ("recyclarr", "RECYCLARR_ENABLED"),
-        ("watchtower", "WATCHTOWER_ENABLED"),
+        ("holyarrs", "HOLYARRS_ENABLED"),
+        ("unarr", "UNARR_ENABLED"),
+        ("scryer", "SCRYER_ENABLED"),
     ] {
-        if ctx.enabled(enabled_env, false) {
+        if ctx.enabled(enabled_env, false) && !fallback.contains(&name) {
             push(name);
         }
     }
@@ -313,6 +412,24 @@ pub fn states(ctx: &Ctx) -> Vec<Outcome> {
                     container_name_for(ctx, service)
                 ),
             ));
+        } else if fallback_grabbing_services(ctx).contains(&service) {
+            // Enabled fallback: not expected, not disabled. Running
+            // is the explicit trial/browse state (reconcile disables
+            // its download clients); stopped is the whole-stack
+            // default. Neither is a finding.
+            out.push(Outcome::skip(
+                id,
+                S,
+                format!(
+                    "{service} container ({}) is {} — fallback ({} is \
+                     primary); whole-stack start does not start it and \
+                     reconcile disables its download clients so it \
+                     cannot grab",
+                    row.name,
+                    row.state,
+                    effective_primary_arr(ctx)
+                ),
+            ));
         } else if row.state.eq_ignore_ascii_case("running") {
             let detail = format!(
                 "{service} container ({}) is running but the service is \
@@ -492,6 +609,63 @@ mod tests {
             out.iter().any(|o| o.id == "container.lidarr" && o.status == Status::Skip),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn alt_arr_enabled_is_expected_not_disabled_external() {
+        // Real-stack regression: HOLYARRS/UNARR/SCRYER_ENABLED=true
+        // but doctor WARNed "running but disabled/external".
+        let mut c = ctx(
+            "",
+            "holyarrs\trunning\tnyams\t127.0.0.1:6262->6262/tcp\n\
+             unarr\trunning\tnyams\t127.0.0.1:18989->8989/tcp\n\
+             scryer\trunning\tnyams\t127.0.0.1:8181->8080/tcp\n\
+             sonarr\texited\tnyams\t\n",
+        );
+        for (k, v) in [
+            ("PRIMARY_ARR_STACK", "holyarrs"),
+            ("HOLYARRS_ENABLED", "true"),
+            ("UNARR_ENABLED", "true"),
+            ("SCRYER_ENABLED", "true"),
+            ("SONARR_ENABLED", "true"),
+            ("RADARR_ENABLED", "false"),
+            ("LIDARR_ENABLED", "false"),
+            ("MEDIA_SERVERS_ENABLED", "ferrofin"),
+            ("PRIMARY_MEDIA_SERVER", "ferrofin"),
+            ("MEDIA_SERVICE", "ferrofin"),
+        ] {
+            c.env.insert(k.into(), v.into());
+        }
+        let expected = expected_services(&c);
+        assert!(expected.contains(&"holyarrs".to_string()), "{expected:?}");
+        // Unarr/Scryer are trial/fallback while HolyArrs is
+        // primary: not expected, but never "disabled/external".
+        assert!(!expected.contains(&"unarr".to_string()), "{expected:?}");
+        assert!(!expected.contains(&"sonarr".to_string()), "{expected:?}");
+        let out = states(&c);
+        assert!(
+            !out.iter().any(|o| o.detail.contains("disabled/external")
+                && (o.detail.contains("holyarrs")
+                    || o.detail.contains("unarr")
+                    || o.detail.contains("scryer")
+                    || o.detail.contains("sonarr"))),
+            "{out:?}"
+        );
+        assert!(
+            out.iter().any(|o| o.id == "container.holyarrs"
+                && o.status == Status::Pass),
+            "{out:?}"
+        );
+        assert!(
+            out.iter().any(|o| o.detail.contains("fallback (holyarrs is primary)")),
+            "{out:?}"
+        );
+        // Symmetric: original primary expects Sonarr, alt stacks
+        // are fallback (not disabled/external, not expected).
+        c.env.insert("PRIMARY_ARR_STACK".into(), "arr".into());
+        let expected = expected_services(&c);
+        assert!(expected.contains(&"sonarr".to_string()), "{expected:?}");
+        assert!(!expected.contains(&"holyarrs".to_string()), "{expected:?}");
     }
 
     #[test]

@@ -507,6 +507,9 @@ schema! {
     holyarrs_port, "HOLYARRS_PORT", Option<u16>, |_: &DefaultsCtx| None, cast_opt_port, r_opt_port, false;
     scryer_port, "SCRYER_PORT", Option<u16>, |_: &DefaultsCtx| None, cast_opt_port, r_opt_port, false;
     holyarrs_metadata_mode, "HOLYARRS_METADATA_MODE", String, |_: &DefaultsCtx| "own".into(), cast_holyarrs_metadata, some(r_str), false;
+    // Persisted once Clash fake-ip DNS is detected (provision), so
+    // compose regeneration keeps emitting HOLYARRS_ALLOW_FAKEIP=1.
+    holyarrs_allow_fakeip, "HOLYARRS_ALLOW_FAKEIP", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     holyarrs_tmdb_token, "HOLYARRS_TMDB_TOKEN", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     holyarrs_api_key, "HOLYARRS_API_KEY", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
     holyarrs_owner_password, "HOLYARRS_OWNER_PASSWORD", String, |_: &DefaultsCtx| String::new(), cast_string, some(r_str), true;
@@ -1542,6 +1545,13 @@ pub fn generate_password() -> std::io::Result<String> {
     let mut bytes = [0u8; 24];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(base64url(&bytes))
+}
+
+/// HolyArrs seeded API key format: `hak_` + 43 base64url chars
+/// (32 random bytes, no padding). A generic password-shaped key
+/// is not the documented format.
+pub fn generate_holyarrs_api_key() -> std::io::Result<String> {
+    Ok(format!("hak_{}", base64url(&random_bytes::<32>()?)))
 }
 
 pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {

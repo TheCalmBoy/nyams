@@ -364,6 +364,14 @@ pub struct Config {
     pub holyarrs_port: u16,
     pub scryer_port: u16,
     pub holyarrs_metadata_mode: String,
+    /// Emit HOLYARRS_ALLOW_FAKEIP=1 (Clash fake-ip DNS detected /
+    /// persisted in .env): HolyArrs' SSRF guard otherwise refuses
+    /// fake-ip answers for its metadata hosts.
+    pub holyarrs_allow_fakeip: bool,
+    /// A TMDB token is configured (secret file will exist). The
+    /// FILE__HOLYARRS_TMDB_KEY env is emitted only then: pointing
+    /// at a never-seeded file is a dangling secret reference.
+    pub holyarrs_tmdb_token_set: bool,
     pub unpackerr: bool,
     pub recyclarr: bool,
     pub watchtower: bool,
@@ -424,6 +432,8 @@ impl Default for Config {
             holyarrs_port: HOLYARRS_CANONICAL_HOST_PORT,
             scryer_port: SCRYER_CANONICAL_HOST_PORT,
             holyarrs_metadata_mode: "own".into(),
+            holyarrs_allow_fakeip: false,
+            holyarrs_tmdb_token_set: false,
             unpackerr: false,
             recyclarr: false,
             watchtower: false,
@@ -1105,7 +1115,14 @@ fn build_services(
         svc.volumes
             .push("${INSTALL_DIRECTORY}/config/seerr:/app/config".into());
         svc.ports.push(PortSpec::loopback(5055));
-        svc.healthcheck_url = Some("http://127.0.0.1:5055/".into());
+        // No curl in the Seerr image (curl healthcheck marked it
+        // unhealthy while its API answered 200); official docs use
+        // wget against the public settings endpoint.
+        svc.healthcheck_cmd = Some(vec![
+            "CMD".into(), "wget".into(), "--no-verbose".into(),
+            "--tries=1".into(), "--spider".into(),
+            "http://127.0.0.1:5055/api/v1/settings/public".into(),
+        ]);
         s.insert("seerr".into(), svc);
     }
     if cfg.holyarrs {
@@ -1117,10 +1134,19 @@ fn build_services(
             ("HOLYARRS_OWNER_NAME", "admin"),
             ("HOLYARRS_OWNER_PASSWORD_FILE", "/config/secrets/owner-password"),
             ("HOLYARRS_API_KEY_FILE", "/config/secrets/api-key"),
-            ("FILE__HOLYARRS_TMDB_KEY", "/config/secrets/tmdb-token"),
             ("HOLYARRS_UPDATES", "off"), ("HOLYARRS_UPDATE_CHECK", "off"),
             ("HOLYARRS_IP_CHECK", "off"),
         ]);
+        if cfg.holyarrs_tmdb_token_set {
+            svc.environment.insert(
+                "FILE__HOLYARRS_TMDB_KEY".into(),
+                "/config/secrets/tmdb-token".into(),
+            );
+        }
+        if cfg.holyarrs_allow_fakeip {
+            svc.environment
+                .insert("HOLYARRS_ALLOW_FAKEIP".into(), "1".into());
+        }
         svc.volumes.push("${INSTALL_DIRECTORY}/config/holyarrs:/config".into());
         svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
         svc.media_mount = true;
@@ -1155,7 +1181,13 @@ fn build_services(
         svc.volumes.push("${MEDIA_DIRECTORY}:/data".into());
         svc.media_mount = true;
         svc.ports.push(PortSpec { host_ip: Some("127.0.0.1".into()), host: cfg.scryer_port, container: 8080, udp: false });
-        svc.healthcheck_url = Some("http://127.0.0.1:8080/health".into());
+        // No curl in the Scryer image either. wget (busybox) is
+        // the in-image tool; bash /dev/tcp is the fallback if a
+        // future image drops wget but keeps bash.
+        svc.healthcheck_cmd = Some(vec![
+            "CMD-SHELL".into(),
+            "wget -q -O /dev/null http://127.0.0.1:8080/health 2>/dev/null || bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\' >&3 && head -1 <&3 | grep -q \' 200\''".into(),
+        ]);
         s.insert("scryer".into(), svc);
     }
     if cfg.unpackerr {

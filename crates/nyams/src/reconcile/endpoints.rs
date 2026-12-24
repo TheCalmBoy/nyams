@@ -22,12 +22,15 @@ impl Endpoint {
 
 /// True when an alt Arr stack is primary+enabled, making the
 /// original Sonarr/Radarr/Lidarr a fallback. Fallback apps are not
-/// reconcile-wired (no download clients, no Prowlarr indexer sync)
-/// so they cannot keep grabbing alongside the primary; their stored
-/// wiring/data is left untouched for switch-back.
+/// reconcile-wired for grabbing: their download clients are
+/// actively disabled and Prowlarr sync to them is switched off, so
+/// they cannot keep grabbing alongside the primary; stored
+/// wiring/data is kept for switch-back. Unarr counts too: its
+/// personalities are wired, the original containers are fallback.
 pub(super) fn fallback_arr(app: &App) -> bool {
     match app.cfg.primary_arr_stack.as_str() {
         "holyarrs" => service_enabled(app, "holyarrs"),
+        "unarr" => service_enabled(app, "unarr"),
         "scryer" => service_enabled(app, "scryer"),
         _ => false,
     }
@@ -38,7 +41,7 @@ pub(super) fn fallback_arr(app: &App) -> bool {
 #[allow(clippy::type_complexity)]
 pub(super) fn arr_specs(app: &App) -> Vec<(ArrKind, &'static str, bool, Mode, &str, &str, &str, &'static str, &'static str, &'static str)> {
     let c = &app.cfg;
-    if fallback_arr(app) {
+    if fallback_arr(app) && c.primary_arr_stack != "unarr" {
         return vec![
             (ArrKind::Sonarr, "sonarr", false, c.sonarr_mode,
              &c.sonarr_external_url, &c.sonarr_external_api_key, &c.sonarr_api_key,

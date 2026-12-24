@@ -915,13 +915,13 @@ fn build(app: &App) -> (String, bool) {
         });
         let running = rows.iter().filter(|s| s["state"] == "running").count();
         let migration = if primary && config_present {
-            "Active primary — new wiring targets this stack. Enabled fallbacks keep their wiring and can still grab until switched off; their data is kept."
+            "Active primary — new wiring targets this stack and only it grabs. Enabled fallbacks keep their data; whole-stack start does not start them and reconcile disables their download clients."
         } else if primary {
             "Primary, but no config/data yet — start it to create fresh config and wire it."
         } else if role == "trial" {
-            "Trial side-by-side with a fresh empty library — nothing was copied from Original Arr, and original data is untouched. Make it primary when ready, or switch it off."
+            "Trial side-by-side with a fresh empty library — nothing was copied from Original Arr, and original data is untouched. Downloaders stay disabled while it is not primary, so it cannot grab. Make it primary when ready, or switch it off."
         } else if role == "fallback" {
-            "Fallback — data kept; still wired and can grab until switched off. One click switches back to primary."
+            "Fallback — data kept; download clients disabled and whole-stack start does not start it, so it cannot grab. One click switches back to primary."
         } else if config_present {
             "Off — config/data kept on disk. Re-enabling resumes where it left off."
         } else {

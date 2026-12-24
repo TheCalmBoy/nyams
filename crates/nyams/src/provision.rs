@@ -190,10 +190,15 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
             notes.push("Generated HOLYARRS_OWNER_PASSWORD in .env: HolyArrs owner is admin with that value.".into());
         }
         if cfg.holyarrs_api_key.trim().is_empty() {
-            let raw = nyams_config::generate_password()
+            let raw = nyams_config::generate_holyarrs_api_key()
                 .map_err(|e| format!("cannot generate HOLYARRS_API_KEY: {e}"))?;
             cfg.holyarrs_api_key = format!("hak_{}", raw.chars().filter(|c| c.is_ascii_alphanumeric()).take(43).collect::<String>());
             changed = true;
+        }
+        if !cfg.holyarrs_allow_fakeip && detect_clash_fakeip() {
+            cfg.holyarrs_allow_fakeip = true;
+            changed = true;
+            notes.push("Detected Clash fake-ip DNS (metadata host resolves into 198.18.0.0/15): persisted HOLYARRS_ALLOW_FAKEIP=true so compose regeneration keeps emitting HOLYARRS_ALLOW_FAKEIP=1 for HolyArrs.".into());
         }
         if cfg.holyarrs_metadata_mode == "own" && cfg.holyarrs_tmdb_token.trim().is_empty() {
             notes.push("warning: HolyArrs own-metadata mode without HOLYARRS_TMDB_TOKEN: adding titles will fail until a TMDB token is set in Settings (never silently hosted).".into());
@@ -223,15 +228,15 @@ pub fn provision(app: &App) -> Result<(App, Vec<String>), String> {
     }
     if set.contains("holyarrs") {
         let dir = app.install_dir.join("config/holyarrs/secrets");
-        seed_if_absent(&app.install_dir, &dir.join("owner-password"), &cfg.holyarrs_owner_password)?;
-        seed_if_absent(&app.install_dir, &dir.join("api-key"), &cfg.holyarrs_api_key)?;
+        sync_secret_file(&app.install_dir, &dir.join("owner-password"), &cfg.holyarrs_owner_password)?;
+        sync_secret_file(&app.install_dir, &dir.join("api-key"), &cfg.holyarrs_api_key)?;
         if !cfg.holyarrs_tmdb_token.trim().is_empty() {
-            seed_if_absent(&app.install_dir, &dir.join("tmdb-token"), &cfg.holyarrs_tmdb_token)?;
+            sync_secret_file(&app.install_dir, &dir.join("tmdb-token"), &cfg.holyarrs_tmdb_token)?;
         }
     }
     if set.contains("scryer") {
         let dir = app.install_dir.join("config/scryer/secrets");
-        seed_if_absent(&app.install_dir, &dir.join("admin-password"), &cfg.scryer_admin_password)?;
+        sync_secret_file(&app.install_dir, &dir.join("admin-password"), &cfg.scryer_admin_password)?;
     }
     Ok((
         App {
@@ -657,6 +662,97 @@ fn validate_adopted_key(key: &str, what: &str, path: &Path) -> Result<(), String
         ));
     }
     Ok(())
+}
+
+/// Clash fake-ip detection: a public metadata host resolving
+/// into the 198.18.0.0/15 benchmarking range Clash's fake-ip pool
+/// uses. Bounded (2s thread) so a dead resolver cannot hang start;
+/// any failure is simply "not detected".
+pub(crate) fn is_fakeip_addr(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+}
+
+fn detect_clash_fakeip() -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs;
+        let found = "api.holyarrs.com:443"
+            .to_socket_addrs()
+            .map(|addrs| addrs.into_iter().any(|a| is_fakeip_addr(a.ip())))
+            .unwrap_or(false);
+        let _ = tx.send(found);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or(false)
+}
+
+/// Secret file owned by `.env`: seed if absent, and propagate
+/// rotation (a changed .env value rewrites the file atomically,
+/// 0600) — seed-if-absent alone meant rotating HOLYARRS_API_KEY
+/// in Settings never reached the container. Symlinked path or
+/// parent components are refused, as in `seed_if_absent`.
+fn sync_secret_file(root: &Path, path: &Path, content: &str) -> Result<bool, String> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    } else if !path.exists() {
+        return seed_if_absent(root, path, content);
+    }
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "refusing to rotate {}: it is a symlink",
+            path.display()
+        ));
+    }
+    if let Ok(rel) = path.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for component in rel.components() {
+            cur.push(component);
+            if cur == path {
+                break;
+            }
+            if fs::symlink_metadata(&cur)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "refusing to rotate {}: {} is a symlink",
+                    path.display(),
+                    cur.display()
+                ));
+            }
+        }
+    }
+    let parent = path.parent().ok_or("secret file has no parent")?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let write = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()
+    })();
+    if let Err(e) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot rotate {}: {e}", path.display()));
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("cannot rotate {}: {e}", path.display()))?;
+    Ok(true)
 }
 
 /// Seed only if absent (`create_new`, never overwrite). Refuse if any
@@ -1898,6 +1994,32 @@ mod tests {
         let (app, notes) = provision(&app).unwrap();
         assert!(!app.cfg.silo_secret_key.is_empty());
         assert!(notes.iter().any(|n| n.contains("SILO_SECRET_KEY")), "{notes:?}");
+    }
+
+    #[test]
+    fn secret_file_rotation_propagates_and_fakeip_range() {
+        let (app, dir) = tmp_app("secret-rotate");
+        let path = dir.join("config/holyarrs/secrets/api-key");
+        assert!(sync_secret_file(&dir, &path, "hak_old").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hak_old");
+        // Same value: no rewrite. Rotated .env value: file follows.
+        assert!(!sync_secret_file(&dir, &path, "hak_old").unwrap());
+        assert!(sync_secret_file(&dir, &path, "hak_new").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hak_new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(is_fakeip_addr("198.18.0.5".parse().unwrap()));
+        assert!(is_fakeip_addr("198.19.255.1".parse().unwrap()));
+        assert!(!is_fakeip_addr("198.20.0.1".parse().unwrap()));
+        assert!(!is_fakeip_addr("1.1.1.1".parse().unwrap()));
+        let _ = app;
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

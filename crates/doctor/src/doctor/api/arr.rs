@@ -144,6 +144,22 @@ pub fn arr_services(ctx: &Ctx) -> Vec<Outcome> {
             .map(|svc| {
                 scope.spawn(move || {
                     let id = format!("api.{}", svc.name);
+                    // Fallback original Arr is stopped by design
+                    // (alt primary): probing it FAILs a correct
+                    // stack. Unarr primary probes its personalities
+                    // (+10000) in the Local branch below instead.
+                    let primary = super::super::containers::effective_primary_arr(ctx);
+                    if primary != "arr" && primary != "unarr" && svc.name != "prowlarr"
+                        && ctx.enabled(svc.enabled_env, svc.default_enabled)
+                    {
+                        return Outcome::skip(
+                            id, S,
+                            format!(
+                                "{} fallback ({} is primary); not probed,                                  download clients disabled by reconcile",
+                                svc.name, primary
+                            ),
+                        );
+                    }
                     match arr_target(ctx, svc) {
                         ArrTarget::Disabled => Outcome::skip(
                             id, S,
@@ -156,11 +172,23 @@ pub fn arr_services(ctx: &Ctx) -> Vec<Outcome> {
                         ArrTarget::Local => {
                             let key = ctx.get(svc.key_env).unwrap_or("");
                             let path = format!("/api/{}/system/status", svc.kind.api_version());
+                            // Unarr personalities listen on the
+                            // original ports +10000.
+                            // Prowlarr here means the original
+                            // container (enabled), so canonical port;
+                            // the Unarr prowlarr personality is only
+                            // used when original Prowlarr is disabled,
+                            // which this loop never probes.
+                            let port = if primary == "unarr" && svc.name != "prowlarr" {
+                                svc.port + 10000
+                            } else {
+                                svc.port
+                            };
                             let resp = http_get(
-                                "127.0.0.1", svc.port, &path,
+                                "127.0.0.1", port, &path,
                                 &[("X-Api-Key", key)], ctx.probe_timeout,
                             );
-                            arr_outcome(svc, resp)
+                            arr_outcome_at(svc, resp, &authority("127.0.0.1", port))
                         }
                         ArrTarget::External { host, port, use_ssl, url_base } => {
                             let at = authority(&host, port);

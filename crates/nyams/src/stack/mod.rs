@@ -51,7 +51,8 @@ pub(crate) use self::compose_config::{
     compose_config_from, human_compose_output, regenerate_into, vaapi_group_add, vaapi_passthrough,
 };
 pub(crate) use self::enabled::{
-    enabled_set, migrate_legacy_enabled_services, parse_legacy_enabled_services, EnabledSet,
+    effective_primary_arr, enabled_set, fallback_grabbing_services,
+    migrate_legacy_enabled_services, parse_legacy_enabled_services, EnabledSet,
     BUILTIN_SERVICES, MEDIA_SERVERS,
 };
 #[allow(unused_imports)]

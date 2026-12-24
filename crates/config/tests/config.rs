@@ -1608,3 +1608,21 @@ fn alt_arr_host_port_resolves_persisted_or_canonical() {
     assert_eq!(nyams_config::resolved_host_port("scryer", Some(9999)), Some(9999));
     assert_eq!(nyams_config::resolved_host_port("unpackerr", None), None);
 }
+
+#[test]
+fn holyarrs_api_key_format_and_fakeip_flag_roundtrip() {
+    let key = nyams_config::generate_holyarrs_api_key().unwrap();
+    assert!(key.starts_with("hak_"), "{key}");
+    assert_eq!(key.len(), 4 + 43, "{key}");
+    assert!(
+        key[4..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "{key}"
+    );
+    let cfg = parse("HOLYARRS_ALLOW_FAKEIP=true\n");
+    assert!(cfg.holyarrs_allow_fakeip);
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("HOLYARRS_ALLOW_FAKEIP"), "{rendered}");
+    assert!(parse(&rendered).holyarrs_allow_fakeip);
+}
