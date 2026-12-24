@@ -4,7 +4,7 @@ use nyams_doctor::doctor::api::{
     qbit_outcome_for, qbit_outcome_with_login, qbit_target, qbit_target_with_probes, HttpProbe,
     HttpResponse, ARR, QBIT_WEBUI_PORT,
 };
-use nyams_doctor::doctor::config::{backup_coverage, compose_drift, env_lint, ferrofin, known_keys, lan_bind, lan_services, parse_env, vaapi};
+use nyams_doctor::doctor::config::{arr_alternatives, backup_coverage, compose_drift, env_lint, ferrofin, known_keys, lan_bind, lan_services, parse_env, vaapi};
 use nyams_doctor::doctor::containers::states;
 use nyams_doctor::doctor::host::{disk_outcome, parse_df, podman_pause};
 use nyams_doctor::doctor::render::{render_json, render_text};
@@ -31,6 +31,38 @@ fn ctx(env: &str, compose: &str, ps: &str) -> Ctx {
 
 fn has(out: &[nyams_doctor::doctor::Outcome], id: &str, st: Status) -> bool {
     out.iter().any(|o| o.id == id && o.status == st)
+}
+
+#[test]
+fn arr_primary_off_fails_but_off_as_fallback_passes() {
+    // Original Arr switched off under an alt primary is valid.
+    let out = arr_alternatives(&ctx(
+        "PRIMARY_ARR_STACK=holyarrs\nHOLYARRS_ENABLED=true\n\
+         SONARR_ENABLED=false\nRADARR_ENABLED=false\nLIDARR_ENABLED=false\n\
+         PROWLARR_ENABLED=false\nBAZARR_ENABLED=false\nSEERR_ENABLED=false\n",
+        "",
+        "",
+    ));
+    assert!(has(&out, "arr.primary", Status::Pass), "{out:?}");
+    // Declared primary but switched off (hand-edited .env): nothing
+    // grabs, so doctor must fail it, not pass "primary: arr".
+    let out = arr_alternatives(&ctx(
+        "PRIMARY_ARR_STACK=arr\nSONARR_ENABLED=false\nRADARR_ENABLED=false\n",
+        "",
+        "",
+    ));
+    assert!(has(&out, "arr.primary", Status::Fail), "{out:?}");
+    assert!(
+        out.iter().any(|o| o.detail.contains("switched off")),
+        "{out:?}"
+    );
+    // Sonarr-only Original Arr primary is still a grabbing stack.
+    let out = arr_alternatives(&ctx(
+        "PRIMARY_ARR_STACK=arr\nSONARR_ENABLED=true\nRADARR_ENABLED=false\n",
+        "",
+        "",
+    ));
+    assert!(has(&out, "arr.primary", Status::Pass), "{out:?}");
 }
 
 // Acceptance 1+9: legacy host-net incl. Seerr.

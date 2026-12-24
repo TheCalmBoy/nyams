@@ -30,6 +30,10 @@
  *     240 + detailFull/expandable -> Expand verbatim (queue and
  *     doctor); generatedAt (unix s) + cacheAgeMs freshness;
  *     resources/machine nulls render unknown, never zero.
+ *  8. 0.3.10 unified cards: one UnifiedCard pattern for services
+ *    and Arr stacks (Enabled switch incl. Original Arr, uniform
+ *    Primary/LAN rows, Open/Manage/Logs footer), slim face with
+ *    grade/untested/migration/RAM/port only in Manage.
  *  7. The generated page (crates/dashboard/build.rs inlines the ui/
  *     sources into gitignored ui/dist/index.html) embeds app.js
  *     verbatim, keeps the {{NONCE}} / {{CSRF}} placeholders, and —
@@ -208,17 +212,27 @@ const idle = state({ services: [svc({ state: "stopped", memoryBytes: 0 })] });
 check("idle stack: real 0% / 0 MB still shown",
       machine(idle).includes("0%") && /0\s*MB/.test(machine(idle)), machine(idle));
 
-/* per-service rows */
-const card = (s, engineDown) => render(sandbox.ServiceCard,
-  { s, act: () => {}, busy: false, hostBytes: 12e9, engineDown });
-check("service row, engine down with 0/0 payload: —, no 0% CPU",
-      card(svc({ state: "unknown", cpuPercent: 0, memoryBytes: 0 }), true).includes("—") &&
-      !card(svc({ state: "unknown", cpuPercent: 0, memoryBytes: 0 }), true).includes("0% CPU"));
-check("service row, stopped with memoryBytes 0: —, no 0 MB / 0% CPU",
-      !/0\s*MB/.test(card(svc({ state: "stopped", cpuPercent: 0, memoryBytes: 0 }), false)) &&
-      !card(svc({ state: "stopped", cpuPercent: 0, memoryBytes: 0 }), false).includes("0% CPU"));
-check("service row, running sampled 0% CPU: real zero kept",
-      card(svc({ cpuPercent: 0, memoryBytes: 5e8 }), false).includes("0% CPU"));
+/* per-service cards: slim face, dossier in Manage */
+const card = (s, engineDown, primaryName = "") => render(sandbox.UnifiedCard,
+  { view: sandbox.serviceCardView(s, primaryName, engineDown),
+    act: () => {}, busy: false });
+check("card, engine down with 0/0 payload: unknown status, no CPU/RAM/port",
+      card(svc({ state: "unknown", cpuPercent: 0, memoryBytes: 0 }), true)
+        .includes("Unknown") &&
+      !card(svc({ state: "unknown", cpuPercent: 0, memoryBytes: 0 }), true)
+        .includes("0%") &&
+      !/0\s*MB/.test(card(svc({ state: "unknown", cpuPercent: 0,
+        memoryBytes: 0 }), true)));
+check("card, stopped with memoryBytes 0: no 0 MB / 0% CPU on the face",
+      !/0\s*MB/.test(card(svc({ state: "stopped", cpuPercent: 0,
+        memoryBytes: 0 }), false)) &&
+      !card(svc({ state: "stopped", cpuPercent: 0, memoryBytes: 0 }), false)
+        .includes("0%"));
+check("card face has no CPU/RAM; Manage dossier keeps the real sampled zero",
+      !card(svc({ cpuPercent: 0, memoryBytes: 5e8 }), false).includes("CPU") &&
+      JSON.stringify(sandbox.manageDossier(
+        svc({ cpuPercent: 0, memoryBytes: 5e8 }), false))
+        .includes('"CPU","0%"'));
 check("resourceView gates on engineError / missing stats / available",
       sandbox.resourceView(down).unknown && sandbox.resourceView(noStats).unknown &&
       sandbox.resourceView(unavailable).unknown && !sandbox.resourceView(idle).unknown);
@@ -599,13 +613,13 @@ check("explicit resources nulls are not overridden by machine numbers",
       !machine(nullNotOverridden).includes("12.5%") &&
       (hero(nullNotOverridden).match(/—/g) || []).length >= 3,
       hero(nullNotOverridden));
-check("service row running sampled 0 mem/0 cpu: real zeros kept",
-      /0\s*MB/.test(card(svc({ cpuPercent: 0, memoryBytes: 0 }), false)) &&
-      card(svc({ cpuPercent: 0, memoryBytes: 0 }), false).includes("0% CPU"));
-check("service row running null stats: —, no 0 MB / 0% CPU",
-      card(svc({}), false).includes("—") &&
+check("card face sampled 0 mem/0 cpu: no dossier; Manage keeps real zeros",
+      !/0\s*MB/.test(card(svc({ cpuPercent: 0, memoryBytes: 0 }), false)) &&
+      JSON.stringify(sandbox.manageDossier(
+        svc({ cpuPercent: 0, memoryBytes: 0 }), false)).includes('"CPU","0%"'));
+check("card face null stats: no 0 MB / 0% CPU invented",
       !/0\s*MB/.test(card(svc({}), false)) &&
-      !card(svc({}), false).includes("0% CPU"));
+      !card(svc({}), false).includes("0%"));
 
 /* ---- 8. enabled-set media catalog: toggles, primary, LAN, RAM ---- */
 const catalogCfg = {
@@ -670,29 +684,19 @@ check("8096 port warning only for shared-port enabled pair",
       sandbox.mediaPortWarning(rows) === null &&
       /8096/.test(sandbox.mediaPortWarning(sandbox.mediaCatalogRows({
         MEDIA_SERVERS_ENABLED: "jellyfin,emby" })) || ""));
-const catalogText = render(sandbox.MediaCatalog, {
-  cfg: catalogCfg, cfgErr: "", act: () => {}, busy: false, hostBytes: 12e9 });
-check("catalog cards: only not-enabled servers, one-liner + Enable",
-      catalogText.includes("Available to enable") &&
-      catalogText.includes("Enable Ferrofin") && catalogText.includes("Enable Emby") &&
-      !catalogText.includes("Enable Jellyfin") && !catalogText.includes("Enable Plex") &&
-      catalogText.includes("MB RAM idle (estimate)") &&
-      catalogText.includes("catalog-card"));
-check("catalog renders RAM warning when heavy",
-      render(sandbox.MediaCatalog, { cfg: catalogCfg, cfgErr: "", act: () => {},
-        busy: false, hostBytes: 2e9 }).includes("RAM warning"));
-const primaryCard = card(svc({ name: "jellyfin", title: "Jellyfin",
-  primary: true, lan: true, memoryBytes: 3e9 }), false);
-check("service row: plain Primary/LAN text + High RAM warning word, no pills",
-      primaryCard.includes("Primary") && primaryCard.includes("LAN") &&
-      primaryCard.includes("High RAM") && !primaryCard.includes("badge"));
-const secondaryCard = render(sandbox.ServiceCard, {
-  s: svc({ name: "plex", title: "Plex", primary: false, lan: false }),
-  act: () => {}, busy: false, hostBytes: 12e9, engineDown: false });
-check("service row: Make primary + LAN off in More menu for secondary",
-      secondaryCard.includes("Make primary — Plex") &&
-      secondaryCard.includes("Loopback") && secondaryCard.includes("LAN off") &&
-      secondaryCard.includes("More actions for Plex"));
+check("no separate catalog card pattern left; disabled media use the same card",
+      !appJs.includes("function MediaCatalog") &&
+      !appJs.includes("function ArrCatalog") &&
+      !appJs.includes("catalog-card") &&
+      (() => { const v = sandbox.serviceCardView(
+          { name: "emby", title: "Emby", description: "Watch", enabled: false,
+            mode: "local", state: "stopped", url: null, lan: false },
+          "Jellyfin", false);
+        return v.enabledAction[0] === "toggle" && v.openUrl === null &&
+          v.primary.action[0] === "primary"; })());
+check("RAM warning still wired (Settings media pane)",
+      appJs.includes("mediaRamWarning(catalogRows") &&
+      appJs.includes("ram-warn"));
 check("primary/lan action payloads wired in act()",
       appJs.includes('postAction({ kind: "primary", service: svc })') &&
       appJs.includes('postAction({ kind: "lan", service: svc, enabled: !obj.lan })'));
@@ -723,27 +727,26 @@ check("settings VAAPI select wired load -> form -> save -> clean",
       appJs.includes('<option value="on">') &&
       appJs.includes('<option value="off">'));
 const stylesCss = readFileSync(join(here, "styles.css"), "utf8");
-check("arr catalog: primary/trial/fallback cards, one-click actions",
-      appJs.includes("function ArrCatalog") &&
-      appJs.includes("Try side-by-side") &&
-      appJs.includes("Switch back to primary") &&
-      appJs.includes("catalog-card") &&
+check("arr stacks use the unified card, no trial/switch-back button layout",
+      !appJs.includes("function ArrCatalog") &&
+      !appJs.includes("Try side-by-side") &&
+      !appJs.includes("Switch back") &&
       appJs.includes('kind: "arr-trial"') &&
       appJs.includes('kind: "arr-primary"') &&
-      appJs.includes("config/data on disk"));
+      appJs.includes("On disk — kept when switched off"));
 check("summary counts running of enabled, operations, plain role, On/Off switch",
       appJs.includes("enabled running") &&
       appJs.includes("operation(s) running") &&
       appJs.includes("function RoleBadge") &&
       appJs.includes('class="role-text"') &&
-      appJs.includes('s.enabled ? "On" : "Off"'));
-check("service rows wrap badges/buttons, never overflow (all viewports)",
-      stylesCss.includes(".svc-actions{flex-wrap:wrap") &&
-      stylesCss.includes(".svc-id h3{display:flex;flex-wrap:wrap") &&
-      stylesCss.includes("@media (max-width:700px)") &&
-      stylesCss.includes("@media (max-width:1180px)"));
-check("catalog styles: cards, RAM warning, neutral tile",
-      stylesCss.includes(".catalog-card") && stylesCss.includes(".catalog-one") &&
+      appJs.includes('s.enabled ? "On" : "Off (data kept)"'));
+check("unified cards wrap actions, never overflow (all viewports)",
+      stylesCss.includes(".shelf-actions{display:flex;gap:8px;flex-wrap:wrap}") &&
+      stylesCss.includes(".axis-row{display:flex") &&
+      stylesCss.includes("@media (max-width:700px)"));
+check("unified card styles: slim face, equal footer, disabled Open/Logs",
+      stylesCss.includes("0.3.10 unified service/Arr-stack cards") &&
+      stylesCss.includes(".shelf-actions .btn:disabled") &&
       stylesCss.includes(".ram-warn") && stylesCss.includes(".mono{width:36px"));
 
 /* ---- 9. 0.3.5 P0 surfaces: operations, plan, connections,
@@ -932,11 +935,13 @@ check("migrationView: known states, explicit false, absent = null",
         "Migration: weird-custom-state" &&
       sandbox.migrationView({ migration: "trial side-by-side text" }) !== null &&
       sandbox.migrationView({}) === null);
-const badgeText = render(sandbox.CatalogBadges,
-  { item: { grade: "A", migrationStatus: "partial" } });
-check("catalog badges render grade + migration text",
-      badgeText.includes("Grade A") && badgeText.includes("Partially migrated") &&
-      render(sandbox.CatalogBadges, { item: {} }) === "");
+check("grade/migration render in Manage dossier, never as card badges",
+      !appJs.includes("CatalogBadges") &&
+      JSON.stringify(sandbox.manageDossier(
+        { name: "x", title: "X", enabled: true, mode: "local",
+          state: "running", grade: "Grade 3 · untested: migration",
+          migrationStatus: "partial" }, false))
+        .includes("untested: migration"));
 check("catalog[] metadata merges into service rows in normalizeState",
       state({ services: [svc({ name: "ferrofin", title: "Ferrofin" })],
               catalog: [{ name: "ferrofin", grade: "B", migrationStatus: "fresh" }] })
@@ -945,13 +950,21 @@ check("media catalog rows pick up grade/migration meta by name",
       sandbox.mergeCatalogMeta(sandbox.mediaCatalogRows(catalogCfg),
         [{ name: "plex", grade: "C", migrationStatus: "manual" }])
         .find(r => r.name === "plex").grade === "C");
-check("service row: dossier off the row, held is one warning word, grade in Manage",
-      (() => { const t = card(svc({ grade: "B", migrationStatus: "fresh",
-          updateHeld: true, updateUndo: { available: true } }), false);
-        return t.includes("Update held") && !t.includes("Grade B") &&
-          !t.includes("Undo available") && !t.includes("badge") &&
-          appJs.includes("<dt>Trust</dt>") &&
-          !appJs.includes("<${CatalogBadges} item=${s}/>"); })());
+check("card face: no grade/migration/held/undo/RAM/port; all of it in Manage",
+      (() => { const fixture = svc({ grade: "Grade 2 · untested: primary switch",
+          migrationStatus: "fresh", migrationNote: "Fresh library note",
+          updateHeld: true, updateUndo: { available: true },
+          memoryBytes: 5e8, cpuPercent: 3,
+          resources: { ramMiBTypical: 250 } });
+        const t = card(fixture, false);
+        const dossier = JSON.stringify(sandbox.manageDossier(fixture, false));
+        return !t.includes("Grade 2") && !t.includes("untested") &&
+          !t.includes("Fresh library") && !t.includes("Update held") &&
+          !t.includes("Undo available") && !t.includes("8989") &&
+          !t.includes("RAM") && !t.includes("badge") &&
+          dossier.includes("Grade 2") && dossier.includes("Fresh library note") &&
+          dossier.includes("Update held") && dossier.includes("port 8989") &&
+          dossier.includes("250 MiB typical"); })());
 
 /* backup rows + restore dry-run */
 const backupState = {
@@ -1110,7 +1123,7 @@ check("axe: accessible names contain visible text (nav/theme/actions)",
       appJs.includes("`Overview ${warn} need") &&
       appJs.includes('class="nav-label"') &&
       appJs.includes("theme${themeName === k") && appJs.includes('["blue", "Blue"], ["warm", "Warm"]') &&
-      appJs.includes("Make primary — ${s.title}") &&
+      appJs.includes("Make primary — ${view.title}") &&
       appJs.includes("LAN on") && appJs.includes("Undo update… —") &&
       appJs.includes("Release hold") &&
       !appJs.includes("aria-label=${`Undo last update of") &&
@@ -1160,9 +1173,12 @@ check("flat tokens: no gradients, no hue tiles, neutral surfaces",
       !appJs.includes("const COLORS") && !appJs.includes("monoText") &&
       stylesCss037.includes("--bg:#0d1118") && stylesCss037.includes("--surface:#131a24") && stylesCss037.includes('html[data-theme="warm"]') && stylesCss037.includes("--bg:#171310"));
 check("shelf: job sections, separate axes, status strip not cards",
-      appJs.includes("function ShelfCard") && appJs.includes("function StatusStrip") &&
+      appJs.includes("function UnifiedCard") &&
+      appJs.includes("function serviceCardView") &&
+      appJs.includes("function arrStackCardView") &&
+      appJs.includes("function StatusStrip") &&
       appJs.includes("Find & download") && !appJs.includes("Migration, plainly") &&
-      appJs.includes("migration-note") &&
+      !appJs.includes("migration-note") && !appJs.includes("shelf-meta") &&
       appJs.includes('label="Enabled"') && appJs.includes('label="Primary"') &&
       appJs.includes('label="On the LAN"') &&
       appJs.includes('t === "dark" ? "blue"') &&
@@ -1266,6 +1282,106 @@ check("themes: blue + warm (+light) switchable, persisted",
       appJs.includes('["blue", "Blue"], ["warm", "Warm"]') &&
       stylesCss037.includes('html[data-theme="warm"]') &&
       appJs.includes('localStorage.setItem("nyams-theme"'));
+
+/* ---- 13. 0.3.10 unified cards: one pattern, slim face ---- */
+{
+  const stackState = { services: [
+    svc({ name: "sonarr", title: "Sonarr", url: "http://127.0.0.1:8989/", lan: false }),
+    svc({ name: "radarr", title: "Radarr", url: "http://127.0.0.1:7878/", lan: false }),
+    svc({ name: "holyarrs", title: "HolyArrs", url: "http://127.0.0.1:6262/", lan: null }),
+  ] };
+  const original = { id: "arr", title: "Original Arr",
+    description: "Sonarr + Radarr", enabled: true, primary: true,
+    role: "primary", running: 2, members: ["sonarr", "radarr"],
+    configPresent: true, ram: "~900 MB RAM",
+    migration: "Active primary — long migration paragraph.",
+    grade: "Grade 6 · untested: library import" };
+  const holy = { id: "holyarrs", title: "HolyArrs", description: "All-in-one",
+    enabled: true, primary: false, role: "trial", running: 1,
+    members: ["holyarrs"], configPresent: true, ram: "~150 MB RAM",
+    migration: "Trial side-by-side paragraph.", grade: "Grade 3" };
+  const unarrOff = { id: "unarr", title: "Unarr", description: "Light clones",
+    enabled: false, primary: false, role: "off", running: 0,
+    members: ["unarr"], configPresent: false, ram: "~110 MB RAM",
+    migration: "Not set up paragraph." };
+  const views = [
+    sandbox.serviceCardView(svc({ name: "ferrofin", title: "Ferrofin",
+      primary: true, lan: true, url: "http://127.0.0.1:8096/",
+      grade: "Grade 6 · untested: switch-back", port: 8096,
+      memoryBytes: 2e8 }), "Ferrofin", false),
+    sandbox.serviceCardView(svc({}), "", false),
+    sandbox.serviceCardView(svc({ name: "unpackerr", title: "Unpackerr",
+      description: "Extracts downloads", url: null, lan: null }), "", false),
+    sandbox.serviceCardView(svc({ name: "qbittorrent", title: "qBittorrent",
+      mode: "external", url: "http://127.0.0.1:8080/", lan: false }), "", false),
+    sandbox.arrStackCardView(original, stackState, "Original Arr"),
+    sandbox.arrStackCardView(holy, stackState, "Original Arr"),
+    sandbox.arrStackCardView(unarrOff, stackState, "Original Arr"),
+  ];
+  const texts = views.map(v => render(sandbox.UnifiedCard,
+    { view: v, act: () => {}, busy: false }));
+  check("unified: every card has the same Open/Manage/Logs footer",
+        texts.every(t => t.includes(">Open<") || t.includes("Open</button>") ||
+          t.includes("Open</a>")) &&
+        texts.every(t => t.includes("Manage") && t.includes("Logs") &&
+          t.includes("shelf-actions")));
+  check("unified: Enabled switch on every card, incl. Original Arr",
+        texts.every(t => t.includes('role="switch"')) &&
+        texts[4].includes("Disable Original Arr") &&
+        texts[6].includes("Enable Unarr"));
+  check("unified: Original Arr flips use the same toggle shape as alt stacks",
+        JSON.stringify(sandbox.arrStackEnabledAction(original)) ===
+          '["toggle",{"name":"arr","title":"Original Arr","enabled":true}]' &&
+        JSON.stringify(sandbox.arrStackEnabledAction(
+          { ...original, enabled: false, primary: false })) ===
+          '["toggle",{"name":"arr","title":"Original Arr","enabled":false}]' &&
+        sandbox.arrStackEnabledAction(holy)[0] === "toggle" &&
+        sandbox.arrStackEnabledAction(unarrOff)[0] === "arr-trial");
+  check("unified: Primary row/button uniform for media + Arr stacks only",
+        views[0].primary.isPrimary && views[0].primary.action === null &&
+        views[5].primary.action[0] === "arr-primary" &&
+        texts[5].includes("Make primary — HolyArrs") &&
+        texts[5].includes("No — Original Arr is") &&
+        views[1].primary === null && views[2].primary === null &&
+        !texts.join(" ").includes("Switch back") &&
+        !texts.join(" ").includes("Try side-by-side") &&
+        !texts.join(" ").includes("Switch off"));
+  check("unified: LAN row only where lan is boolean",
+        (views[0].lan && views[0].lan.on === true) &&
+        views[2].lan === null && views[4].lan === null &&
+        texts[0].includes("On the LAN") && !texts[2].includes("On the LAN"));
+  check("unified: axis order Enabled, Primary, On the LAN",
+        texts[0].indexOf('label="Enabled"') < texts[0].indexOf('label="Primary"') &&
+        texts[0].indexOf('label="Primary"') < texts[0].indexOf('label="On the LAN"') &&
+        texts[4].indexOf('label="Enabled"') < texts[4].indexOf('label="Primary"'));
+  check("unified: no grade/untested/migration/RAM/port dossier on any face",
+        !texts.join(" ").includes("Grade") &&
+        !texts.join(" ").includes("untested") &&
+        !texts.join(" ").includes("migration paragraph") &&
+        !texts.join(" ").includes("MB RAM") &&
+        !texts.join(" ").includes("Port 8096"));
+  check("unified: Open/Logs disabled with reason, same footer shape",
+        views[2].openUrl === null && texts[2].includes("has no web page") &&
+        views[4].logs === null && texts[4].includes("Logs are per service") &&
+        views[6].openUrl === null && texts[6].includes("is off — turn it on first") &&
+        views[5].logs && views[5].logs.name === "holyarrs");
+  check("unified: external service switch disabled, honestly labelled",
+        views[3].enabledAction === null &&
+        views[3].enabledValue.includes("External") &&
+        texts[3].includes("not managed by Nyams"));
+  check("unified: one card component in source, adapters delegate to it",
+        (appJs.match(/class="shelf-card /g) || []).length === 1 &&
+        appJs.includes("view=${serviceCardView(s, primaryName, engineDown)}") &&
+        appJs.includes("view=${arrStackCardView(stack, d, primaryTitle)}") &&
+        !appJs.includes("catalog-card") && !appJs.includes('class="svc'));
+  const stackDossier = JSON.stringify(sandbox.manageDossier(views[4].manage, false));
+  check("unified: Arr stack dossier in Manage (members/config/grade/migration/RAM)",
+        stackDossier.includes("Sonarr, Radarr") &&
+        stackDossier.includes("On disk — kept when switched off") &&
+        stackDossier.includes("Grade 6") &&
+        stackDossier.includes("long migration paragraph") &&
+        stackDossier.includes("~900 MB RAM"));
+}
 
 /* ---- 7. generated page in sync, placeholders intact ----
  * Mirror crates/dashboard/build.rs: inline css + vendor + app.js

@@ -662,8 +662,15 @@ pub fn arr_alternatives(ctx: &Ctx) -> Vec<Outcome> {
     let primary = ctx.get("PRIMARY_ARR_STACK").unwrap_or("arr").trim().to_ascii_lowercase();
     let enabled = |k: &str| ctx.enabled(k, false);
     let mut out = Vec::new();
+    // Original Arr switched off is a valid state only while an alt
+    // stack is primary. Declared primary with Sonarr and Radarr
+    // both disabled (hand-edited .env; the dashboard refuses to
+    // switch the primary off) means nothing grabs — fail, don't
+    // pass it as "primary Arr stack: arr". Defaults: both on.
+    let original_arr_on =
+        ctx.enabled("SONARR_ENABLED", true) || ctx.enabled("RADARR_ENABLED", true);
     let primary_ok = match primary.as_str() {
-        "arr" => true,
+        "arr" => original_arr_on,
         "holyarrs" => enabled("HOLYARRS_ENABLED"),
         "unarr" => enabled("UNARR_ENABLED"),
         "scryer" => enabled("SCRYER_ENABLED"),
@@ -671,6 +678,10 @@ pub fn arr_alternatives(ctx: &Ctx) -> Vec<Outcome> {
     };
     out.push(if primary_ok {
         Outcome::pass("arr.primary", S, format!("primary Arr stack: {primary}"))
+    } else if primary == "arr" {
+        Outcome::fail("arr.primary", S,
+            "PRIMARY_ARR_STACK=arr but Original Arr is switched off (Sonarr and Radarr disabled), so no Arr stack is grabbing".to_string(),
+            "switch Original Arr on in the catalog, or make HolyArrs/Unarr/Scryer primary")
     } else {
         Outcome::fail("arr.primary", S, format!("PRIMARY_ARR_STACK={primary} but that stack is not enabled"),
             "enable it in Settings or set PRIMARY_ARR_STACK=arr")

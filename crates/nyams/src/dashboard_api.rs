@@ -868,10 +868,17 @@ fn plan() -> Reply {
             && app.cfg.primary_arr_stack != *name)
         .collect();
     warnings.push(format!(
-        "Primary Arr stack: {}{}. Original Arr is the fallback: switching primary does not copy or delete any stack's config/data; trial stacks start with a fresh empty library.",
+        "Primary Arr stack: {}{}. Original Arr is {}: switching primary does not copy or delete any stack's config/data, and a non-primary stack can be switched off entirely (data kept); trial stacks start with a fresh empty library.",
         app.cfg.primary_arr_stack,
         if trial.is_empty() { String::new() }
         else { format!("; trial side-by-side: {}", trial.join(", ")) },
+        if app.cfg.primary_arr_stack == "arr" {
+            "primary"
+        } else if arr_stack_enabled(&app, "arr") {
+            "the fallback"
+        } else {
+            "switched off"
+        },
     ));
     warnings.push(format!(
         "LAN-exposed services (plaintext HTTP on your network): {}. Everything else is loopback-only.",
@@ -1077,9 +1084,14 @@ fn action_inner(body: &[u8], retry_of: Option<(u64, u32)>) -> Reply {
                 "{stack} is not an Arr stack; expected one of: arr, holyarrs, unarr, scryer"
             ));
         }
-        if kind == "arr-trial" && stack == "arr" {
-            return err(400, "the original Arr stack is the fallback; use Make primary to switch back to it");
-        }
+        // arr-trial on Original Arr = switch it back on as fallback
+        // (shared services start, grabbing trio stays stopped); Make
+        // primary is the switch-back-to-grabbing path.
+    } else if kind == "toggle" && service.as_deref() == Some("arr") {
+        // Original Arr is a stack, not a container: `toggle` is its
+        // switch off/on, the same action HolyArrs/Unarr/Scryer use.
+        // It stays invalid for start/stop/destroy/logs/lan, which
+        // name single containers (destroy would delete data).
     } else if let Some(s) = &service {
         if let Err(reply) = require_known_service(&app, s) {
             return reply;
@@ -1097,6 +1109,20 @@ fn action_inner(body: &[u8], retry_of: Option<(u64, u32)>) -> Reply {
                 "{s} has no LAN bind to toggle; LAN access applies to: {}",
                 crate::stack::LAN_OPT_IN_SERVICES.join(", ")
             ));
+        }
+    }
+    // Switching off the primary Arr stack is refused synchronously
+    // (plain 400, no queued job that fails later); the job re-checks
+    // in `toggle`, since config can change while it queues. An
+    // invalid enabled set skips this check — the job reports it.
+    if kind == "toggle" {
+        if let Some(stack) = service.as_deref().filter(|s| ARR_STACKS.contains(s)) {
+            let want = enabled.unwrap_or(!arr_stack_enabled(&app, stack));
+            if let Ok(set) = crate::stack::enabled_set(&app.cfg) {
+                if let Err(msg) = guard_arr_stack_switch_off(&app, &set, stack, want) {
+                    return err(400, msg);
+                }
+            }
         }
     }
     let install_dir = app.install_dir.clone();
@@ -1174,9 +1200,14 @@ fn action_inner(body: &[u8], retry_of: Option<(u64, u32)>) -> Reply {
         "start" => format!("Start {target}"),
         "stop" => format!("Stop {target}"),
         "restart" => format!("Restart {target}"),
+        "toggle" if target == "arr" => format!(
+            "{} Original Arr",
+            if enabled == Some(false) { "Switch off" } else { "Switch on" }
+        ),
         "toggle" => format!("{} {}", if enabled == Some(false) { "Disable" } else { "Enable" }, target),
         "primary" => format!("Make {target} primary"),
         "arr-primary" => format!("Make {} the primary Arr stack", arr_stack_title(&target)),
+        "arr-trial" if target == "arr" => "Switch Original Arr on as fallback".to_string(),
         "arr-trial" => format!("Try {} side-by-side", arr_stack_title(&target)),
         "lan" => format!("LAN access {target}"),
         "backup" => "Back up now".to_string(),
@@ -1223,6 +1254,9 @@ fn action_inner(body: &[u8], retry_of: Option<(u64, u32)>) -> Reply {
             d["service"] = json!(svc);
         }
         let resolved_enabled = match (kind.as_str(), enabled, service.as_deref()) {
+            // `arr` is a stack, not a set member: resolve the flip
+            // from its members, or a retry would re-apply "on".
+            ("toggle", None, Some("arr")) => Some(!arr_stack_enabled(&app, "arr")),
             ("toggle", None, Some(svc)) => crate::stack::enabled_set(&app.cfg)
                 .ok()
                 .map(|set| !set.contains(svc)),
@@ -1456,37 +1490,129 @@ fn arr_stack_title(stack: &str) -> &'static str {
     }
 }
 
-/// Enable one Arr stack in config (never disables another: fallback
-/// data and containers stay). Original Arr = its member services.
-fn enable_arr_stack_patch(stack: &str) -> Value {
+/// Every Arr stack id `PRIMARY_ARR_STACK` / arr actions may name.
+const ARR_STACKS: &[&str] = &["arr", "holyarrs", "unarr", "scryer"];
+
+/// Original Arr's canonical members — the same set its catalog card
+/// lists and `enable_arr_stack_patch` enables. FlareSolverr,
+/// Unpackerr and Recyclarr are companions with their own toggles,
+/// not stack members: switching Original Arr off leaves them as-is.
+const ORIGINAL_ARR_MEMBERS: &[&str] =
+    &["sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "seerr"];
+
+/// The grabbing automation: the only Original Arr services that can
+/// grab releases, and the ones whole-stack start skips while an alt
+/// stack is primary.
+const ORIGINAL_ARR_GRABBING: &[&str] = &["sonarr", "radarr", "lidarr"];
+
+/// Shared companions that follow whichever stack is primary
+/// (HolyArrs bridges to Prowlarr; Seerr/Bazarr follow the primary).
+/// They keep running in fallback, and are what switching Original
+/// Arr back on as fallback (re)starts.
+const ORIGINAL_ARR_SHARED: &[&str] = &["prowlarr", "bazarr", "seerr"];
+
+/// Enable/disable one Arr stack in config (never touches another
+/// stack: primary/fallback data and containers stay). Original Arr
+/// has no `ARR_ENABLED` key of its own — it is its member services'
+/// `*_ENABLED` booleans, so compose/reconcile/doctor see a plain
+/// disabled set and need no stack-level special case. Data/config
+/// dirs are never touched: off is not destroy.
+fn arr_stack_enabled_patch(stack: &str, want: bool) -> Value {
     match stack {
-        "holyarrs" => json!({"HOLYARRS_ENABLED": true}),
-        "unarr" => json!({"UNARR_ENABLED": true}),
-        "scryer" => json!({"SCRYER_ENABLED": true}),
+        "holyarrs" => json!({"HOLYARRS_ENABLED": want}),
+        "unarr" => json!({"UNARR_ENABLED": want}),
+        "scryer" => json!({"SCRYER_ENABLED": want}),
         _ => json!({
-            "SONARR_ENABLED": true, "RADARR_ENABLED": true,
-            "LIDARR_ENABLED": true, "PROWLARR_ENABLED": true,
-            "BAZARR_ENABLED": true, "SEERR_ENABLED": true,
+            "SONARR_ENABLED": want, "RADARR_ENABLED": want,
+            "LIDARR_ENABLED": want, "PROWLARR_ENABLED": want,
+            "BAZARR_ENABLED": want, "SEERR_ENABLED": want,
         }),
     }
 }
 
+fn enable_arr_stack_patch(stack: &str) -> Value {
+    arr_stack_enabled_patch(stack, true)
+}
+
 fn arr_stack_services(stack: &str) -> Vec<String> {
     if stack == "arr" {
-        ["sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "seerr"]
-            .iter().map(|s| s.to_string()).collect()
+        ORIGINAL_ARR_MEMBERS.iter().map(|s| s.to_string()).collect()
     } else {
         vec![stack.to_string()]
     }
 }
 
+/// Stack enabled = any member enabled (Original Arr), matching the
+/// catalog card in `state.rs`. Resolved through the enabled set so
+/// a legacy `ENABLED_SERVICES`-only install reads the same truth
+/// compose does; booleans are the fallback if the set is invalid
+/// (the toggle job then reports the set error itself).
 fn arr_stack_enabled(app: &App, stack: &str) -> bool {
+    if let Ok(set) = crate::stack::enabled_set(&app.cfg) {
+        return arr_stack_services(stack).iter().any(|s| set.contains(s));
+    }
     match stack {
         "holyarrs" => app.cfg.holyarrs_enabled,
         "unarr" => app.cfg.unarr_enabled,
         "scryer" => app.cfg.scryer_enabled,
-        _ => app.cfg.sonarr_enabled || app.cfg.radarr_enabled,
+        _ => ORIGINAL_ARR_MEMBERS.iter().any(|s| match *s {
+            "sonarr" => app.cfg.sonarr_enabled,
+            "radarr" => app.cfg.radarr_enabled,
+            "lidarr" => app.cfg.lidarr_enabled,
+            "prowlarr" => app.cfg.prowlarr_enabled,
+            "bazarr" => app.cfg.bazarr_enabled,
+            _ => app.cfg.seerr_enabled,
+        }),
     }
+}
+
+/// Exactly one Arr stack grabs, so the effective primary can never
+/// be switched off from under the stack: refuse plainly and name
+/// the way out (make another stack primary first). Effective, not
+/// merely declared: a declared-but-disabled alt stack leaves
+/// Original Arr grabbing, so switching Original Arr off then would
+/// leave nothing grabbing — also refused, with that spelled out.
+/// Switching a non-primary stack off, or any stack on, always
+/// passes. Nothing is changed on refusal.
+fn guard_arr_stack_switch_off(
+    app: &App,
+    set: &crate::stack::EnabledSet,
+    stack: &str,
+    want: bool,
+) -> Result<(), String> {
+    if want {
+        return Ok(());
+    }
+    // Already fully off (hand-edited .env): repeating switch-off
+    // just heals zombie containers, it cannot strand grabbing.
+    if !arr_stack_services(stack).iter().any(|s| set.contains(s)) {
+        return Ok(());
+    }
+    let effective = crate::stack::effective_primary_arr(&app.cfg, set);
+    if effective != stack {
+        return Ok(());
+    }
+    let declared = app.cfg.primary_arr_stack.as_str();
+    if declared != effective {
+        return Err(format!(
+            "{} is declared primary but is not enabled, so {} is the \
+             stack actually grabbing — switching {} off would leave \
+             no Arr stack grabbing. Switch {} on (or Make it primary) \
+             first, then switch {} off. Nothing was changed.",
+            arr_stack_title(declared),
+            arr_stack_title(effective),
+            arr_stack_title(stack),
+            arr_stack_title(declared),
+            arr_stack_title(stack),
+        ));
+    }
+    Err(format!(
+        "{} is the primary Arr stack, so it cannot be switched off — \
+         make another Arr stack primary first, then switch {} off. \
+         Nothing was changed.",
+        arr_stack_title(stack),
+        arr_stack_title(stack),
+    ))
 }
 
 /// Containers to stop when `stack` stops being primary, so the
@@ -1496,11 +1622,138 @@ fn arr_stack_enabled(app: &App, stack: &str) -> bool {
 /// grabbing automation (Sonarr/Radarr/Lidarr) stops.
 fn fallback_stop_services(stack: &str) -> Vec<String> {
     if stack == "arr" {
-        ["sonarr", "radarr", "lidarr"]
-            .iter().map(|s| s.to_string()).collect()
+        ORIGINAL_ARR_GRABBING.iter().map(|s| s.to_string()).collect()
     } else {
         vec![stack.to_string()]
     }
+}
+
+/// Local (container-backed) members among `members`: an external
+/// Sonarr/Prowlarr/etc. is enabled for wiring but has no local
+/// container to start. Seerr is always local.
+fn local_original_arr_members(app: &App, members: &[&str]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|svc| {
+            let mode = match **svc {
+                "sonarr" => app.cfg.sonarr_mode,
+                "radarr" => app.cfg.radarr_mode,
+                "lidarr" => app.cfg.lidarr_mode,
+                "prowlarr" => app.cfg.prowlarr_mode,
+                "bazarr" => app.cfg.bazarr_mode,
+                _ => nyams_config::Mode::Local,
+            };
+            mode != nyams_config::Mode::External
+        })
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Switch Original Arr off/on — the `toggle` action with
+/// `service: "arr"`, the same switch-off HolyArrs/Unarr/Scryer use.
+///
+/// Off (only while an alt stack is primary; the guard refuses
+/// otherwise): every member's `*_ENABLED=false` persists and compose
+/// regenerates without them, then their containers are removed.
+/// Config/data dirs stay, the primary stack is untouched, and
+/// whole-stack start cannot restart them. Prowlarr/Bazarr/Seerr
+/// stop too — that is the point of off vs fallback — so the
+/// primary loses its Prowlarr bridge / Seerr / Bazarr companions
+/// until Original Arr is switched back on or they are re-enabled
+/// individually; the result message says so.
+///
+/// On: members re-enable. As fallback only the shared companions
+/// start — the grabbing trio stays stopped, so exactly one stack
+/// grabs; Make primary (`arr-primary`) is the switch-back that
+/// starts and re-wires the trio. If Original Arr is (effectively)
+/// primary — e.g. a hand-edited .env switched it off under
+/// `PRIMARY_ARR_STACK=arr` — on starts every local member, healing
+/// it instead of bricking. Repeating the current state re-applies
+/// it (removes zombie containers / restarts companions), like
+/// every other toggle.
+fn toggle_arr_stack(app: &App, enabled: Option<bool>) -> Result<String, String> {
+    toggle_arr_stack_with(app, enabled, crate::stack::start)
+}
+
+fn toggle_arr_stack_with(
+    app: &App,
+    enabled: Option<bool>,
+    start: impl FnOnce(&App, &[String]) -> Result<String, String>,
+) -> Result<String, String> {
+    let want = enabled.unwrap_or(!arr_stack_enabled(app, "arr"));
+    let set = crate::stack::enabled_set(&app.cfg)?;
+    guard_arr_stack_switch_off(app, &set, "arr", want)?;
+    let primary = crate::stack::effective_primary_arr(&app.cfg, &set).to_string();
+    crate::configure::save_json(
+        &app_migrated(app)?,
+        arr_stack_enabled_patch("arr", want).to_string().as_bytes(),
+    )?;
+    // Reload THIS install from disk (never App::load's env-resolved
+    // install), keeping the same Podman client.
+    let app = reload_same_install(app)?;
+    if !want {
+        let removed = remove_services(&app, ORIGINAL_ARR_MEMBERS).map_err(|e| {
+            format!(
+                "Original Arr is off in config and compose no longer \
+                 includes it, but its container(s) could not be removed \
+                 and may still be running: {e}; switch Original Arr off \
+                 again to retry"
+            )
+        })?;
+        return Ok(format!(
+            "Original Arr switched off; removed {removed} container(s). \
+             Sonarr/Radarr/Lidarr/Prowlarr/Bazarr/Seerr are disabled, \
+             will not start with the stack, and cannot grab; {} stays \
+             primary and keeps grabbing. Their config/data is kept — \
+             switch Original Arr back on as fallback, or Make primary \
+             to switch back. Note Prowlarr/Bazarr/Seerr stopped too, \
+             so {} loses its Prowlarr bridge and Seerr/Bazarr \
+             companions until Original Arr is switched back on (or \
+             those services are re-enabled individually).",
+            arr_stack_title(&primary),
+            arr_stack_title(&primary),
+        ));
+    }
+    let as_primary = primary == "arr";
+    let members: &[&str] = if as_primary {
+        ORIGINAL_ARR_MEMBERS
+    } else {
+        ORIGINAL_ARR_SHARED
+    };
+    let start_services = local_original_arr_members(&app, members);
+    if start_services.is_empty() {
+        return Ok(format!(
+            "Original Arr switched on{}; its members are external, so \
+             there are no local containers to start. Config/data was kept.",
+            if as_primary {
+                " as primary"
+            } else {
+                " as fallback"
+            },
+        ));
+    }
+    let output = start(&app, &start_services).map_err(|e| {
+        format!(
+            "Original Arr is enabled in config, but starting {} failed: \
+             {e}; switch Original Arr on again to retry",
+            start_services.join(", "),
+        )
+    })?;
+    Ok(if as_primary {
+        format!(
+            "{output}\nOriginal Arr switched on as the primary Arr \
+             stack; its config/data was kept and reconcile re-wires it."
+        )
+    } else {
+        format!(
+            "{output}\nOriginal Arr switched on as fallback: \
+             Prowlarr/Bazarr/Seerr are running for {} again, while \
+             Sonarr/Radarr/Lidarr stay stopped and cannot grab while \
+             {} is primary. Make Original Arr primary to switch back.",
+            arr_stack_title(&primary),
+            arr_stack_title(&primary),
+        )
+    })
 }
 
 /// One-click trial: enable + start side-by-side, primary untouched,
@@ -1508,6 +1761,12 @@ fn fallback_stop_services(stack: &str) -> Vec<String> {
 /// enable back (unless it was already enabled) so config never
 /// claims a trial that is not running.
 fn trial_arr_stack(app: &App, stack: &str) -> Result<String, String> {
+    if stack == "arr" && app.cfg.primary_arr_stack != "arr" {
+        // Original Arr is never a "trial": side-by-side means back
+        // on as fallback (shared companions start, grabbing trio
+        // stays stopped). Same end state as toggle arr on.
+        return toggle_arr_stack(app, Some(true));
+    }
     if app.cfg.primary_arr_stack == stack {
         let output = crate::stack::start(app, &arr_stack_services(stack))?;
         return Ok(format!(
@@ -1618,7 +1877,7 @@ fn set_arr_primary(app: &App, stack: &str) -> Result<String, String> {
     // a still-running fallback can grab duplicates.
     let stop_note = match crate::stack::stop(&app, &fallback_stop_services(&previous)) {
         Ok(_) => format!(
-            "{} fallback containers stopped so it cannot keep grabbing;              its config/data is kept and it stays enabled — switch back              any time with Make primary on {}. A whole-stack start will              not restart it, and reconcile disables its download clients",
+            "{} fallback containers stopped so it cannot keep grabbing;              its config/data is kept and it stays enabled — switch back              any time with Make primary on {}, or switch it off entirely              from its catalog card. A whole-stack start will              not restart it, and reconcile disables its download clients",
             arr_stack_title(&previous),
             arr_stack_title(&previous),
         ),
@@ -2204,6 +2463,20 @@ fn remove_services(app: &App, services: &[&str]) -> Result<usize, String> {
 /// data/choice, Seerr/Bazarr fall back. Repeating the current state
 /// still heals (zombies/stranded tenants), so retries converge.
 fn toggle(app: &App, service: &str, enabled: Option<bool>) -> Result<String, String> {
+    if service == "arr" {
+        // Stack switch off/on, same action as the alt stacks.
+        return toggle_arr_stack(app, enabled);
+    }
+    if ARR_STACKS.contains(&service) {
+        // Alt Arr stack: switching the primary off is refused here
+        // too (destroy routes through toggle, so destroying the
+        // primary stack's data is refused the same way, data
+        // intact). Re-checked in the job: config may have changed
+        // while this queued behind another operation.
+        let want = enabled.unwrap_or(!arr_stack_enabled(app, service));
+        let set = crate::stack::enabled_set(&app.cfg)?;
+        guard_arr_stack_switch_off(app, &set, service, want)?;
+    }
     if service == "watchtower" {
         // Watchtower removed, not toggleable: force off, regenerate without it,
         // remove legacy container; never `stack::start` it. Strip it from a
@@ -3387,6 +3660,212 @@ mod tests {
         assert!(err.contains("media"), "{err}");
         assert!(app.install_dir.join("config/sonarr/media/movie.mkv").exists());
         assert!(app.install_dir.join("data/sonarr").exists());
+    }
+
+    /// Fake-Podman app for Arr-stack switch tests: canned `ps` with
+    /// sonarr/prowlarr/seerr/holyarrs containers, `rm` logged.
+    fn arr_stack_test_app(
+        tag: &str,
+        primary: &str,
+        holyarrs: bool,
+        members: bool,
+    ) -> (App, std::path::PathBuf) {
+        let root = std::env::temp_dir()
+            .join(format!("nyams-dash-arr-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("nyams");
+        std::fs::create_dir_all(install.join("config/sonarr")).unwrap();
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        std::fs::write(install.join("config/sonarr/keep"), "x").unwrap();
+        std::fs::write(install.join(".env"), "PUID=1000\nPGID=1000\n").unwrap();
+        let mut cfg =
+            nyams_config::Config::defaults(&nyams_config::DefaultsCtx::detect());
+        cfg.media_directory = root.join("media");
+        cfg.install_directory = install.clone();
+        cfg.tz = "UTC".into();
+        cfg.puid = 1000;
+        cfg.pgid = 1000;
+        cfg.primary_arr_stack = primary.into();
+        cfg.holyarrs_enabled = holyarrs;
+        cfg.sonarr_enabled = members;
+        cfg.radarr_enabled = members;
+        cfg.lidarr_enabled = members;
+        cfg.prowlarr_enabled = members;
+        cfg.bazarr_enabled = members;
+        cfg.seerr_enabled = members;
+        let mut app = App {
+            env_path: install.join(".env"),
+            podman: nyams_podman::Podman::for_install(install.clone()),
+            cfg,
+            install_dir: install,
+        };
+        let ps: Vec<Value> = ["sonarr", "prowlarr", "seerr", "holyarrs"]
+            .iter()
+            .map(|svc| {
+                json!({"Id": format!("{svc}-id"), "Names": [format!("/{svc}")],
+                       "State": "running", "Status": "Up",
+                       "Labels": {"io.podman.compose.project": app.podman.project_name(),
+                                  "io.podman.compose.service": svc,
+                                  "nyams.install-id": nyams_podman::install_id_for(&app.install_dir)}})
+            })
+            .collect();
+        std::fs::write(root.join("ps.json"), Value::Array(ps).to_string()).unwrap();
+        let script = root.join("podman");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\nps) cat '{}' ;;\nrm) echo \"$@\" >> '{}' ;;\nesac\n",
+                root.join("ps.json").display(),
+                root.join("rm.log").display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.podman =
+            nyams_podman::Podman::for_install(app.install_dir.clone()).with_binary(script);
+        (app, root)
+    }
+
+    #[test]
+    fn original_arr_switch_off_persists_and_keeps_primary() {
+        // HolyArrs primary, Original Arr fallback: switch off via
+        // the same toggle action the alt stacks use.
+        let (app, root) = arr_stack_test_app("off", "holyarrs", true, true);
+        let out = toggle(&app, "arr", Some(false)).unwrap();
+        assert!(out.contains("switched off"), "{out}");
+        assert!(out.contains("HolyArrs stays primary"), "{out}");
+        // Persisted: every member off, primary untouched.
+        let loaded = nyams_config::Config::load(&app.env_path).unwrap();
+        assert!(!loaded.sonarr_enabled && !loaded.radarr_enabled && !loaded.lidarr_enabled);
+        assert!(!loaded.prowlarr_enabled && !loaded.bazarr_enabled && !loaded.seerr_enabled);
+        assert!(loaded.holyarrs_enabled);
+        assert_eq!(loaded.primary_arr_stack, "holyarrs");
+        let set = crate::stack::enabled_set(&loaded).unwrap();
+        assert!(set.contains("holyarrs"));
+        for svc in ORIGINAL_ARR_MEMBERS {
+            assert!(!set.contains(svc), "{svc} still enabled");
+        }
+        assert_eq!(crate::stack::effective_primary_arr(&loaded, &set), "holyarrs");
+        assert!(
+            !crate::stack::fallback_grabbing_services(&loaded, &set)
+                .iter()
+                .any(|s| ORIGINAL_ARR_GRABBING.contains(s)),
+            "off stack must not be fallback-grabbing"
+        );
+        // Compose regenerated without Original Arr, HolyArrs kept.
+        let compose = std::fs::read_to_string(app.compose_path()).unwrap();
+        for svc in ORIGINAL_ARR_MEMBERS {
+            assert!(
+                !compose.lines().any(|l| l.trim() == format!("{svc}:")),
+                "{svc} still in compose:\n{compose}"
+            );
+        }
+        assert!(compose.lines().any(|l| l.trim() == "holyarrs:"), "{compose}");
+        // Member containers removed, primary's never touched, data kept.
+        let rm = std::fs::read_to_string(root.join("rm.log")).unwrap();
+        for svc in ["sonarr", "prowlarr", "seerr"] {
+            assert!(rm.contains(&format!("{svc}-id")), "{rm}");
+        }
+        assert!(!rm.contains("holyarrs-id"), "{rm}");
+        assert!(app.install_dir.join("config/sonarr/keep").exists());
+        // Repeating switch-off heals instead of erroring.
+        assert!(toggle(&app, "arr", Some(false)).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn original_arr_switch_back_on_as_fallback() {
+        let (app, root) = arr_stack_test_app("on", "holyarrs", true, false);
+        let started = std::cell::RefCell::new(Vec::<String>::new());
+        // Flip (enabled omitted) turns it on as fallback: shared
+        // companions start, grabbing trio stays stopped.
+        let out = toggle_arr_stack_with(&app, None, |_, services| {
+            *started.borrow_mut() = services.to_vec();
+            Ok("started".into())
+        })
+        .unwrap();
+        assert_eq!(*started.borrow(), vec!["prowlarr", "bazarr", "seerr"]);
+        assert!(out.contains("as fallback") && out.contains("cannot grab"), "{out}");
+        let loaded = nyams_config::Config::load(&app.env_path).unwrap();
+        assert!(loaded.sonarr_enabled && loaded.radarr_enabled && loaded.lidarr_enabled);
+        assert!(loaded.prowlarr_enabled && loaded.bazarr_enabled && loaded.seerr_enabled);
+        assert!(loaded.holyarrs_enabled);
+        assert_eq!(loaded.primary_arr_stack, "holyarrs");
+        let set = crate::stack::enabled_set(&loaded).unwrap();
+        assert_eq!(crate::stack::effective_primary_arr(&loaded, &set), "holyarrs");
+        // Enabled fallback again: whole-stack start skips the trio.
+        assert_eq!(
+            crate::stack::fallback_grabbing_services(&loaded, &set),
+            vec!["sonarr", "radarr", "lidarr"]
+        );
+        let compose = std::fs::read_to_string(app.compose_path()).unwrap();
+        assert!(compose.lines().any(|l| l.trim() == "sonarr:"), "{compose}");
+        assert!(compose.lines().any(|l| l.trim() == "holyarrs:"), "{compose}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arr_stack_primary_switch_off_is_refused() {
+        // Original Arr primary: off (explicit or flip) refused,
+        // nothing written.
+        let (app, root) = arr_stack_test_app("guard-arr", "arr", false, true);
+        for enabled in [Some(false), None] {
+            let err = toggle(&app, "arr", enabled).unwrap_err();
+            assert!(err.contains("primary Arr stack"), "{err}");
+            assert!(err.contains("make another Arr stack primary first"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&app.env_path).unwrap(),
+            "PUID=1000\nPGID=1000\n",
+            "refusal must not write config"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // HolyArrs primary: its switch-off is refused the same way;
+        // a non-primary alt stack still switches off.
+        let (mut app, root) = arr_stack_test_app("guard-holy", "holyarrs", true, true);
+        for enabled in [Some(false), None] {
+            let err = toggle(&app, "holyarrs", enabled).unwrap_err();
+            assert!(err.contains("HolyArrs is the primary Arr stack"), "{err}");
+        }
+        // Non-primary alt stack switch-off passes the guard (its
+        // full toggle path reloads via App::load, i.e. the
+        // dashboard's own install, so it is not exercised here).
+        app.cfg.unarr_enabled = true;
+        let set = crate::stack::enabled_set(&app.cfg).unwrap();
+        guard_arr_stack_switch_off(&app, &set, "unarr", false).unwrap();
+        guard_arr_stack_switch_off(&app, &set, "holyarrs", true).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Declared primary disabled: Original Arr is effectively
+        // grabbing, so switching it off is refused with that named.
+        let (app, root) = arr_stack_test_app("guard-declared", "holyarrs", false, true);
+        let err = toggle(&app, "arr", Some(false)).unwrap_err();
+        assert!(err.contains("declared primary but is not enabled"), "{err}");
+        assert!(err.contains("no Arr stack grabbing"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn original_arr_on_as_primary_heals_hand_edited_off() {
+        // Hand-edited .env: PRIMARY_ARR_STACK=arr with members off
+        // must not brick — switch on starts every local member,
+        // and repeating switch-off is a harmless heal.
+        let (app, root) = arr_stack_test_app("heal", "arr", false, false);
+        assert!(toggle(&app, "arr", Some(false)).is_ok());
+        let started = std::cell::RefCell::new(Vec::<String>::new());
+        let out = toggle_arr_stack_with(&app, Some(true), |_, services| {
+            *started.borrow_mut() = services.to_vec();
+            Ok("started".into())
+        })
+        .unwrap();
+        assert_eq!(
+            *started.borrow(),
+            vec!["sonarr", "radarr", "lidarr", "prowlarr", "bazarr", "seerr"]
+        );
+        assert!(out.contains("as the primary Arr stack"), "{out}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

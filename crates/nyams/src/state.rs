@@ -921,9 +921,9 @@ fn build(app: &App) -> (String, bool) {
         } else if role == "trial" {
             "Trial side-by-side with a fresh empty library — nothing was copied from Original Arr, and original data is untouched. Downloaders stay disabled while it is not primary, so it cannot grab. Make it primary when ready, or switch it off."
         } else if role == "fallback" {
-            "Fallback — data kept; download clients disabled and whole-stack start does not start it, so it cannot grab. One click switches back to primary."
+            "Fallback — data kept; download clients disabled and whole-stack start does not start it, so it cannot grab. One click switches back to primary, or switch it off entirely (Prowlarr/Bazarr/Seerr stop too; data kept)."
         } else if config_present {
-            "Off — config/data kept on disk. Re-enabling resumes where it left off."
+            "Off — config/data kept on disk. Switch it back on as fallback (Prowlarr/Bazarr/Seerr run, grabbing stays stopped) or Make primary to switch back."
         } else {
             "Not set up — one-click trial creates fresh config and an empty library side-by-side; nothing is copied and nothing existing is touched."
         };

@@ -761,3 +761,26 @@ html[data-theme="warm"]{color-scheme:dark;--bg:#171310;--bg2:#1d1712;--surface:#
   .pending-bar .btn{flex:1 1 auto;padding:8px 6px;justify-content:center}
   .review-card .diff-row{grid-template-columns:minmax(0,1fr)}
 }
+
+/* ---- 0.3.10 unified service/Arr-stack cards ----
+   One pattern everywhere: header, axis rows, Open/Manage/Logs
+   footer. Slim face — no dossier text — so rows stay short and
+   every card in a grid row lines up. */
+.shelf-card{gap:8px;padding:14px 16px}
+.shelf-card-head{align-items:center}
+.shelf-card-head h3{font-size:15.5px}
+.shelf-card-head .kind{display:block;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;max-width:100%}
+.shelf-card-head>div{min-width:0}
+.axis-rows{padding-top:6px}
+.axis-row{min-height:40px}
+.axis-row .axis-label{width:92px;white-space:nowrap}
+.axis-row .btn.small{flex:none}
+.shelf-actions{margin-top:2px}
+.shelf-actions .btn{min-height:38px}
+.shelf-actions .btn:disabled{opacity:.45;cursor:not-allowed}
+.shelf-card .switch:disabled{cursor:not-allowed}
+@media (forced-colors:active){
+  .shelf-card{border:1px solid CanvasText}
+  .shelf-actions .btn:disabled{color:GrayText}
+}

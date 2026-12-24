@@ -25,7 +25,11 @@ pub(super) fn reconcile_primary_arr(app:&App,desired:&DesiredState,t:&Arc<dyn Tr
         "unarr" if service_enabled(app,"unarr")=>lines.push("Unarr: primary; personalities wired via Arr reconcile endpoints (sonarr/radarr/lidarr/prowlarr ports +10000), Bazarr/Seerr follow Unarr".into()),
         "scryer" if service_enabled(app,"scryer")=>lines.push(reconcile_scryer(app,desired,t,true)),
         "arr"=>{},
-        other=>lines.push(format!("warning: Primary Arr stack {other} is not enabled; original Arr keeps running. Enable {other} (Try side-by-side) or set PRIMARY_ARR_STACK=arr")),
+        other=>lines.push(if service_enabled(app,"sonarr")||service_enabled(app,"radarr"){
+            format!("warning: Primary Arr stack {other} is not enabled; original Arr keeps running. Enable {other} (Try side-by-side) or set PRIMARY_ARR_STACK=arr")
+        }else{
+            format!("warning: Primary Arr stack {other} is not enabled and original Arr is switched off, so no Arr stack is grabbing. Enable {other} (Try side-by-side), switch original Arr on, or set PRIMARY_ARR_STACK=arr and switch it on")
+        }),
     }
     // Trial stacks get wired too (libraries/media), but their
     // downloaders are disabled, never created/enabled: exactly one

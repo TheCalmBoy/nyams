@@ -386,5 +386,20 @@ fn fallback_grabbing_is_the_non_primary_stack_both_ways() {
         fallback_grabbing_services(&app.cfg, &set),
         vec!["unarr", "scryer"]
     );
+    // Original Arr switched off entirely under a HolyArrs primary:
+    // HolyArrs stays effective, no original service is fallback
+    // (whole-stack start has nothing of it to skip or restart).
+    app.cfg.holyarrs_enabled = true;
+    app.cfg.unarr_enabled = false;
+    app.cfg.scryer_enabled = false;
+    app.cfg.sonarr_enabled = false;
+    app.cfg.radarr_enabled = false;
+    app.cfg.lidarr_enabled = false;
+    app.cfg.prowlarr_enabled = false;
+    app.cfg.bazarr_enabled = false;
+    app.cfg.seerr_enabled = false;
+    let set = enabled_set(&app.cfg).unwrap();
+    assert_eq!(effective_primary_arr(&app.cfg, &set), "holyarrs");
+    assert!(fallback_grabbing_services(&app.cfg, &set).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

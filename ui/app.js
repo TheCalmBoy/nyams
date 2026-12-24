@@ -55,7 +55,16 @@
      Hold POSTs {kind:"update-hold",service,enabled}; undo goes
      through the typed-confirm dialog, then
      {kind:"update-undo",service,confirm:"undo"} (or the explicit
-     *Action object verbatim). */
+     *Action object verbatim).
+   0.3.10: ONE card pattern for every service and Arr stack
+   (UnifiedCard + serviceCardView/arrStackCardView adapters):
+   header, Enabled switch, Primary row where a primary exists,
+   On-the-LAN switch where a LAN bind exists, Open/Manage/Logs
+   footer. Grade/untested/migration/RAM/port dossier lives in
+   Manage, never on the card face. Original Arr gets the same
+   Enabled switch as every other stack; flipping it POSTs the
+   same {kind:"toggle",service:"arr",enabled:<new>} shape as
+   switching an alt stack off. */
 const CSRF = '{{CSRF}}';
 const { h, render } = preact;
 const { useState, useEffect, useRef } = preactHooks;
@@ -706,15 +715,6 @@ function migrationView(item) {
   return { label: `Migration: ${str(raw)}`, cls: "migration-neutral",
            title: `Migration: ${str(raw)}` };
 }
-function CatalogBadges({ item }) {
-  const grade = gradeView(item);
-  const migration = migrationView(item);
-  if (!grade && !migration) return null;
-  return html`<span class="catalog-badges">
-    ${grade && html`<span class="badge grade ${grade.cls}" title=${grade.title}>${grade.label}</span>`}
-    ${migration && html`<span class="badge migration ${migration.cls}" title=${migration.title}>${migration.label}</span>`}
-  </span>`;
-}
 /* Merge grade/migration metadata from service/catalog rows into
    locally-built catalog rows (media catalog), by name. */
 function mergeCatalogMeta(rows, meta) {
@@ -1277,57 +1277,6 @@ function UpdatesPanel({ d, act, busy }) {
   </${SettingCard}>`;
 }
 
-/* Service row (spec 3.6): one line of facts — name + plain role,
-   status word, port, memory — description/bind/one warning word on
-   line two. Grade/migration/untested/held/undo dossier lives in
-   Manage, never in every row. Open is quiet; secondary actions sit
-   in the More menu; the switch shows desired state. */
-function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
-  const sampled = !engineDown && s.state === "running";
-  const mem = sampled && Number.isFinite(s.memoryBytes) && s.memoryBytes >= 0 ? s.memoryBytes : null;
-  const cpu = sampled && Number.isFinite(s.cpuPercent) ? s.cpuPercent : null;
-  const ramPct = mem != null && hostBytes ? Math.min(100, mem / hostBytes * 100) : 0;
-  const isMedia = MEDIA_NAMES.includes(s.name);
-  const isPrimary = isMedia && (s.primary === true || s.isPrimary === true);
-  const highRam = mem != null && hostBytes > 0 && mem > hostBytes / 5;
-  const mig = isMedia ? migrationView(s) : null;
-  const warnWord = updateView(s).held === true ? "Update held"
-    : highRam ? "High RAM"
-    : (mig && (mig.cls === "migration-bad" || mig.label === "Not migrated"))
-      ? mig.label : "";
-  const role = isPrimary ? "Primary" : (s.role && s.role !== "secondary" ? (ROLE_LABEL[s.role] || "") : "");
-  const bind = typeof s.lan === "boolean" ? (s.lan ? "LAN" : "Loopback") : "";
-  const line2 = [s.description, bind].filter(Boolean).join(" · ");
-  const status = statusView(s, engineDown);
-  return html`<article class="svc ${status.cls === "warn" ? "is-warn" : status.cls === "error" || status.cls === "stopped" ? "is-bad" : ""}">
-    <div class="svc-id"><span class="mono" aria-hidden="true">${s.title.slice(0, 1)}</span>
-      <div style="min-width:0"><h3 title=${s.title}>${s.title}${role && html` <span class="role-text">${role}</span>`}</h3>
-      <p title=${line2}>${line2}${warnWord && html` · <span class="warn-word">${warnWord}</span>`}</p></div></div>
-    <span class="svc-status"><${Pill} s=${s} engineDown=${engineDown}/></span>
-    <span class="num svc-port">${s.mode === "external" ? "External" : s.port ? `:${s.port}` : "—"}</span>
-    <span class="ram"><span class="num">${mem != null ? fmtBytes(mem) + " RAM" : "—"}${cpu != null ? ` · ${cpu}% CPU` : ""}</span>
-      ${hostBytes && mem != null ? html`<span class="meter" role="img" aria-label=${`${s.title} memory ${fmtBytes(mem)} of ${fmtBytes(hostBytes)} host RAM`}><i style=${`width:${ramPct}%`}></i></span>` : ""}</span>
-    <span class="svc-actions">
-      ${s.url && s.enabled && html`<a class="btn small" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
-      <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>
-      <details class="more-menu"><summary class="btn small ghost" aria-label=${`More actions for ${s.title}`}>More</summary>
-        <span class="more-list">
-          <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
-          ${isMedia && s.enabled && !isPrimary && html`<button class="btn small ghost" disabled=${busy}
-            aria-label=${`Make primary — ${s.title} (Seerr and Bazarr follow it)`} onClick=${() => act("primary", s)}>Make primary</button>`}
-          ${typeof s.lan === "boolean" && html`<button class="btn small ghost" disabled=${busy} aria-pressed=${s.lan}
-            aria-label=${`${s.lan ? "LAN on" : "LAN off"} — ${s.title}${s.lan ? " is reachable on the LAN; activate to restrict to loopback only" : " is loopback only; activate to allow on the LAN"}`}
-            onClick=${() => act("lan", s)}>${s.lan ? "LAN on" : "LAN off"}</button>`}
-        </span></details>
-      <span class="switch-wrap"><span aria-hidden="true">${s.enabled ? "On" : "Off"}</span>
-      <button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled} aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`}
-        onClick=${() => act("toggle", s)}></button></span>
-    </span></article>`;
-}
-function ServiceTable({ list, act, busy, hostBytes, engineDown }) {
-  return html`<div><div class="svc-head" aria-hidden="true"><span>Service</span><span>Status</span><span>Port</span><span>Memory · CPU</span><span></span></div>
-  ${list.map(s => html`<${ServiceCard} key=${s.name} s=${s} act=${act} busy=${busy} hostBytes=${hostBytes} engineDown=${engineDown}/>` )}</div>`;
-}
 /* Grouped Services (spec 4.2): role groups with plain headers. */
 const SERVICE_GROUPS = [
   ["Media servers", MEDIA_NAMES],
@@ -1383,62 +1332,188 @@ function AxisRow({ label, value, children }) {
   return html`<div class="axis-row"><span class="axis-label">${label}</span>
     <span class="axis-value">${value}</span>${children}</div>`;
 }
-function ShelfCard({ s, act, busy, engineDown, primaryName }) {
+/* One card pattern for every service and Arr stack: same header
+   (name, kind, status), same axis rows in the same order (Enabled
+   switch; Primary where a primary exists; On the LAN switch where
+   a LAN bind exists), same footer (Open / Manage / Logs, disabled
+   with the reason when there is nothing to open or no single log).
+   The face carries no dossier — grade, untested, migration, RAM
+   and port live in Manage. Adapters turn a service row / Arr stack
+   into the one view model UnifiedCard renders, so the two cannot
+   drift into different layouts again. */
+function arrStackEnabledAction(stack) {
+  /* Turning an alt stack on is the existing trial action (fresh
+     library side-by-side, nothing copied). Every other flip — alt
+     stack off, Original Arr off, Original Arr back on — is the
+     same toggle shape services and alt stacks already use:
+     {kind:"toggle", service:<id>, enabled:<new>}. What switching
+     Original Arr off does to its members is the backend's call;
+     config/data is kept either way. */
+  if (!stack.enabled && stack.id !== "arr") return ["arr-trial", stack];
+  return ["toggle", { name: stack.id, title: stack.title, enabled: !!stack.enabled }];
+}
+function serviceCardView(s, primaryName, engineDown) {
   const isMedia = MEDIA_NAMES.includes(s.name);
   const isPrimary = isMedia && (s.primary === true || s.isPrimary === true);
-  const mig = isMedia ? migrationView(s) : null;
-  const mem = !engineDown && s.state === "running" && Number.isFinite(s.memoryBytes) ? s.memoryBytes : null;
-  return html`<article class="shelf-card ${isPrimary ? "is-primary" : ""} ${s.enabled ? "" : "is-off"}">
-    <div class="shelf-card-head"><span class="mono" aria-hidden="true">${s.title.slice(0, 1)}</span>
-      <div style="min-width:0"><h3>${s.title}</h3><span class="kind">${isMedia ? "Media server" : s.description || "Service"}</span></div>
-      <${Pill} s=${s} engineDown=${engineDown}/></div>
-    <p class="shelf-meta">${s.mode === "external" ? "External — not managed by Nyams" : s.port ? `Port ${s.port}` : "No port reported"}${mem != null ? ` · ${fmtBytes(mem)} RAM` : ""}${gradeView(s) ? ` · ${gradeView(s).label}` : ""}</p>
-    ${mig && html`<p class="migration-note">${mig.label}</p>`}
+  const external = s.mode === "external";
+  const status = statusView(s, engineDown);
+  return {
+    title: s.title,
+    kind: isMedia ? "Media server" : (s.description || "Service"),
+    statusLabel: status.label, statusCls: status.cls,
+    enabled: !!s.enabled, isPrimary,
+    enabledValue: external ? "External — not managed by Nyams"
+      : s.enabled ? "On" : "Off (data kept)",
+    enabledAction: external ? null : ["toggle", s],
+    primary: isMedia ? { isPrimary, otherTitle: primaryName || "",
+      note: "Seerr and Bazarr follow the primary media server",
+      action: isPrimary ? null : ["primary", s] } : null,
+    lan: typeof s.lan === "boolean" ? { on: s.lan, action: ["lan", s] } : null,
+    openUrl: s.enabled && s.url ? s.url : null, openTitle: "",
+    openNote: !s.enabled ? `${s.title} is off — turn it on first`
+      : `${s.title} has no web page to open`,
+    manage: s, logs: s, logsNote: "",
+  };
+}
+function arrStackCardView(stack, d, primaryTitle) {
+  const members = stack.members || [];
+  const rows = members.map(n => (d.services || []).find(x => x.name === n))
+    .filter(Boolean);
+  const web = rows.find(x => x.url);
+  const single = members.length === 1 ? rows[0] : null;
+  const running = stack.running || 0;
+  return {
+    title: stack.title, kind: "Arr stack",
+    statusLabel: !stack.enabled ? "Off (data kept)"
+      : `${running}/${members.length} running`,
+    statusCls: !stack.enabled ? "off" : running ? "running" : "stopped",
+    enabled: !!stack.enabled, isPrimary: !!stack.primary,
+    enabledValue: stack.enabled ? "On" : "Off (data kept)",
+    enabledAction: arrStackEnabledAction(stack),
+    primary: { isPrimary: !!stack.primary, otherTitle: primaryTitle || "",
+      note: "Automation follows the primary Arr stack",
+      action: stack.primary ? null : ["arr-primary", stack] },
+    /* A one-service stack follows its member's LAN bind when the
+       backend reports one; Original Arr members keep their own. */
+    lan: single && typeof single.lan === "boolean"
+      ? { on: single.lan, action: ["lan", single] } : null,
+    openUrl: stack.enabled && web ? web.url : null,
+    openTitle: web && web.title !== stack.title ? web.title : "",
+    openNote: !stack.enabled ? `${stack.title} is off — turn it on first`
+      : `${stack.title} has no web page to open yet`,
+    manage: { ...stack, name: stack.id, isArrStack: true,
+      memberTitles: rows.map(x => x.title),
+      url: web ? web.url : null, port: web ? web.port : null,
+      logsObj: single || null },
+    logs: single || null,
+    logsNote: members.length > 1
+      ? `Logs are per service — use a member's card (${rows.map(x => x.title).join(", ")})`
+      : `${stack.title} has no logs yet`,
+  };
+}
+function UnifiedCard({ view, act, busy }) {
+  const fire = action => () => act(action[0], action[1]);
+  return html`<article class="shelf-card ${view.isPrimary ? "is-primary" : ""} ${view.enabled ? "" : "is-off"}">
+    <div class="shelf-card-head"><span class="mono" aria-hidden="true">${view.title.slice(0, 1)}</span>
+      <div style="min-width:0"><h3>${view.title}</h3><span class="kind" title=${view.kind}>${view.kind}</span></div>
+      <span class="status-word ${view.statusCls}"><span class="dot ${view.statusCls}" aria-hidden="true"></span>${view.statusLabel}</span></div>
     <div class="axis-rows">
-      <${AxisRow} label="Enabled" value=${s.mode === "external" ? "External — not Nyams' switch" : s.enabled ? "On" : "Off (data kept)"}>
-        ${s.mode !== "external" && html`<button class="switch" role="switch" disabled=${busy} aria-checked=${s.enabled}
-          aria-label=${`${s.enabled ? "Disable" : "Enable"} ${s.title}`} onClick=${() => act("toggle", s)}></button>`}
+      <${AxisRow} label="Enabled" value=${view.enabledValue}>
+        <button class="switch" role="switch" disabled=${busy || !view.enabledAction}
+          aria-checked=${view.enabled}
+          aria-label=${view.enabledAction
+            ? `${view.enabled ? "Disable" : "Enable"} ${view.title}`
+            : `Enabled — ${view.title} is external, not managed by Nyams`}
+          onClick=${view.enabledAction ? fire(view.enabledAction) : null}></button>
       </${AxisRow}>
-      ${isMedia && html`<${AxisRow} label="Primary" value=${isPrimary ? "Yes — Seerr and Bazarr follow it" : primaryName ? `No — ${primaryName} is` : "No"}>
-        ${s.enabled && !isPrimary && html`<button class="btn small" disabled=${busy}
-          aria-label=${`Make primary — ${s.title} (Seerr and Bazarr follow it)`} onClick=${() => act("primary", s)}>Make primary</button>`}
+      ${view.primary && html`<${AxisRow} label="Primary"
+        value=${view.primary.isPrimary ? "Yes"
+          : view.primary.otherTitle ? `No — ${view.primary.otherTitle} is` : "No"}>
+        ${view.primary.action && html`<button class="btn small" disabled=${busy}
+          aria-label=${`Make primary — ${view.title} (${view.primary.note})`}
+          onClick=${fire(view.primary.action)}>Make primary</button>`}
       </${AxisRow}>`}
-      ${typeof s.lan === "boolean" && html`<${AxisRow} label="On the LAN" value=${s.lan ? "Yes" : "No — loopback only"}>
-        <button class="switch" role="switch" disabled=${busy} aria-checked=${s.lan}
-          aria-label=${`${s.lan ? "LAN on" : "LAN off"} — ${s.title}`} onClick=${() => act("lan", s)}></button>
+      ${view.lan && html`<${AxisRow} label="On the LAN"
+        value=${view.lan.on ? "Yes" : "No — loopback only"}>
+        <button class="switch" role="switch" disabled=${busy} aria-checked=${view.lan.on}
+          aria-label=${`${view.lan.on ? "LAN on" : "LAN off"} — ${view.title}`}
+          onClick=${fire(view.lan.action)}></button>
       </${AxisRow}>`}
     </div>
     <div class="shelf-actions">
-      ${s.url && s.enabled && html`<a class="btn small" href=${s.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open ${s.title} (opens in a new tab)`}>Open</a>`}
-      <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${s.title}`} onClick=${() => act("manage", s)}>Manage</button>
-      <button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${s.title}`} onClick=${() => act("logs", s)}>Logs</button>
+      ${view.openUrl
+        ? html`<a class="btn small" href=${view.openUrl} target="_blank" rel="noopener noreferrer"
+            aria-label=${`Open ${view.title}${view.openTitle ? ` (opens ${view.openTitle} in a new tab)` : " (opens in a new tab)"}`}>Open</a>`
+        : html`<button class="btn small" disabled title=${view.openNote}
+            aria-label=${`Open ${view.title} — ${view.openNote}`}>Open</button>`}
+      <button class="btn small ghost" disabled=${busy} aria-label=${`Manage ${view.title}`}
+        onClick=${() => act("manage", view.manage)}>Manage</button>
+      ${view.logs
+        ? html`<button class="btn small ghost" disabled=${busy} aria-label=${`Logs for ${view.title}`}
+            onClick=${() => act("logs", view.logs)}>Logs</button>`
+        : html`<button class="btn small ghost" disabled title=${view.logsNote}
+            aria-label=${`Logs for ${view.title} — ${view.logsNote}`}>Logs</button>`}
     </div></article>`;
 }
+
+/* Manage dossier: everything the slim card face leaves out —
+   grade/untested, migration, RAM, port, members — in one place,
+   for services and Arr stacks alike. Rows the backend did not
+   report are omitted, never invented. */
+function manageDossier(m, engineDown) {
+  const rows = [];
+  const stack = !!m.isArrStack;
+  rows.push(["Status", stack
+    ? (!m.enabled ? "Off — data kept"
+       : `${m.running || 0}/${(m.members || []).length} running`)
+    : statusView(m, engineDown).label + (m.enabled ? "" : " — off, data kept")]);
+  rows.push(["Role", (m.primary || m.isPrimary) ? "Primary"
+    : (ROLE_LABEL[m.role] || "—")]);
+  if (stack) {
+    rows.push(["Members", ((m.memberTitles && m.memberTitles.length)
+      ? m.memberTitles : (m.members || []).map(x => displayName(x))).join(", ") || "—"]);
+    rows.push(["Config/data", m.configPresent
+      ? "On disk — kept when switched off" : "Not created yet"]);
+  }
+  /* A multi-service stack has no single bind/address — its members
+     carry those on their own cards. */
+  const singleBind = !stack || (m.members || []).length <= 1;
+  if (singleBind && (typeof m.lan === "boolean" || m.port))
+    rows.push(["Bind", [typeof m.lan === "boolean"
+      ? (m.lan ? "LAN (plaintext HTTP)" : "Loopback only") : "",
+      m.port ? `port ${m.port}` : ""].filter(Boolean).join(" · ")]);
+  if (singleBind && m.url) rows.push(["Address", m.url]);
+  const memNow = !engineDown && m.state === "running"
+    && Number.isFinite(m.memoryBytes) ? fmtBytes(m.memoryBytes) : "";
+  const ramTypical = m.resources && Number.isFinite(m.resources.ramMiBTypical)
+    ? `~${m.resources.ramMiBTypical} MiB typical` : "";
+  rows.push(["Memory", [memNow, stack ? m.ram : ramTypical]
+    .filter(Boolean).join(" · ") || "—"]);
+  if (!stack && !engineDown && m.state === "running"
+      && Number.isFinite(m.cpuPercent))
+    rows.push(["CPU", `${m.cpuPercent}%`]);
+  const grade = gradeView(m);
+  if (grade) rows.push(["Grade", grade.label]);
+  const migration = stack
+    ? (m.migration || m.migrationNote || migrationView(m)?.label)
+    : (m.migrationNote || migrationView(m)?.label);
+  if (migration) rows.push(["Migration", migration]);
+  const updates = [updateView(m).held === true ? "Update held" : "",
+    updateView(m).undoAvailable ? "Undo available" : ""]
+    .filter(Boolean).join(" · ");
+  if (updates) rows.push(["Updates", updates]);
+  if (!grade && !migration && !updates) rows.push(["Trust", "Not reported."]);
+  rows.push(["Wiring",
+    "Reconciled automatically on start — download client, mappings, indexers."]);
+  return rows;
+}
+function ShelfCard({ s, act, busy, engineDown, primaryName }) {
+  return html`<${UnifiedCard} view=${serviceCardView(s, primaryName, engineDown)}
+    act=${act} busy=${busy}/>`;
+}
 function ArrShelfCard({ stack, d, act, busy, primaryTitle }) {
-  const svc = d.services.find(x => (stack.members || []).includes(x.name) && x.url);
-  return html`<article class="shelf-card ${stack.primary ? "is-primary" : ""} ${stack.enabled ? "" : "is-off"}">
-    <div class="shelf-card-head"><span class="mono" aria-hidden="true">${stack.title.slice(0, 1)}</span>
-      <div style="min-width:0"><h3>${stack.title}</h3><span class="kind">Arr stack</span></div>
-      <span class="status-word ${stack.enabled ? "running" : "off"}">${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off (data kept)"}</span></div>
-    <p class="shelf-desc">${stack.description}</p>
-    <p class="shelf-meta">${stack.configPresent ? "Config/data on disk" : "No config/data yet"} · ${stack.ram}${gradeView(stack) ? ` · ${gradeView(stack).label}` : ""}</p>
-    <p class="migration-note">${stack.migration}</p>
-    <div class="axis-rows">
-      <${AxisRow} label="Enabled" value=${stack.enabled ? "On" : "Off (data kept)"}>
-        ${!stack.enabled && stack.id !== "arr" && html`<button class="btn small" disabled=${busy}
-          aria-label=${`Try side-by-side — ${stack.title}`} onClick=${() => act("arr-trial", stack)}>Try side-by-side</button>`}
-        ${stack.enabled && !stack.primary && stack.id !== "arr" && html`<button class="btn small ghost" disabled=${busy}
-          aria-label=${`Switch off — ${stack.title} trial`}
-          onClick=${() => act("toggle", { name: stack.id, title: stack.title, enabled: true })}>Switch off</button>`}
-      </${AxisRow}>
-      <${AxisRow} label="Primary" value=${stack.primary ? "Yes — automation follows it" : primaryTitle ? `No — ${primaryTitle} is` : "No"}>
-        ${!stack.primary && html`<button class="btn small" disabled=${busy}
-          aria-label=${`${stack.id === "arr" ? "Switch back to primary" : "Make primary"} — ${stack.title}`}
-          onClick=${() => act("arr-primary", stack)}>${stack.id === "arr" ? "Switch back" : "Make primary"}</button>`}
-      </${AxisRow}>
-    </div>
-    ${svc && stack.enabled && html`<div class="shelf-actions"><a class="btn small" href=${svc.url} target="_blank" rel="noopener noreferrer" aria-label=${`Open — ${stack.title} (opens in a new tab)`}>Open</a></div>`}
-  </article>`;
+  return html`<${UnifiedCard} view=${arrStackCardView(stack, d, primaryTitle)}
+    act=${act} busy=${busy}/>`;
 }
 const SHELF_SECTIONS = [
   ["Watch", "Media servers — play your movies and shows.", "media"],
@@ -1717,85 +1792,6 @@ function Feed({ d }) {
 }
 function Rail({ d, act, busy }) {
   return html`<div class="rail"><${FixQueue} d=${d} act=${act} busy=${busy}/> <${Feed} d=${d}/></div>`;
-}
-
-/* Media catalog: every media server, enabled-set toggles (any
-   subset may run), one Primary badge, per-service LAN switch,
-   idle-RAM estimate + warnings. Pure render from the /api/config
-   body; actions go through the same act() jobs as service rows. */
-function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes, meta }) {
-  const rows = mergeCatalogMeta(mediaCatalogRows(cfg), meta);
-  const available = rows.filter(r => !r.enabled);
-  const ramWarn = mediaRamWarning(rows, hostBytes);
-  const portWarn = mediaPortWarning(rows);
-  const setWarn = cfg && cfg._enabled_set_error
-    ? `Enabled-set configuration is invalid: ${cfg._enabled_set_error}`
-    : (cfg?._enabled_set_warnings || []).join(" ");
-  return html`<section class="panel media-catalog" aria-label="Available media servers">
-    <h2>Available to enable</h2>
-    <p class="desc">Media servers you can add side-by-side — enabling one never disables another.
-      The Primary is the one Seerr and Bazarr follow.</p>
-    ${cfgErr && html`<p class="err-banner" role="alert">Could not load media catalog: ${cfgErr}</p>`}
-    ${!cfg && !cfgErr && html`<p class="desc" role="status">Loading media catalog…</p>`}
-    ${cfg && html`<div>
-      ${setWarn && html`<p class="ram-warn" role="alert">${plainDetail(setWarn)}</p>`}
-      ${ramWarn && html`<p class="ram-warn" role="alert">${ramWarn}</p>`}
-      ${portWarn && html`<p class="desc port-warn" role="status">${portWarn}</p>`}
-      ${available.length ? html`<div class="catalog-grid">${available.map(r => html`
-        <article key=${r.name} class="catalog-card">
-          <div class="catalog-card-head"><span class="mono" aria-hidden="true">${r.title.slice(0, 1)}</span>
-            <h3>${r.title}</h3></div>
-          <p class="catalog-one" title=${r.description}>${r.description}</p>
-          <p class="catalog-meta">Media server · ~${r.ramMb} MB RAM idle (estimate) · port ${r.port}${gradeView(r) ? ` · ${gradeView(r).label.split("·")[0].trim()}` : ""}</p>
-          ${migrationView(r) && html`<p class="catalog-meta">${migrationView(r).label}</p>`}
-          <div class="catalog-card-actions">
-            <button class="btn small" disabled=${busy}
-              aria-label=${`Enable ${r.title}`} onClick=${() => act("toggle", r)}>Enable…</button>
-          </div>
-        </article>`)}</div>`
-      : html`<p class="desc">Every media server is already enabled.</p>`}
-    </div>`}
-  </section>`;
-}
-
-
-/* Arr stack catalog: exactly one primary (automation follows it),
-   other enabled stacks are trial/fallback with data kept. One-click
-   trial side-by-side, one-click Make primary / switch back. */
-function ArrCatalog({ d, act, busy }) {
-  const stacks = d.arrStacks || [];
-  if (!stacks.length) return null;
-  const primary = stacks.find(x => x.primary);
-  const urlFor = stack => {
-    const svc = d.services.find(x => (stack.members || []).includes(x.name) && x.url);
-    return svc ? svc.url : null;
-  };
-  return html`<section class="panel arr-catalog" aria-label="Arr stack catalog">
-    <h2>Arr stacks <span class="badge" aria-hidden="true">primary: ${primary ? primary.title : "—"}</span></h2>
-    <p class="desc">One stack is Primary — new wiring targets it. Trials start with a fresh empty
-      library, nothing copied; the previous primary stays as Fallback with its data kept.</p>
-    <div class="catalog-grid">${stacks.map(stack => html`
-      <article key=${stack.id} class="catalog-card ${stack.primary ? "is-primary" : ""}">
-        <div class="catalog-card-head"><span class="mono" aria-hidden="true">${stack.title.slice(0, 1)}</span>
-          <h3>${stack.title}</h3><${RoleBadge} role=${stack.role}/></div>
-        <p class="catalog-one" title=${stack.description}>${stack.description}</p>
-        <p class="catalog-meta">${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off"}
-          · ${stack.configPresent ? "config/data on disk" : "no config/data yet"} · ${stack.ram}${gradeView(stack) ? ` · ${gradeView(stack).label.split("·")[0].trim()}` : ""}</p>
-        <p class="catalog-meta">${stack.migration}</p>
-        <div class="catalog-card-actions">
-          ${urlFor(stack) && stack.enabled && html`<a class="btn small" href=${urlFor(stack)} target="_blank" rel="noopener noreferrer" aria-label=${`Open — ${stack.title} (opens in a new tab)`}>Open</a>`}
-          ${!stack.enabled && stack.id !== "arr" && html`<button class="btn small" disabled=${busy}
-            aria-label=${`Try side-by-side — ${stack.title}`}
-            onClick=${() => act("arr-trial", stack)}>Try side-by-side</button>`}
-          ${!stack.primary && html`<button class="btn small ${stack.enabled ? "" : "ghost"}" disabled=${busy}
-            aria-label=${`${stack.id === "arr" ? "Switch back to primary" : "Make primary"} — ${stack.title}`}
-            onClick=${() => act("arr-primary", stack)}>${stack.id === "arr" ? "Switch back to primary" : "Make primary"}</button>`}
-          ${stack.enabled && !stack.primary && stack.id !== "arr" && html`<button class="btn small ghost" disabled=${busy}
-            aria-label=${`Switch off — ${stack.title} trial`}
-            onClick=${() => act("toggle", { name: stack.id, title: stack.title, enabled: true })}>Switch off</button>`}
-        </div>
-      </article>`)}</div>
-  </section>`;
 }
 
 function Services({ d, act, busy }) {
@@ -2254,7 +2250,7 @@ function Settings({ d, act, say, reload, busy }) {
       ${(d.arrStacks || []).length
         ? d.arrStacks.map(stack => html`<${SettingRow} key=${stack.id}
             title=${html`<span>${stack.title}${stack.primary && html` <span class="chip pri">Primary</span>`}</span>`}
-            desc=${`${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off (data kept)"} · ${stack.configPresent ? "config/data on disk" : "no config/data yet"} · ${stack.migration}`}/>` )
+            desc=${`${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off (data kept)"} · ${stack.configPresent ? "config/data on disk" : "no config/data yet"}`}/>` )
         : html`<${SettingRow} title=${primaryArrTitle} desc="Primary Arr stack."/>`}
     </${SettingCard}>
     <${SettingCard} title="Metadata"
@@ -2753,7 +2749,11 @@ function App() {
     </main>`;
   }
   const warn = dedupeAttention(d.attention).length;
-  const manageSvc = manage ? (d.services.find(x => x.name === manage.name) || manage) : null;
+  /* Arr stacks refresh from arrStacks (their dossier is not a
+     service row); services refresh from the service list. */
+  const manageSvc = manage ? (manage.isArrStack
+    ? arrStackCardView((d.arrStacks || []).find(x => x.id === manage.id) || manage, d, "").manage
+    : (d.services.find(x => x.name === manage.name) || manage)) : null;
   return html`<div class="shell" aria-busy=${busy}><a class="skip" href="#main" onClick=${skipToContent}>Skip to content</a>
   <${Sidebar} d=${d} route=${route} warn=${warn} theme=${theme} themeName=${themeName} act=${act} busy=${busy}/>
   <main id="main" tabindex="-1">
@@ -2771,27 +2771,31 @@ function App() {
   ${manageSvc && html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${() => setManage(null)}>
     <h2 id="manage-title">Manage ${manageSvc.title}</h2>
     <p class="desc">${manageSvc.description || ""}</p>
-    <dl class="kv"><dt>Status</dt><dd>${statusView(manageSvc, !!d.engineError).label}${manageSvc.enabled ? "" : " — off, data kept"}</dd>
-    <dt>Role</dt><dd>${(manageSvc.primary || manageSvc.isPrimary) ? "Primary" : (ROLE_LABEL[manageSvc.role] || "—")}</dd>
-    <dt>Bind</dt><dd>${typeof manageSvc.lan === "boolean" ? (manageSvc.lan ? "LAN (plaintext HTTP)" : "Loopback only") : "—"}${manageSvc.port ? ` · port ${manageSvc.port}` : ""}</dd>
-    <dt>Address</dt><dd>${manageSvc.url || "—"}</dd>
-    <dt>Memory</dt><dd>${!d.engineError && manageSvc.state === "running" && Number.isFinite(manageSvc.memoryBytes) ? fmtBytes(manageSvc.memoryBytes) : "—"}</dd>
-    <dt>Trust</dt><dd>${[gradeView(manageSvc)?.label, migrationView(manageSvc)?.label,
-      updateView(manageSvc).held === true ? "Update held" : "",
-      updateView(manageSvc).undoAvailable ? "Undo available" : ""].filter(Boolean).join(" · ") || "Not reported."}</dd>
-    <dt>Wiring</dt><dd>Reconciled automatically on start — download client, mappings, indexers.</dd></dl>
+    <dl class="kv">${manageDossier(manageSvc, !!d.engineError).map(([k, v]) =>
+      html`<dt key=${k}>${k}</dt><dd key=${k + "-v"}>${v}</dd>`)}</dl>
+    ${manageSvc.isArrStack && html`<p class="desc">Restart, update and destroy live on each member's card.</p>`}
     <div class="actions" style="margin-top:16px">
-      <button class="btn" disabled=${busy} onClick=${() => act("restart", manageSvc)}>Restart ${manageSvc.title}</button>
-      <button class="btn" disabled=${busy} onClick=${() => act("update", manageSvc)}>Update ${manageSvc.title}</button>
-      ${updateView(manageSvc).held !== undefined && html`<button class="btn" disabled=${busy}
-        aria-pressed=${updateView(manageSvc).held}
-        onClick=${() => act("update-hold", manageSvc)}>${updateView(manageSvc).held ? "Release update hold" : "Hold updates"}</button>`}
-      ${updateView(manageSvc).undoAvailable && html`<button class="btn" disabled=${busy}
-        onClick=${() => act("update-undo", manageSvc)}>Undo update…</button>`}
-      ${MEDIA_NAMES.includes(manageSvc.name) && manageSvc.enabled && !(manageSvc.primary || manageSvc.isPrimary) && html`<button class="btn" disabled=${busy} onClick=${() => act("primary", manageSvc)}>Make primary</button>`}
-      ${typeof manageSvc.lan === "boolean" && html`<button class="btn" disabled=${busy} aria-pressed=${manageSvc.lan} onClick=${() => act("lan", manageSvc)}>${manageSvc.lan ? "LAN on" : "LAN off"}</button>`}
-      <button class="btn" disabled=${busy} onClick=${() => act("logs", manageSvc)}>Logs</button>
-      <button class="btn danger" disabled=${busy} onClick=${() => act("destroy", manageSvc)}>Destroy…</button>
+      ${manageSvc.isArrStack ? html`
+        <button class="btn" disabled=${busy}
+          aria-label=${`${manageSvc.enabled ? "Switch off" : "Turn on"} ${manageSvc.title}${manageSvc.enabled ? " — config and data are kept" : ""}`}
+          onClick=${() => { const a = arrStackEnabledAction(manageSvc); act(a[0], a[1]); }}>${manageSvc.enabled ? "Switch off (data kept)" : "Turn on"}</button>
+        ${!manageSvc.primary && html`<button class="btn" disabled=${busy}
+          aria-label=${`Make primary — ${manageSvc.title} (automation follows the primary Arr stack)`}
+          onClick=${() => act("arr-primary", manageSvc)}>Make primary</button>`}
+        ${manageSvc.logsObj && html`<button class="btn" disabled=${busy}
+          onClick=${() => act("logs", manageSvc.logsObj)}>Logs</button>`}`
+      : html`
+        <button class="btn" disabled=${busy} onClick=${() => act("restart", manageSvc)}>Restart ${manageSvc.title}</button>
+        <button class="btn" disabled=${busy} onClick=${() => act("update", manageSvc)}>Update ${manageSvc.title}</button>
+        ${updateView(manageSvc).held !== undefined && html`<button class="btn" disabled=${busy}
+          aria-pressed=${updateView(manageSvc).held}
+          onClick=${() => act("update-hold", manageSvc)}>${updateView(manageSvc).held ? "Release update hold" : "Hold updates"}</button>`}
+        ${updateView(manageSvc).undoAvailable && html`<button class="btn" disabled=${busy}
+          onClick=${() => act("update-undo", manageSvc)}>Undo update…</button>`}
+        ${MEDIA_NAMES.includes(manageSvc.name) && !(manageSvc.primary || manageSvc.isPrimary) && html`<button class="btn" disabled=${busy} onClick=${() => act("primary", manageSvc)}>Make primary</button>`}
+        ${typeof manageSvc.lan === "boolean" && html`<button class="btn" disabled=${busy} aria-pressed=${manageSvc.lan} onClick=${() => act("lan", manageSvc)}>${manageSvc.lan ? "LAN on" : "LAN off"}</button>`}
+        <button class="btn" disabled=${busy} onClick=${() => act("logs", manageSvc)}>Logs</button>
+        <button class="btn danger" disabled=${busy} onClick=${() => act("destroy", manageSvc)}>Destroy…</button>`}
       <span style="flex:1"></span>
       <button class="btn primary" onClick=${() => dlg.current.close()}>Done</button>
     </div></dialog>`}
