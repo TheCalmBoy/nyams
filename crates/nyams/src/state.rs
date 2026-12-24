@@ -860,7 +860,8 @@ fn build(app: &App) -> (String, bool) {
     // Activity for any non-default install.
     // Queued/running operations first (live queue snapshot), then the
     // recorded history ring.
-    let mut jobs = crate::dashboard_api::operations_snapshot();
+    let operations = crate::dashboard_api::operations_snapshot();
+    let mut jobs = operations.clone();
     jobs.extend(crate::jobs::list_in(&app.install_dir));
 
     // podman cpu% is per-core: divide by host. Unknown (null), not 0, when
@@ -926,13 +927,207 @@ fn build(app: &App) -> (String, bool) {
         } else {
             "Not set up — one-click trial creates fresh config and an empty library side-by-side; nothing is copied and nothing existing is touched."
         };
+        let manifest = nyams_config::service_manifest(
+            if *id == "arr" { "sonarr" } else { id },
+        );
         json!({
             "id": id, "title": title, "description": desc, "ram": ram,
             "enabled": enabled, "primary": primary, "role": role,
             "running": running, "members": members,
             "configPresent": config_present, "migration": migration,
+            "grade": manifest.map(|m| m.grade.badge()),
+            "gradeLevel": manifest.map(|m| m.grade.level),
+            "migrationStatus": manifest.map(|m| m.migration.kind.as_str()),
+            "migrationNote": manifest.map(|m| m.migration.note),
         })
     }).collect();
+    // ---- 0.3.5 UI contract glue: operations/connections/catalog/
+    // backupMatrix/backups/updates, all from the real backend
+    // records (never invented; errors surface as *Error fields).
+    let (connections, connections_error) = match app.cfg.resolve_connections() {
+        Ok(choices) => (
+            choices
+                .iter()
+                .map(|c| {
+                    let status = if c.warning.is_some() {
+                        "degraded"
+                    } else if c.provider.is_some() {
+                        "connected"
+                    } else if c.required {
+                        "missing"
+                    } else {
+                        "unknown"
+                    };
+                    json!({
+                        "dependent": c.dependent,
+                        "provider": c.provider.unwrap_or("none"),
+                        "kind": c.role.as_str(),
+                        "status": status,
+                        "required": c.required,
+                        "source": c.source.as_str(),
+                        "detail": c.warning.clone().unwrap_or_else(|| match c.source {
+                            nyams_config::ConnectionSource::Override =>
+                                "pinned in CONNECTIONS".to_string(),
+                            nyams_config::ConnectionSource::Primary =>
+                                "follows the primary".to_string(),
+                            nyams_config::ConnectionSource::FirstEnabled =>
+                                "first enabled provider".to_string(),
+                            nyams_config::ConnectionSource::None =>
+                                "no provider resolved".to_string(),
+                        }),
+                    })
+                })
+                .collect::<Vec<Value>>(),
+            Value::Null,
+        ),
+        Err(e) => (Vec::new(), json!(e)),
+    };
+    let catalog: Vec<Value> = nyams_config::SERVICE_MANIFESTS
+        .iter()
+        .map(|m| {
+            json!({
+                "name": m.service,
+                "title": m.label,
+                "summary": m.summary,
+                "grade": m.grade.badge(),
+                "gradeLevel": m.grade.level,
+                "gradeCheckedOn": m.grade.checked_on,
+                "gradeUntested": m.grade.untested,
+                "migrationStatus": m.migration.kind.as_str(),
+                "migration": {
+                    "status": m.migration.kind.as_str(),
+                    "label": m.migration.note,
+                },
+                "migrationNote": m.migration.note,
+                "migrationChecked": m.migration.checked,
+                "resources": {
+                    "ramMiBTypical": m.resources.ram_mib_typical,
+                    "ramMiBPeak": m.resources.ram_mib_peak,
+                    "diskMiBTypical": m.resources.disk_mib_typical,
+                    "note": m.resources.note,
+                },
+                "formFields": m.form_fields.iter().map(|f| json!({
+                    "key": f.key,
+                    "type": f.field_type.as_str(),
+                    "label": f.label,
+                    "hint": f.hint,
+                    "default": f.default,
+                    "required": f.required,
+                    "secret": f.secret,
+                    "options": f.options,
+                })).collect::<Vec<Value>>(),
+            })
+        })
+        .collect();
+    let enabled_names: std::collections::BTreeSet<String> = services
+        .iter()
+        .filter(|s| s["enabled"] == true)
+        .filter_map(|s| s["name"].as_str().map(str::to_string))
+        .collect();
+    let backup_matrix: Vec<Value> = nyams_config::SERVICE_BACKUP_MATRIX
+        .iter()
+        .filter(|row| row.service == "nyams" || enabled_names.contains(row.service))
+        .map(|row| {
+            json!({
+                "service": row.service,
+                "config": !row.included.is_empty(),
+                "data": row.included.iter().any(|i| {
+                    matches!(*i, "database" | "session-state" | "users")
+                }),
+                "media": false,
+                "included": row.included,
+                "optIn": row.opt_in,
+                "never": row.never,
+                "note": format!(
+                    "included: {}; opt-in: {}; never: {}",
+                    if row.included.is_empty() { "nothing".into() } else { row.included.join(", ") },
+                    if row.opt_in.is_empty() { "nothing".into() } else { row.opt_in.join(", ") },
+                    row.never.join(", "),
+                ),
+            })
+        })
+        .collect();
+    let mut backups: Vec<(u64, Value)> =
+        nyams_backup::list_backups(&app.install_dir.join("backups"), false)
+            .unwrap_or_default()
+            .iter()
+            .map(|b| {
+                let file = b
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mtime = std::fs::metadata(&b.path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (
+                    mtime,
+                    json!({
+                        "file": file,
+                        "when": if mtime > 0 { json!(mtime) } else { Value::Null },
+                        "sizeBytes": b.size,
+                        // Hash not checked on a state poll (could be
+                        // GiB): verified stays unreported, marker is
+                        // the honest status.
+                        "verified": Value::Null,
+                        "status": b.marker.describe(),
+                        "dryRunAction": { "kind": "restore-dry-run", "file": file },
+                    }),
+                )
+            })
+            .collect();
+    backups.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let backups: Vec<Value> = backups.into_iter().map(|(_, v)| v).collect();
+    let (holds, holds_error) = match crate::update::holds_snapshot(&app.install_dir) {
+        Ok(h) => (h, Value::Null),
+        Err(e) => (std::collections::BTreeMap::new(), json!(e)),
+    };
+    if let Some(e) = holds_error.as_str() {
+        attn.push(attention(
+            "warn",
+            "Update holds file is unreadable".into(),
+            format!("{e} Updates will refuse until it is fixed."),
+            "Edit configuration",
+        ));
+    }
+    let undo_by_service: std::collections::BTreeMap<String, crate::update::UndoInfo> =
+        crate::update::undo_snapshot(&app.install_dir)
+            .into_iter()
+            .map(|u| (u.service.clone(), u))
+            .collect();
+    let mut update_names: std::collections::BTreeSet<String> = enabled_names.clone();
+    update_names.extend(holds.keys().cloned());
+    update_names.extend(undo_by_service.keys().cloned());
+    let updates: Vec<Value> = update_names
+        .iter()
+        .map(|name| {
+            let (held, ignored) = holds
+                .get(name)
+                .map(|(h, i)| (*h, i.clone()))
+                .unwrap_or((false, Vec::new()));
+            let undo = undo_by_service.get(name);
+            json!({
+                "service": name,
+                "name": name,
+                "updateHeld": if holds_error.is_null() { json!(held) } else { Value::Null },
+                "held": if holds_error.is_null() { json!(held) } else { Value::Null },
+                "ignoredDigests": ignored,
+                "updateUndo": undo.map(|u| json!({
+                    "available": u.available,
+                    "from": u.previous,
+                    "to": u.after,
+                    "when": u.epoch,
+                    "detail": u.detail,
+                    "snapshot": u.snapshot_dir.display().to_string(),
+                })),
+                "undoAvailable": undo.is_some_and(|u| u.available),
+            })
+        })
+        .collect();
+
     let body = json!({
         "demo": false,
         "configured": configured,
@@ -1006,6 +1201,14 @@ fn build(app: &App) -> (String, bool) {
         "services": services,
         "jobs": jobs,
         "doctor": doctor,
+        "operations": operations,
+        "connections": connections,
+        "connectionsError": connections_error,
+        "catalog": catalog,
+        "backupMatrix": backup_matrix,
+        "backups": backups,
+        "updates": updates,
+        "updateHoldsError": holds_error,
     });
     (body.to_string(), has_engine_error)
 }
@@ -1369,5 +1572,49 @@ mod tests {
         assert_eq!(emby["primary"], json!(false));
         assert_eq!(emby["state"], json!("stopped"));
         assert_eq!(emby["url"], Value::Null);
+    }
+
+    #[test]
+    fn state_glue_operations_connections_catalog_backups_updates() {
+        let (mut app, dir) = fake_app("glue", "echo '[]'", "echo '[]'");
+        app.cfg.seerr_enabled = true;
+        std::fs::create_dir_all(dir.join("backups")).unwrap();
+        std::fs::write(dir.join("backups/nyams-backup-1.tar.gz"), b"fake").unwrap();
+        crate::update::set_hold(&dir, "sonarr", true).unwrap();
+        let state: Value = serde_json::from_str(&build(&app).0).unwrap();
+        assert!(state["operations"].is_array(), "operations: {state}");
+        let conns = state["connections"].as_array().expect("connections array");
+        assert!(
+            conns.iter().any(|c| c["dependent"] == json!("seerr")),
+            "seerr connections resolved: {conns:?}"
+        );
+        let catalog = state["catalog"].as_array().expect("catalog array");
+        let holy = catalog
+            .iter()
+            .find(|c| c["name"] == json!("holyarrs"))
+            .expect("holyarrs catalog row");
+        assert!(
+            holy["grade"].as_str().unwrap().starts_with("Grade "),
+            "{holy}"
+        );
+        assert!(holy["migrationStatus"].is_string(), "{holy}");
+        assert!(holy["formFields"].is_array(), "{holy}");
+        let matrix = state["backupMatrix"].as_array().expect("backupMatrix");
+        assert!(matrix.iter().any(|r| r["service"] == json!("nyams")));
+        let backups = state["backups"].as_array().expect("backups array");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0]["file"], json!("nyams-backup-1.tar.gz"));
+        assert_eq!(
+            backups[0]["dryRunAction"]["kind"],
+            json!("restore-dry-run")
+        );
+        assert_eq!(backups[0]["verified"], Value::Null, "not hash-checked on poll");
+        let updates = state["updates"].as_array().expect("updates array");
+        let sonarr = updates
+            .iter()
+            .find(|u| u["service"] == json!("sonarr"))
+            .expect("sonarr update row");
+        assert_eq!(sonarr["updateHeld"], json!(true));
+        assert_eq!(sonarr["undoAvailable"], json!(false));
     }
 }

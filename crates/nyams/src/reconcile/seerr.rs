@@ -1,6 +1,6 @@
 use crate::App;
 use crate::stack::{ConfigRestart, restart_running_service};
-use nyams_arr::Transport;
+use nyams_arr::{seerr_semantic_ready, Transport};
 use std::sync::Arc;
 use std::time::Duration;
 use super::{service_enabled};
@@ -21,22 +21,18 @@ pub(super) fn seerr_media_type(service: &str) -> Option<(u64, &'static str)> {
 pub(super) const SEERR_PORT: u16 = 5055;
 pub(super) const SEERR_API_WAIT: Duration = Duration::from_secs(30);
 
-/// Poll unauthenticated `/api/v1/status` until 200/deadline.
+/// Semantic readiness, not any-200: poll
+/// `/api/v1/settings/public` and require Seerr's public-settings
+/// shape (`initialized` boolean). A proxy/wrong service answering
+/// 200 on the port, or a half-booted Seerr, is not ready;
+/// 502/503/504 retry to the deadline, an auth wall early-stops.
 pub(super) fn seerr_api_ready(t: &Arc<dyn Transport>, deadline: Duration) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{SEERR_PORT}/api/v1/status");
-    let start = std::time::Instant::now();
-    loop {
-        let last = match t.request("Seerr", "GET", &url, &[], None, Duration::from_secs(2)) {
-            Ok(resp) if resp.status == 200 => return Ok(()),
-            Ok(resp) => format!("HTTP {}", resp.status),
-            Err(e) => e.to_string(),
-        };
-        let elapsed = start.elapsed();
-        if elapsed >= deadline {
-            return Err(last);
-        }
-        std::thread::sleep(Duration::from_millis(500).min(deadline - elapsed));
-    }
+    seerr_semantic_ready(
+        t.as_ref(),
+        &format!("http://127.0.0.1:{SEERR_PORT}"),
+        deadline,
+    )
+    .map(|_| ())
 }
 
 /// Repoint configured Seerr settings.json at the primary,
@@ -136,10 +132,22 @@ pub(super) fn seerr_inject_arr(app:&App, existing:&str, host_network:bool)->Resu
         "scryer"=>vec![],
         _=>vec![("sonarr","sonarr",8989,&app.cfg.sonarr_api_key,&tv),("radarr","radarr",7878,&app.cfg.radarr_api_key,&movies)],
     };
-    if specs.is_empty(){return Ok(None);}
+    if specs.is_empty(){
+        // Scryer primary: Seerr has no Scryer integration. Returning
+        // Ok(None) here let the caller claim "Arr servers wired".
+        return Err(format!(
+            "primary Arr stack {primary} cannot be wired into Seerr              (no integration exists); requests will not reach it —              switch primary back to Original Arr/HolyArrs/Unarr for              Seerr requests"
+        ));
+    }
     let obj=root.as_object_mut().ok_or("settings not object")?;
     for (kind,host,port,key,root_folder) in specs{
-        if key.trim().is_empty(){continue;}
+        if key.trim().is_empty(){
+            // Empty key must never read as wired (first HolyArrs
+            // switch minted keys after Seerr had already run).
+            return Err(format!(
+                "{kind} API key for primary Arr stack {primary} is                  not set yet; Seerr was NOT wired to {primary} —                  run `nyams start` again once the key exists"
+            ));
+        }
         let hostname=if host_network{"127.0.0.1"}else{host};
         let port=if host_network && primary=="unarr"{port+10000}else{port};
         let base=if primary=="holyarrs"{format!("/{kind}")}else{String::new()};

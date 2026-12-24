@@ -325,3 +325,23 @@ fn external_primary_secondaries_local_on_both_spellings() {
     assert!(!app.cfg.media_server_enabled);
     assert_eq!(enabled_set(&app.cfg).unwrap().primary_media, None);
 }
+
+#[test]
+fn legacy_migration_keeps_alt_arr_stacks() {
+    // Audit P3: legacy ENABLED_SERVICES naming holyarrs/unarr/scryer
+    // must migrate to their *_ENABLED booleans, never silently drop.
+    let (mut app, dir) = tmp_app("set-migrate-alt", false);
+    legacy_only(&mut app.cfg);
+    set_unknown(
+        &mut app.cfg,
+        "ENABLED_SERVICES",
+        "jellyfin,holyarrs,unarr,scryer,seerr",
+    );
+    let before = enabled_set(&app.cfg).unwrap();
+    assert!(migrate_legacy_enabled_services(&mut app.cfg).unwrap());
+    assert!(app.cfg.holyarrs_enabled, "holyarrs dropped by migration");
+    assert!(app.cfg.unarr_enabled, "unarr dropped by migration");
+    assert!(app.cfg.scryer_enabled, "scryer dropped by migration");
+    assert_eq!(enabled_set(&app.cfg).unwrap().services, before.services);
+    let _ = fs::remove_dir_all(&dir);
+}

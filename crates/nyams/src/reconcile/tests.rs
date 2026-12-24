@@ -1945,7 +1945,7 @@ fn masked_prowlarr_application_is_noop_candidate() {
                 {"name": "prowlarrUrl", "value": "http://prowlarr:9696"},
                 {"name": "baseUrl", "value": "http://sonarr:8989"},
                 {"name": "apiKey", "value": "********"},
-                {"name": "syncCategories", "value": [5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5070, 5080]},
+                {"name": "syncCategories", "value": [5070, 5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5080]},
             ]
         }]))
         .unwrap();
@@ -2117,7 +2117,13 @@ impl Transport for BazarrTransport {
             Some(status) => Ok(nyams_arr::Response {
                 status,
                 headers: Vec::new(),
-                body: b"{}".to_vec(),
+                // Seerr semantic readiness requires its public-
+                // settings shape; other probes accept {}.
+                body: if url.contains("/api/v1/settings/public") {
+                    br#"{"initialized":true}"#.to_vec()
+                } else {
+                    b"{}".to_vec()
+                },
             }),
             None => Err(ApiError::Unreachable {
                 service: "Bazarr",
@@ -2459,7 +2465,7 @@ fn seerr_repoints_to_primary_and_restarts_with_mock_api() {
     assert_eq!(seerr_restarts(&dir), 1);
     let seen = api.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].0, "http://127.0.0.1:5055/api/v1/status");
+    assert_eq!(seen[0].0, "http://127.0.0.1:5055/api/v1/settings/public");
     drop(seen);
     let saved: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("config/seerr/settings.json")).unwrap(),

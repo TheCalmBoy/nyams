@@ -20,11 +20,37 @@ impl Endpoint {
     }
 }
 
+/// True when an alt Arr stack is primary+enabled, making the
+/// original Sonarr/Radarr/Lidarr a fallback. Fallback apps are not
+/// reconcile-wired (no download clients, no Prowlarr indexer sync)
+/// so they cannot keep grabbing alongside the primary; their stored
+/// wiring/data is left untouched for switch-back.
+pub(super) fn fallback_arr(app: &App) -> bool {
+    match app.cfg.primary_arr_stack.as_str() {
+        "holyarrs" => service_enabled(app, "holyarrs"),
+        "scryer" => service_enabled(app, "scryer"),
+        _ => false,
+    }
+}
+
 /// (kind, service, enabled, mode, external_url, external_key, local_key,
 /// local key env name, external url env name, external key env name)
 #[allow(clippy::type_complexity)]
 pub(super) fn arr_specs(app: &App) -> Vec<(ArrKind, &'static str, bool, Mode, &str, &str, &str, &'static str, &'static str, &'static str)> {
     let c = &app.cfg;
+    if fallback_arr(app) {
+        return vec![
+            (ArrKind::Sonarr, "sonarr", false, c.sonarr_mode,
+             &c.sonarr_external_url, &c.sonarr_external_api_key, &c.sonarr_api_key,
+             "SONARR_API_KEY", "SONARR_EXTERNAL_URL", "SONARR_EXTERNAL_API_KEY"),
+            (ArrKind::Radarr, "radarr", false, c.radarr_mode,
+             &c.radarr_external_url, &c.radarr_external_api_key, &c.radarr_api_key,
+             "RADARR_API_KEY", "RADARR_EXTERNAL_URL", "RADARR_EXTERNAL_API_KEY"),
+            (ArrKind::Lidarr, "lidarr", false, c.lidarr_mode,
+             &c.lidarr_external_url, &c.lidarr_external_api_key, &c.lidarr_api_key,
+             "LIDARR_API_KEY", "LIDARR_EXTERNAL_URL", "LIDARR_EXTERNAL_API_KEY"),
+        ];
+    }
     if c.primary_arr_stack=="unarr" && service_enabled(app,"unarr") {
         return vec![
         (ArrKind::Sonarr, "sonarr", true, Mode::Local, "", "", &c.sonarr_api_key, "SONARR_API_KEY", "", ""),

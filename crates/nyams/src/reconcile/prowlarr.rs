@@ -1,8 +1,9 @@
 use crate::App;
 use crate::provision::secret_fingerprint;
 use nyams_arr::{
-    Action, ApiError, ArrKind, DesiredApplication, Secret, Transport, build_create_application,
-    field_value, is_this_machine, plan_application, retry_connection_refused,
+    Action, ApiError, ArrClient, ArrKind, Change, ChangeKind, DesiredApplication, RetryContext,
+    Secret, Transport, build_create_application, diff_application, diff_desired_fields,
+    field_value, is_this_machine, merge_fields, plan_application, retry_classified,
 };
 use nyams_config::Mode;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -156,16 +157,18 @@ pub(super) fn prowlarr_write_with_retry<F>(mut op: F) -> (Result<(), ApiError>, 
 where
     F: FnMut() -> Result<(), ApiError>,
 {
-    let attempts = std::cell::Cell::new(0u32);
-    let result = retry_connection_refused(
+    // Classified write retry: refused/DNS validation text and
+    // 502/503/504 gateway answers retry (the Arr/proxy is still
+    // coming up); 401/auth early-stops on first sight — waiting
+    // cannot fix a wrong key and must not burn the deadline.
+    // Create callers keep their re-list duplicate guard, so a
+    // retried POST cannot create a second managed application.
+    retry_classified(
         PROWLARR_RETRY_DEADLINE,
+        RetryContext::Write,
         std::thread::sleep,
-        || {
-            attempts.set(attempts.get() + 1);
-            op()
-        },
-    );
-    (result, attempts.get())
+        &mut op,
+    )
 }
 
 pub(super) fn retry_note(attempts: u32) -> String {
@@ -229,10 +232,198 @@ pub(super) fn managed_application_masked_noop(
         && secret_field_masked(field_value(app, "apiKey"))
 }
 
+/// `; changed: baseUrl, syncCategories` for a report line, from
+/// the field-level diff (names only — values, secret or not,
+/// stay out of report lines). Empty for a noop.
+pub(super) fn changed_note(change: &Change) -> String {
+    if change.fields.is_empty() {
+        String::new()
+    } else {
+        format!("; changed: {}", change.field_names().join(", "))
+    }
+}
+
 /// Indexer sync is a side effect, not a no-op: trigger it only
 /// when an application was actually created/updated this run.
 pub(super) fn prowlarr_should_trigger_sync(synced: usize, changed: usize) -> bool {
     synced > 0 && changed > 0
+}
+
+pub(super) const FLARESOLVERR_TAG: &str = "flaresolverr";
+pub(super) const FLARESOLVERR_PROXY_NAME: &str = "FlareSolverr (NYAMS)";
+pub(super) const FLARESOLVERR_HOST: &str = "http://flaresolverr:8191";
+
+/// Id of the `flaresolverr` tag in a GET /tag list, if present.
+/// Never assume id 1 — on an existing Prowlarr that tag is
+/// usually something else, and a proxy tagged with it routes
+/// the wrong indexers through FlareSolverr.
+pub(super) fn flaresolverr_tag_id(tags: &serde_json::Value) -> Option<i64> {
+    tags.as_array()?.iter().find_map(|tag| {
+        let label = tag.get("label").and_then(serde_json::Value::as_str)?;
+        if label.eq_ignore_ascii_case(FLARESOLVERR_TAG) {
+            tag.get("id")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|id| *id > 0)
+        } else {
+            None
+        }
+    })
+}
+
+fn flaresolverr_proxy_desired(tag_id: i64) -> Vec<(String, serde_json::Value)> {
+    vec![
+        ("host".into(), serde_json::json!(FLARESOLVERR_HOST)),
+        ("requestTimeout".into(), serde_json::json!(60)),
+        ("tags".into(), serde_json::json!([tag_id])),
+    ]
+}
+
+/// Field-level diff of the managed FlareSolverr proxy against a
+/// GET /indexerproxy list: create when absent, update naming the
+/// drifted fields (host/timeout/tag) when present-but-wrong,
+/// noop when exact. Returns the change and the existing object.
+pub(super) fn flaresolverr_proxy_change(
+    actual: &serde_json::Value,
+    tag_id: i64,
+) -> (Change, Option<serde_json::Map<String, serde_json::Value>>) {
+    let existing = actual.as_array().and_then(|list| {
+        list.iter()
+            .find(|e| {
+                e.get("name").and_then(serde_json::Value::as_str)
+                    == Some(FLARESOLVERR_PROXY_NAME)
+            })
+            .and_then(|e| e.as_object().cloned())
+    });
+    let change = diff_desired_fields(
+        "flaresolverr indexer proxy",
+        existing.as_ref(),
+        &flaresolverr_proxy_desired(tag_id),
+    );
+    (change, existing)
+}
+
+/// Tag before proxy, always: ensure the `flaresolverr` tag
+/// exists (creating it if needed), then create/correct the
+/// managed proxy carrying that tag id. If the tag cannot be
+/// ensured the proxy is not written with a guessed tag.
+pub(super) fn ensure_flaresolverr_proxy(client: &ArrClient, lines: &mut Vec<String>) {
+    let tag_id = match client.get_json("/tag") {
+        Ok(tags) => match flaresolverr_tag_id(&tags) {
+            Some(id) => id,
+            None => {
+                let created = client
+                    .send_json("POST", "/tag", &serde_json::json!({"label": FLARESOLVERR_TAG}));
+                match created {
+                    Ok(v) => match flaresolverr_tag_id(&serde_json::json!([v])) {
+                        Some(id) => id,
+                        // POST answered without the object: re-list.
+                        None => match client.get_json("/tag") {
+                            Ok(tags) => match flaresolverr_tag_id(&tags) {
+                                Some(id) => id,
+                                None => {
+                                    lines.push(
+                                        "Prowlarr: FlareSolverr tag created but not \
+                                         listed afterwards; proxy not wired"
+                                            .into(),
+                                    );
+                                    return;
+                                }
+                            },
+                            Err(e) => {
+                                lines.push(format!(
+                                    "Prowlarr: FlareSolverr tag check failed: {e}; \
+                                     proxy not wired"
+                                ));
+                                return;
+                            }
+                        },
+                    },
+                    Err(e) => {
+                        lines.push(format!(
+                            "Prowlarr: FlareSolverr tag failed: {e}; proxy not wired \
+                             (the tag must exist before the proxy/indexers using it)"
+                        ));
+                        return;
+                    }
+                }
+            }
+        },
+        Err(e) => {
+            lines.push(format!(
+                "Prowlarr: FlareSolverr tag check failed: {e}; proxy not wired \
+                 (the tag must exist before the proxy/indexers using it)"
+            ));
+            return;
+        }
+    };
+    let actual = match client.get_json("/indexerproxy") {
+        Ok(v) => v,
+        Err(e) => {
+            lines.push(format!("Prowlarr: FlareSolverr proxy check failed: {e}"));
+            return;
+        }
+    };
+    let (change, existing) = flaresolverr_proxy_change(&actual, tag_id);
+    match change.kind {
+        ChangeKind::Noop => lines.push(format!(
+            "Prowlarr: FlareSolverr proxy already correct (tag '{FLARESOLVERR_TAG}')"
+        )),
+        ChangeKind::Create => {
+            let payload = serde_json::json!({
+                "name": FLARESOLVERR_PROXY_NAME,
+                "implementation": "FlareSolverr",
+                "configContract": "FlareSolverrSettings",
+                "tags": [tag_id],
+                "fields": [
+                    {"name": "host", "value": FLARESOLVERR_HOST},
+                    {"name": "requestTimeout", "value": 60}
+                ]
+            });
+            match client.send_json("POST", "/indexerproxy", &payload) {
+                Ok(_) => lines.push(
+                    "Prowlarr: FlareSolverr proxy wired (tag indexers 'flaresolverr' to use)"
+                        .into(),
+                ),
+                Err(e) => lines.push(format!("Prowlarr: FlareSolverr proxy failed: {e}")),
+            }
+        }
+        ChangeKind::Update => {
+            let Some(existing) = existing else {
+                lines.push("Prowlarr: FlareSolverr proxy failed: existing proxy vanished".into());
+                return;
+            };
+            let Some(id) = change.id else {
+                lines.push(format!(
+                    "Prowlarr: FlareSolverr proxy failed: {FLARESOLVERR_PROXY_NAME} has no valid id"
+                ));
+                return;
+            };
+            // PUT is full-object replace: start from the actual
+            // object so unknown fields survive, merge desired.
+            let mut payload = existing.clone();
+            payload.insert("tags".into(), serde_json::json!([tag_id]));
+            let merged = merge_fields(
+                payload.get("fields"),
+                &[
+                    ("host", serde_json::json!(FLARESOLVERR_HOST)),
+                    ("requestTimeout", serde_json::json!(60)),
+                ],
+            );
+            payload.insert("fields".into(), merged);
+            match client.send_json(
+                "PUT",
+                &format!("/indexerproxy/{id}"),
+                &serde_json::Value::Object(payload),
+            ) {
+                Ok(_) => lines.push(format!(
+                    "Prowlarr: FlareSolverr proxy corrected (changed: {}; \
+                     tag indexers 'flaresolverr' to use)",
+                    change.field_names().join(", ")
+                )),
+                Err(e) => lines.push(format!("Prowlarr: FlareSolverr proxy failed: {e}")),
+            }
+        }
+    }
 }
 
 pub(super) fn prowlarr_report(
@@ -264,22 +455,13 @@ pub(super) fn prowlarr_report(
         };
     }
     let mut lines = Vec::new();
-    // FlareSolverr indexer proxy + tag
-    if super::service_enabled(app,"flaresolverr") {
-        let payload=serde_json::json!({"name":"FlareSolverr (NYAMS)","implementation":"FlareSolverr","configContract":"FlareSolverrSettings","tags":[1],"fields":[{"name":"host","value":"http://flaresolverr:8191"},{"name":"requestTimeout","value":60}]});
-        match client.get_json("/indexerproxy"){
-            Ok(v)=>{
-                let exists=v.as_array().is_some_and(|a|a.iter().any(|e|e.get("name").and_then(|n|n.as_str()).is_some_and(|n|n.contains("FlareSolverr (NYAMS)"))));
-                if !exists{
-                    match client.send_json("POST","/indexerproxy",&payload){
-                        Ok(_)=>lines.push("Prowlarr: FlareSolverr proxy wired (tag indexers 'flaresolverr' to use)".into()),
-                        Err(e)=>lines.push(format!("Prowlarr: FlareSolverr proxy failed: {e}")),
-                    }
-                }
-            }
-            Err(e)=>lines.push(format!("Prowlarr: FlareSolverr proxy check failed: {e}")),
-        }
-        let _=client.send_json("POST","/tag",&serde_json::json!({"label":"flaresolverr"}));
+    // Ordering guarantee (LavX sequence): FlareSolverr tag first,
+    // then the indexer proxy carrying that tag, and only then
+    // applications + indexer sync below — an indexer pushed to an
+    // Arr before its proxy/tag exist syncs without them and
+    // tagging after create does not clear its cooldown.
+    if super::service_enabled(app, "flaresolverr") {
+        ensure_flaresolverr_proxy(&client, &mut lines);
     }
     // Prowlarr's own persisted proxy breaks its validation
     // connections to the Arr apps; repair before writing applications.
@@ -391,7 +573,7 @@ pub(super) fn prowlarr_report(
                             synced += 1;
                             changed += 1;
                             lines.push(format!(
-                                "Prowlarr/{}: application updated (fullSync, categories {cats}){}",
+                                "Prowlarr/{}: application updated (fullSync, categories {cats}; changed: apiKey){}",
                                 kind.name(),
                                 retry_note(attempts)
                             ));
@@ -474,8 +656,9 @@ pub(super) fn prowlarr_report(
                         synced += 1;
                         changed += 1;
                         lines.push(format!(
-                            "Prowlarr/{}: application created (fullSync, categories {cats}){}",
+                            "Prowlarr/{}: application created (fullSync, categories {cats}{}){}",
                             kind.name(),
+                            changed_note(&diff_application(&desired, None)),
                             retry_note(attempts)
                         ));
                     }
@@ -502,6 +685,13 @@ pub(super) fn prowlarr_report(
                         continue;
                     }
                 }
+                // Field-level diff vs the actual managed app, so
+                // the report names exactly what drifted (apiKey
+                // by name only, never value).
+                let existing = actual.iter().find(|a| {
+                    a.get("id").and_then(serde_json::Value::as_i64) == Some(id)
+                });
+                let note = changed_note(&diff_application(&desired, existing));
                 let (result, attempts) =
                     prowlarr_write_with_retry(|| client.update_application(id, &payload));
                 match result {
@@ -510,7 +700,7 @@ pub(super) fn prowlarr_report(
                         synced += 1;
                         changed += 1;
                         lines.push(format!(
-                            "Prowlarr/{}: application updated (fullSync, categories {cats}){}",
+                            "Prowlarr/{}: application updated (fullSync, categories {cats}{note}){}",
                             kind.name(),
                             retry_note(attempts)
                         ));
@@ -591,5 +781,146 @@ pub fn sync_prowlarr(app: &App) -> Result<String, String> {
         Err(text)
     } else {
         Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyams_arr::Response;
+    use std::sync::Mutex;
+
+    #[test]
+    fn flaresolverr_tag_id_never_assumed_and_proxy_diff() {
+        // Tag id is looked up, not assumed to be 1.
+        let tags = serde_json::json!([
+            {"id": 1, "label": "anime"},
+            {"id": 7, "label": "FlareSolverr"}
+        ]);
+        assert_eq!(flaresolverr_tag_id(&tags), Some(7));
+        assert_eq!(flaresolverr_tag_id(&serde_json::json!([])), None);
+
+        // Absent proxy = create naming host/timeout/tags.
+        let (change, existing) = flaresolverr_proxy_change(&serde_json::json!([]), 7);
+        assert_eq!(change.kind, ChangeKind::Create);
+        assert!(existing.is_none());
+        assert_eq!(change.field_names(), vec!["host", "requestTimeout", "tags"]);
+
+        // Present but drifted (old guessed tag 1, wrong host):
+        // update naming exactly those fields, not skip-by-name.
+        let actual = serde_json::json!([{
+            "id": 4, "name": "FlareSolverr (NYAMS)", "tags": [1],
+            "fields": [
+                {"name": "host", "value": "http://127.0.0.1:8191"},
+                {"name": "requestTimeout", "value": 60}
+            ]
+        }]);
+        let (change, existing) = flaresolverr_proxy_change(&actual, 7);
+        assert_eq!(change.kind, ChangeKind::Update);
+        assert_eq!(change.id, Some(4));
+        assert_eq!(change.field_names(), vec!["host", "tags"], "{}", change.summary());
+        assert!(existing.is_some());
+
+        // Exact = noop.
+        let actual = serde_json::json!([{
+            "id": 4, "name": "FlareSolverr (NYAMS)", "tags": [7],
+            "fields": [
+                {"name": "host", "value": "http://flaresolverr:8191"},
+                {"name": "requestTimeout", "value": 60}
+            ]
+        }]);
+        let (change, _) = flaresolverr_proxy_change(&actual, 7);
+        assert_eq!(change.kind, ChangeKind::Noop);
+    }
+
+    /// Records (method, url, body); answers tag/proxy routes.
+    struct FakeProwlarr {
+        seen: Mutex<Vec<(String, String, String)>>,
+        tag_exists: bool,
+    }
+
+    impl Transport for FakeProwlarr {
+        fn request(
+            &self,
+            _service: &'static str,
+            method: &str,
+            url: &str,
+            _headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _timeout: Duration,
+        ) -> Result<Response, ApiError> {
+            let body = String::from_utf8_lossy(body.unwrap_or(&[])).to_string();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((method.to_string(), url.to_string(), body));
+            let (status, text) = if url.ends_with("/api/v1/tag") && method == "GET" {
+                if self.tag_exists {
+                    (200, r#"[{"id":7,"label":"flaresolverr"}]"#)
+                } else {
+                    (200, r#"[{"id":1,"label":"anime"}]"#)
+                }
+            } else if url.ends_with("/api/v1/tag") && method == "POST" {
+                (201, r#"{"id":9,"label":"flaresolverr"}"#)
+            } else if url.ends_with("/api/v1/indexerproxy") && method == "GET" {
+                (200, "[]")
+            } else if url.ends_with("/api/v1/indexerproxy") && method == "POST" {
+                (201, "{}")
+            } else {
+                (404, "{}")
+            };
+            Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: text.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn flaresolverr_tag_created_before_proxy_with_real_tag_id() {
+        // Ordering guarantee: GET tag -> POST tag -> GET proxy ->
+        // POST proxy, and the proxy carries the created tag id
+        // (9), never the old guessed 1.
+        let fake = Arc::new(FakeProwlarr {
+            seen: Mutex::new(Vec::new()),
+            tag_exists: false,
+        });
+        let t: Arc<dyn Transport> = fake.clone();
+        let client = ArrClient::new(t, "http://prowlarr:9696", Secret::new("k"), ArrKind::Prowlarr);
+        let mut lines = Vec::new();
+        ensure_flaresolverr_proxy(&client, &mut lines);
+        assert!(lines[0].contains("proxy wired"), "{lines:?}");
+        let seen = fake.seen.lock().unwrap();
+        let order: Vec<(&str, &str)> = seen
+            .iter()
+            .map(|(m, u, _)| (m.as_str(), u.rsplit('/').next().unwrap()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("GET", "tag"),
+                ("POST", "tag"),
+                ("GET", "indexerproxy"),
+                ("POST", "indexerproxy")
+            ]
+        );
+        assert!(seen[3].2.contains(r#""tags":[9]"#), "{}", seen[3].2);
+        drop(seen);
+
+        // Existing tag: no POST /tag, proxy uses its id.
+        let fake = Arc::new(FakeProwlarr {
+            seen: Mutex::new(Vec::new()),
+            tag_exists: true,
+        });
+        let t: Arc<dyn Transport> = fake.clone();
+        let client = ArrClient::new(t, "http://prowlarr:9696", Secret::new("k"), ArrKind::Prowlarr);
+        let mut lines = Vec::new();
+        ensure_flaresolverr_proxy(&client, &mut lines);
+        let seen = fake.seen.lock().unwrap();
+        assert!(!seen.iter().any(|(m, u, _)| m == "POST" && u.ends_with("/tag")));
+        assert!(seen
+            .iter()
+            .any(|(m, u, b)| m == "POST" && u.ends_with("/indexerproxy") && b.contains(r#""tags":[7]"#)));
     }
 }

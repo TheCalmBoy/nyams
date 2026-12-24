@@ -56,6 +56,18 @@ pub(crate) fn corrupt<T>(m: impl Into<String>) -> Result<T> { Err(Error::Corrupt
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry { pub path: String, pub size: u64, pub sha256: String, pub mode: u32 }
 
+/// One included/opt-in/never row stamped into the manifest: what this
+/// backup does and does not contain for one service, so restore (and
+/// the user reading `--verify`) never has to guess. Tokens are short
+/// labels, never paths or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixRow {
+    pub service: String,
+    pub included: Vec<String>,
+    pub opt_in: Vec<String>,
+    pub never: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub format: u32,
@@ -66,10 +78,71 @@ pub struct Manifest {
     pub includes_media: bool,
     pub running_services: Vec<String>,
     pub files: Vec<FileEntry>,
+    /// True when created under the config-only policy (no metadata/
+    /// images/trickplay/cache/logs/transcode under `config/`).
+    /// Enforced on read: a manifest claiming config-only while
+    /// listing such a file is corrupt. Legacy manifests without the
+    /// key parse as `false` (unknown, not enforced).
+    pub config_only: bool,
+    /// Sum of `files[].size`, cross-checked on parse when present.
+    pub total_bytes: u64,
+    /// Included/opt-in/never matrix for the services present.
+    /// Empty only in legacy manifests written before the matrix.
+    pub matrix: Vec<MatrixRow>,
 }
 
 #[derive(Debug)]
-pub struct Created { pub archive: PathBuf, pub sidecar: PathBuf, pub manifest: Manifest, pub skipped_symlinks: Vec<String> }
+pub struct Created {
+    pub archive: PathBuf,
+    pub sidecar: PathBuf,
+    /// `<archive>.COMPLETE` marker written before publish.
+    pub complete_marker: PathBuf,
+    pub manifest: Manifest,
+    pub skipped_symlinks: Vec<String>,
+}
+
+/// Crash-recovery markers beside the archive (Dockhand-style phase
+/// markers): `STARTED` is written before the partial archive,
+/// `COMPLETE` (with the archive sha256) before publish, `STARTED`
+/// removed after publish. Every crash window is therefore visible:
+/// STARTED-only = never published, COMPLETE+STARTED = crashed after
+/// publish (content verification decides), neither = legacy backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerStatus {
+    Missing,
+    StartedOnly,
+    Complete,
+    CompleteAndStarted,
+}
+impl MarkerStatus {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            MarkerStatus::Missing => "no markers (legacy backup)",
+            MarkerStatus::StartedOnly => "STARTED without COMPLETE (incomplete backup)",
+            MarkerStatus::Complete => "COMPLETE marker present",
+            MarkerStatus::CompleteAndStarted => {
+                "COMPLETE+STARTED (crashed after publish; content verified)"
+            }
+        }
+    }
+}
+
+pub fn started_marker_path(archive: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.STARTED", archive.display()))
+}
+pub fn complete_marker_path(archive: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.COMPLETE", archive.display()))
+}
+pub fn marker_status(archive: &Path) -> MarkerStatus {
+    let started = started_marker_path(archive).exists();
+    let complete = complete_marker_path(archive).exists();
+    match (started, complete) {
+        (false, false) => MarkerStatus::Missing,
+        (true, false) => MarkerStatus::StartedOnly,
+        (false, true) => MarkerStatus::Complete,
+        (true, true) => MarkerStatus::CompleteAndStarted,
+    }
+}
 
 pub struct BackupOptions {
     pub install_dir: PathBuf,
@@ -96,6 +169,11 @@ pub struct Preflight {
     pub file_count: usize,
     pub total_bytes: u64,
     pub skipped_symlinks: Vec<String>,
+    /// Matrix rows that will be stamped into the manifest.
+    pub matrix: Vec<MatrixRow>,
+    /// Non-fatal findings (running service with no config in the
+    /// backup, size guard lifted by explicit override, ...).
+    pub warnings: Vec<String>,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -160,6 +238,211 @@ fn config_only_excluded(rel: &str, is_dir: bool) -> bool {
         && parts
             .last()
             .is_some_and(|name| nyams_config::backup_excluded_config_file(name))
+}
+
+/// Never-backed-up labels shared by services with a config dir; each
+/// names a class `config_only_excluded` enforces. Mirrors the matrix
+/// in `nyams_config::backup_policy` (kept in sync by tests there and
+/// here; the config crate does not yet re-export it).
+const MATRIX_NEVER_COMMON: &[&str] = &[
+    "metadata", "images", "trickplay", "cache", "logs", "transcode",
+    "own-backups", "plugin-binaries", "subtitle-sidecars",
+];
+const MATRIX_OPT_IN_MEDIA: &[&str] = &["media-tree(--media)"];
+
+fn matrix_row(service: &str) -> MatrixRow {
+    let (included, opt_in, never): (&[&str], &[&str], &[&str]) = match service {
+        "nyams" => (
+            &[".env", "compose", "custom-services", "settings"],
+            MATRIX_OPT_IN_MEDIA,
+            &["backups", "tmp", "lock", "transcode"],
+        ),
+        "jellyfin" | "ferrofin" | "emby" => (
+            &["database", "settings", "users", "playlists", "plugin-config", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            MATRIX_NEVER_COMMON,
+        ),
+        "plex" => (
+            &["database", "settings", "users", "playlists", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            MATRIX_NEVER_COMMON,
+        ),
+        "silo" => (
+            &["database", "settings", "users", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            MATRIX_NEVER_COMMON,
+        ),
+        "sonarr" | "radarr" | "lidarr" | "prowlarr" | "holyarrs" | "unarr" | "scryer" => (
+            &["database", "config.xml", "settings", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            MATRIX_NEVER_COMMON,
+        ),
+        "bazarr" => (
+            &["database", "config.yaml", "settings", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            &["metadata", "images", "cache", "logs", "restore-staging", "subtitle-sidecars"],
+        ),
+        "seerr" => (
+            &["database", "settings.json", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            MATRIX_NEVER_COMMON,
+        ),
+        "qbittorrent" => (
+            &["config", "session-state", "categories", "secrets"],
+            &["media-tree(--media)", "incomplete-downloads"],
+            &["cache", "logs", "own-backups"],
+        ),
+        "sabnzbd" => (
+            &["sabnzbd.ini", "settings", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            &["cache", "logs", "downloads", "incomplete"],
+        ),
+        "gluetun" => (
+            &["settings", "secrets"],
+            &[],
+            &["server-list", "forwarded-port", "cache", "logs"],
+        ),
+        "recyclarr" => (
+            &["config", "settings", "secrets"],
+            &[],
+            &["resources", "cache", "logs"],
+        ),
+        "unpackerr" => (&["config", "secrets"], &[], &["cache", "logs"]),
+        // Stateless / removed: nothing of theirs is ever backed up.
+        "flaresolverr" => (&[], &[], &["everything(stateless)"]),
+        "watchtower" => (&[], &[], &["everything(removed)"]),
+        _ => (
+            &["database", "settings", "secrets"],
+            MATRIX_OPT_IN_MEDIA,
+            MATRIX_NEVER_COMMON,
+        ),
+    };
+    let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    MatrixRow {
+        service: service.to_string(),
+        included: owned(included),
+        opt_in: owned(opt_in),
+        never: owned(never),
+    }
+}
+
+/// Rows for `nyams` plus every service with files under `config/`
+/// or reported running, sorted. A running service with no config in
+/// the backup still gets a row (its absence is then explicit, and
+/// preflight warns) instead of silently vanishing from the matrix.
+fn matrix_rows<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    running_services: &[String],
+) -> Vec<MatrixRow> {
+    let mut services: std::collections::BTreeSet<String> =
+        running_services.iter().cloned().collect();
+    for path in paths {
+        let mut parts = path.split('/');
+        if let (Some("config"), Some(svc)) = (parts.next(), parts.next()) {
+            services.insert(svc.to_string());
+        }
+    }
+    services.remove("nyams");
+    let mut rows = vec![matrix_row("nyams")];
+    rows.extend(services.iter().map(|s| matrix_row(s)));
+    rows
+}
+
+/// Largest `config/<service>` contributor, for size-guard messages.
+fn largest_service<'a>(sized: impl Iterator<Item = (&'a str, u64)>) -> Option<(String, u64)> {
+    let mut groups: BTreeMap<String, u64> = BTreeMap::new();
+    for (path, size) in sized {
+        let mut parts = path.split('/');
+        if let (Some("config"), Some(svc)) = (parts.next(), parts.next()) {
+            *groups.entry(svc.to_string()).or_default() += size;
+        }
+    }
+    groups.into_iter().max_by_key(|(_, bytes)| *bytes)
+}
+
+fn allow_large_backup() -> bool {
+    std::env::var("NYAMS_BACKUP_ALLOW_LARGE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Fail-closed guards shared by preflight and create, run before
+/// anything is stopped or written:
+/// - config-only backup without `.env` is unrestorable: refuse.
+/// - config-only (no media) backup over the size cap means non-config
+///   leaked into `config/`: refuse, naming the largest service and
+///   the explicit override. Media backups are exempt.
+///
+/// Returns warnings for the caller to surface.
+fn guard_collected(
+    opts: &BackupOptions,
+    total_bytes: u64,
+    paths: &[String],
+    largest: Option<(String, u64)>,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    // Matrix rows are label-token lines; a service name outside that
+    // charset (space, tab, …) would stamp an unparseable manifest.
+    // Refuse at preflight rather than create an unverifiable backup.
+    let mut service_names: Vec<&str> = opts.running_services.iter().map(String::as_str).collect();
+    for path in paths {
+        let mut parts = path.split('/');
+        if let (Some("config"), Some(svc)) = (parts.next(), parts.next()) {
+            service_names.push(svc);
+        }
+    }
+    for svc in service_names {
+        if !valid_matrix_token(svc) {
+            return Err(Error::Refused(format!(
+                "service name {svc:?} cannot be recorded in the backup matrix; \
+                 rename config/{svc} to a plain [A-Za-z0-9._-] name and retry. \
+                 Nothing was stopped or written."
+            )));
+        }
+    }
+    if opts.config_only && !paths.iter().any(|p| p == ".env") {
+        return Err(Error::Refused(
+            "config-only backup would contain no .env; it could not be restored. \
+             Refusing before anything is stopped — check the install dir."
+                .into(),
+        ));
+    }
+    if opts.config_only && !opts.includes_media {
+        let cap = nyams_config::BACKUP_SIZE_WARN_BYTES;
+        if total_bytes > cap {
+            let who = largest
+                .map(|(svc, bytes)| format!(" Largest contributor: config/{svc} ({bytes} bytes)."))
+                .unwrap_or_default();
+            if allow_large_backup() {
+                warnings.push(format!(
+                    "config-only backup is {total_bytes} bytes, over the {cap}-byte \
+                     size guard; proceeding only because NYAMS_BACKUP_ALLOW_LARGE=1.{who}"
+                ));
+            } else {
+                return Err(Error::Refused(format!(
+                    "config-only backup would be {total_bytes} bytes, over the \
+                     {cap}-byte size guard: something that is not configuration \
+                     (metadata/images/downloads) leaked into config/.{who} \
+                     Nothing was stopped or written. Remove the bloat, or set \
+                     NYAMS_BACKUP_ALLOW_LARGE=1 for this run if the size is real \
+                     (e.g. a genuinely huge database)."
+                )));
+            }
+        }
+    }
+    // Running service with no config files in the archive: its state
+    // would not come back on restore. Stateless/removed exempt.
+    for svc in &opts.running_services {
+        if matches!(svc.as_str(), "flaresolverr" | "watchtower") {
+            continue;
+        }
+        let prefix = format!("config/{svc}/");
+        if !paths.iter().any(|p| p.starts_with(&prefix)) {
+            warnings.push(format!(
+                "{svc} is running but has no config files in this backup; \
+                 restoring it would not bring {svc} state back"
+            ));
+        }
+    }
+    Ok(warnings)
 }
 
 type Collected = (Vec<(String, PathBuf, u32)>, Vec<String>);
@@ -365,6 +648,20 @@ fn validate_opts(opts: &BackupOptions) -> Result<()> {
             Err(e) => return Err(io_err(format!("stat {}", taken.display()))(e)),
         }
     }
+    // Orphan markers (archive absent: crashed backup, or archive
+    // deleted by hand) must not block this epoch forever; create
+    // reclaims regular orphan markers. A symlinked/non-regular
+    // marker is planted and refused here, at preflight.
+    for marker in [opts.dest_dir.join(format!("{name}.STARTED")),
+                   opts.dest_dir.join(format!("{name}.COMPLETE"))] {
+        match fs::symlink_metadata(&marker) {
+            Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
+            Ok(_) => return Err(Error::Refused(format!(
+                "marker {} exists and is not a regular file; refusing", marker.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(format!("stat {}", marker.display()))(e)),
+        }
+    }
     Ok(())
 }
 
@@ -391,13 +688,27 @@ pub fn preflight_backup(opts: &BackupOptions) -> Result<Preflight> {
             return Err(Error::Refused(format!("path too long to back up: {rel}")));
         }
     }
+    let paths: Vec<String> = files.iter().map(|(rel, _, _)| rel.clone()).collect();
+    let matrix = matrix_rows(paths.iter().map(String::as_str), &opts.running_services);
+    // Fail-closed guards (size, missing .env) before caller stops stack.
+    let sized: Vec<(&str, u64)> = files
+        .iter()
+        .map(|(rel, path, _)| {
+            (rel.as_str(), fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        })
+        .collect();
+    let warnings = guard_collected(opts, total, &paths, largest_service(sized.into_iter()))?;
     // Exact manifest size: refuse oversize before stopping; create re-checks.
     let mut manifest_bytes = format!(
         "format = 2\nnyams_version = {:?}\ncreated_epoch = {}\ninstall_dir = {:?}\n\
-         media_dir = {:?}\nincludes_media = {}\nrunning_services = {:?}\n",
+         media_dir = {:?}\nincludes_media = {}\nrunning_services = {:?}\n\
+         config_only = {}\ntotal_bytes = {}\n",
         opts.nyams_version, opts.epoch,
         opts.install_dir.to_string_lossy(), opts.media_dir,
-        opts.includes_media, opts.running_services).len();
+        opts.includes_media, opts.running_services, opts.config_only, total).len();
+    for row in &matrix {
+        manifest_bytes += matrix_line(row).len();
+    }
     for (rel, path, mode) in &files {
         let size = fs::metadata(path)
             .map_err(io_err(format!("stat {}", path.display())))?.len();
@@ -411,17 +722,44 @@ pub fn preflight_backup(opts: &BackupOptions) -> Result<Preflight> {
                 files.len())));
         }
     }
-    Ok(Preflight { file_count: files.len(), total_bytes: total, skipped_symlinks: skipped })
+    Ok(Preflight {
+        file_count: files.len(),
+        total_bytes: total,
+        skipped_symlinks: skipped,
+        matrix,
+        warnings,
+    })
+}
+
+fn matrix_line(row: &MatrixRow) -> String {
+    format!(
+        "matrix\t{}\t{}\t{}\t{}\n",
+        row.service,
+        row.included.join(","),
+        row.opt_in.join(","),
+        row.never.join(",")
+    )
 }
 
 fn manifest_text(m: &Manifest) -> String {
     let mut s = String::new();
-    s += &format!("format = {}\nnyams_version = {:?}\ncreated_epoch = {}\ninstall_dir = {:?}\nmedia_dir = {:?}\nincludes_media = {}\nrunning_services = {:?}\n",
-        m.format, m.nyams_version, m.created_epoch, m.install_dir, m.media_dir, m.includes_media, m.running_services);
+    s += &format!("format = {}\nnyams_version = {:?}\ncreated_epoch = {}\ninstall_dir = {:?}\nmedia_dir = {:?}\nincludes_media = {}\nrunning_services = {:?}\nconfig_only = {}\ntotal_bytes = {}\n",
+        m.format, m.nyams_version, m.created_epoch, m.install_dir, m.media_dir, m.includes_media, m.running_services, m.config_only, m.total_bytes);
+    for row in &m.matrix {
+        s += &matrix_line(row);
+    }
     for f in &m.files {
         s += &format!("file\t{}\t{}\t{}\t{:o}\n", f.path, f.size, f.sha256, f.mode);
     }
     s
+}
+
+/// Matrix tokens/service names: label charset only, so a crafted
+/// manifest cannot smuggle tabs/newlines/paths through the matrix.
+fn valid_matrix_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 64
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'(' | b')' | b'/'))
 }
 
 /// Inverse of `{:?}` manifest quoting (quotes/backslashes/newlines).
@@ -519,7 +857,9 @@ fn parse_u64_strict(v: &str) -> Option<u64> {
 fn parse_manifest(text: &str) -> Result<Manifest> {
     let mut m = Manifest { format: 0, nyams_version: String::new(), created_epoch: 0,
         install_dir: String::new(), media_dir: String::new(), includes_media: false,
-        running_services: Vec::new(), files: Vec::new() };
+        running_services: Vec::new(), files: Vec::new(),
+        config_only: false, total_bytes: 0, matrix: Vec::new() };
+    let mut declared_total: Option<u64> = None;
     let mut seen_keys = std::collections::HashSet::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("file\t") {
@@ -538,6 +878,30 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
             check_rel_path(p[0])?;
             m.files.push(FileEntry { path: p[0].into(), size,
                 sha256: p[2].to_ascii_lowercase(), mode });
+        } else if let Some(rest) = line.strip_prefix("matrix\t") {
+            let p: Vec<&str> = rest.split('\t').collect();
+            if p.len() != 4 || !valid_matrix_token(p[0]) {
+                return corrupt(format!("bad manifest matrix line: {line:?}"));
+            }
+            let tokens = |field: &str| -> Result<Vec<String>> {
+                if field.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let out: Vec<String> = field.split(',').map(str::to_string).collect();
+                if out.iter().any(|t| !valid_matrix_token(t)) {
+                    return corrupt(format!("bad manifest matrix token: {line:?}"));
+                }
+                Ok(out)
+            };
+            if m.matrix.iter().any(|r| r.service == p[0]) {
+                return corrupt(format!("duplicate manifest matrix service {:?}", p[0]));
+            }
+            m.matrix.push(MatrixRow {
+                service: p[0].into(),
+                included: tokens(p[1])?,
+                opt_in: tokens(p[2])?,
+                never: tokens(p[3])?,
+            });
         } else if let Some((k, v)) = line.split_once(" = ") {
             if !seen_keys.insert(k) {
                 return corrupt(format!("duplicate manifest key {k:?}"));
@@ -557,6 +921,13 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                     _ => return corrupt("bad includes_media"),
                 },
                 "running_services" => m.running_services = parse_quoted_list(v)?,
+                "config_only" => m.config_only = match v {
+                    "true" => true,
+                    "false" => false,
+                    _ => return corrupt("bad config_only"),
+                },
+                "total_bytes" => declared_total = Some(parse_u64_strict(v)
+                    .ok_or_else(|| Error::Corrupt("bad total_bytes".into()))?),
                 _ => return corrupt(format!("unknown manifest key {k:?}")),
             }
         } else if !line.is_empty() {
@@ -575,9 +946,46 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
         return corrupt("manifest has empty nyams_version/install_dir");
     }
     let mut seen = std::collections::HashSet::new();
+    let mut total: u64 = 0;
     for f in &m.files {
         if !seen.insert(&f.path) { return corrupt(format!("duplicate manifest path {}", f.path)); }
         if f.path == MANIFEST_NAME { return corrupt("manifest lists itself"); }
+        total = total.checked_add(f.size)
+            .ok_or_else(|| Error::Corrupt("manifest file sizes overflow".into()))?;
+        // Config-only is strict on read too: a manifest claiming it
+        // while listing metadata/images/cache under config/ is lying
+        // about what restore would write. Media tree exempt, as at
+        // create time.
+        if m.config_only && config_only_excluded(&f.path, false) {
+            return corrupt(format!(
+                "manifest claims config_only but lists excluded path {}", f.path));
+        }
+    }
+    if let Some(declared) = declared_total {
+        if declared != total {
+            return corrupt(format!(
+                "manifest total_bytes {declared} != sum of file sizes {total}"));
+        }
+    }
+    m.total_bytes = total;
+    // A present matrix must cover nyams + every service with config
+    // in the archive; a partial matrix is a crafted half-truth.
+    // (Absent matrix = legacy manifest, allowed and reported.)
+    if !m.matrix.is_empty() {
+        let covered: std::collections::HashSet<&str> =
+            m.matrix.iter().map(|r| r.service.as_str()).collect();
+        if !covered.contains("nyams") {
+            return corrupt("manifest matrix has no nyams row");
+        }
+        for f in &m.files {
+            let mut parts = f.path.split('/');
+            if let (Some("config"), Some(svc)) = (parts.next(), parts.next()) {
+                if !covered.contains(svc) {
+                    return corrupt(format!(
+                        "manifest matrix does not cover service {svc} present in archive"));
+                }
+            }
+        }
     }
     Ok(m)
 }
@@ -778,6 +1186,17 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// O_EXCL marker write (0600, fsynced): a planted marker/symlink
+/// fails instead of being followed or overwritten.
+fn write_marker(path: &Path, body: &str) -> Result<()> {
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(path).map_err(io_err(format!(
+            "create marker {} (already exists?)", path.display())))?;
+    f.write_all(body.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(io_err(format!("write marker {}", path.display())))
+}
+
 /// Create backup; caller stops/restarts containers, this never touches
 /// them. Destination must already be validated.
 pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
@@ -794,10 +1213,25 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
         let (sha, size) = sha256_file(path)?;
         entries.push(FileEntry { path: rel.clone(), size, sha256: sha, mode: *mode });
     }
+    // Same fail-closed guards as preflight, re-checked on hashed
+    // sizes: a tree that grew past the cap after preflight (or a
+    // caller that skipped preflight) still cannot produce a bloated
+    // or unrestorable config-only archive.
+    let total_bytes: u64 = entries.iter().try_fold(0u64, |acc, e| acc.checked_add(e.size))
+        .ok_or_else(|| Error::Refused("backup size overflow".into()))?;
+    let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+    guard_collected(
+        opts,
+        total_bytes,
+        &paths,
+        largest_service(entries.iter().map(|e| (e.path.as_str(), e.size))),
+    )?;
+    let matrix = matrix_rows(paths.iter().map(String::as_str), &opts.running_services);
     let manifest = Manifest { format: 2, nyams_version: opts.nyams_version.clone(),
         created_epoch: opts.epoch, install_dir: opts.install_dir.to_string_lossy().into(),
         media_dir: opts.media_dir.clone(), includes_media: opts.includes_media,
-        running_services: opts.running_services.clone(), files: entries };
+        running_services: opts.running_services.clone(), files: entries,
+        config_only: opts.config_only, total_bytes, matrix };
     if manifest_text(&manifest).len() > MAX_MANIFEST_BYTES {
         return Err(Error::Refused(format!(
             "backup manifest exceeds {MAX_MANIFEST_BYTES} bytes ({} files); \
@@ -806,14 +1240,33 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
     let name = archive_name(opts);
     let final_path = opts.dest_dir.join(&name);
     let sidecar = opts.dest_dir.join(format!("{name}.sha256"));
+    let started_marker = started_marker_path(&final_path);
+    let complete_marker = complete_marker_path(&final_path);
     // Re-check after hashing: planted symlink/same-second name counts as
     // taken, never followed/overwritten.
     validate_opts(opts)?;
+    // Reclaim orphan markers from a crashed/deleted earlier attempt
+    // at this epoch (validate proved archive absent and any marker
+    // present is a regular file; remove_file never follows links).
+    let _ = fs::remove_file(&started_marker);
+    let _ = fs::remove_file(&complete_marker);
+    // STARTED first: a crash from here on leaves visible evidence of
+    // an incomplete backup instead of a plausible-looking partial.
+    write_marker(&started_marker, &format!(
+        "state=STARTED\nepoch={}\npid={}\nfiles={}\ntotal_bytes={}\n\
+         config_only={}\nincludes_media={}\n",
+        opts.epoch, std::process::id(), manifest.files.len(),
+        manifest.total_bytes, manifest.config_only, manifest.includes_media))?;
     // Pid-unique partial: crashed leftover must not block epoch forever;
     // O_EXCL refuses planted symlink.
     let partial = opts.dest_dir.join(format!("{name}.partial-{}", std::process::id()));
-    let out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial)
-        .map_err(io_err(format!("create {} (already exists?)", partial.display())))?;
+    let out = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial) {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = fs::remove_file(&started_marker);
+            return Err(io_err(format!("create {} (already exists?)", partial.display()))(e));
+        }
+    };
     let result = (|| -> Result<()> {
         let gz = flate2::write::GzEncoder::new(out, flate2::Compression::default());
         // GzBuilder default header: mtime=0 (deterministic).
@@ -845,11 +1298,16 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
         out.sync_all().map_err(io_err("fsync backup"))?;
         Ok(())
     })();
-    if let Err(e) = result { let _ = fs::remove_file(&partial); return Err(e); }
-    // Sidecar first O_EXCL: planted symlink fails, target not truncated,
-    // archive unpublished. Hash .partial; rename keeps bytes.
+    if let Err(e) = result {
+        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(&started_marker);
+        return Err(e);
+    }
+    // Sidecar + COMPLETE first O_EXCL: planted symlink fails, target
+    // not truncated, archive unpublished. Hash .partial; rename keeps
+    // bytes, so COMPLETE's sha256 already names the published archive.
     let publish = (|| -> Result<()> {
-        let (sha, _) = sha256_file(&partial)?;
+        let (sha, archive_bytes) = sha256_file(&partial)?;
         let mut sc = OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(&sidecar).map_err(io_err(format!(
                 "create sidecar {} (already exists?)", sidecar.display())))?;
@@ -860,12 +1318,20 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
             return Err(io_err("write sidecar")(e));
         }
         drop(sc);
+        if let Err(e) = write_marker(&complete_marker, &format!(
+            "state=COMPLETE\nepoch={}\nsha256={sha}\narchive_bytes={archive_bytes}\n\
+             files={}\ntotal_bytes={}\n",
+            opts.epoch, manifest.files.len(), manifest.total_bytes)) {
+            let _ = fs::remove_file(&sidecar);
+            return Err(e);
+        }
         // Publish no-overwrite: hard-link, else no-replace rename (exFAT);
         // plain rename would clobber planted name/symlink.
         match fs::hard_link(&partial, &final_path) {
             Ok(()) => { let _ = fs::remove_file(&partial); }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&sidecar);
+                let _ = fs::remove_file(&complete_marker);
                 return Err(Error::Refused(format!(
                     "{} already exists; refusing to overwrite", final_path.display())));
             }
@@ -873,20 +1339,37 @@ pub fn create_backup(opts: &BackupOptions) -> Result<Created> {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     let _ = fs::remove_file(&sidecar);
+                    let _ = fs::remove_file(&complete_marker);
                     return Err(Error::Refused(format!(
                         "{} already exists; refusing to overwrite", final_path.display())));
                 }
                 Err(e) => {
                     let _ = fs::remove_file(&sidecar);
+                    let _ = fs::remove_file(&complete_marker);
                     return Err(io_err("rename backup into place")(e));
                 }
             },
         }
         Ok(())
     })();
-    if let Err(e) = publish { let _ = fs::remove_file(&partial); return Err(e); }
+    if let Err(e) = publish {
+        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(&started_marker);
+        return Err(e);
+    }
+    // Published + COMPLETE: STARTED has served its purpose. Removal
+    // failure is not fatal (COMPLETE+STARTED reads as crash-after-
+    // publish and content verification decides), so don't fail a
+    // good backup over it.
+    let _ = fs::remove_file(&started_marker);
     fsync_dir(&opts.dest_dir);
-    Ok(Created { archive: final_path, sidecar, manifest, skipped_symlinks: skipped })
+    Ok(Created {
+        archive: final_path,
+        sidecar,
+        complete_marker,
+        manifest,
+        skipped_symlinks: skipped,
+    })
 }
 
 pub(crate) struct Crc32(u32);
@@ -1269,6 +1752,308 @@ fn verify_pass(path: &Path, extract_to: Option<&Path>, expect: Option<&Manifest>
 
 pub fn verify_backup(path: &Path) -> Result<Manifest> { verify_or_extract(path, None) }
 
+/// One entry a restore would refuse, found by [`restore_dry_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsafeEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Restore dry-run report: everything restore's validation phase
+/// would check, with zero mutation (archive only read; nothing
+/// extracted, stopped, prompted or written).
+#[derive(Debug, Clone)]
+pub struct DryRun {
+    /// Parsed manifest when the archive carries a valid one.
+    pub manifest: Option<Manifest>,
+    pub archive_bytes: u64,
+    /// Unsafe entries, capped at 100 stored; `unsafe_count` is total.
+    pub unsafe_entries: Vec<UnsafeEntry>,
+    pub unsafe_count: usize,
+    pub warnings: Vec<String>,
+    pub marker: MarkerStatus,
+    pub sidecar: Option<bool>,
+}
+impl DryRun {
+    /// Safe to proceed to restore's staging/confirm phases.
+    pub fn is_safe(&self) -> bool {
+        self.unsafe_count == 0 && self.manifest.is_some()
+    }
+}
+
+const MAX_UNSAFE_STORED: usize = 100;
+
+fn push_unsafe(list: &mut Vec<UnsafeEntry>, count: &mut usize, path: &str, reason: String) {
+    *count += 1;
+    if list.len() < MAX_UNSAFE_STORED {
+        list.push(UnsafeEntry { path: path.to_string(), reason });
+    }
+}
+
+/// Validate an archive for restore without mutating anything:
+/// sidecar + marker state, full content verification (hashes,
+/// member set, gzip trailer), manifest parse, config-only strictness,
+/// `.env` presence, and — when strict verification fails — a tolerant
+/// rescan that enumerates and counts the unsafe entries instead of
+/// stopping at the first one. Legacy `.zip` failures are reported as
+/// one unsafe entry (its reader is fail-fast; noted in warnings).
+pub fn restore_dry_run(path: &Path) -> Result<DryRun> {
+    let archive_bytes = fs::metadata(path)
+        .map_err(io_err(format!("stat {}", path.display())))?
+        .len();
+    let marker = marker_status(path);
+    let sidecar = sidecar_status(path)?;
+    let mut unsafe_entries: Vec<UnsafeEntry> = Vec::new();
+    let mut unsafe_count = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+
+    if sidecar == Some(false) {
+        push_unsafe(&mut unsafe_entries, &mut unsafe_count, "<sidecar>",
+            "sha256 sidecar mismatch (archive changed or corrupt)".into());
+    }
+    if marker == MarkerStatus::StartedOnly {
+        push_unsafe(&mut unsafe_entries, &mut unsafe_count, "<markers>",
+            "STARTED marker without COMPLETE: backup never finished publishing".into());
+    }
+    // COMPLETE marker must name this archive's actual hash.
+    let complete_path = complete_marker_path(path);
+    if complete_path.exists() {
+        match fs::read_to_string(&complete_path) {
+            Ok(text) => {
+                let recorded = text.lines()
+                    .find_map(|l| l.strip_prefix("sha256="))
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                match sha256_file(path) {
+                    Ok((actual, _)) if recorded == actual => {}
+                    Ok(_) => push_unsafe(&mut unsafe_entries, &mut unsafe_count,
+                        "<markers>", "COMPLETE marker sha256 does not match archive".into()),
+                    Err(e) => push_unsafe(&mut unsafe_entries, &mut unsafe_count,
+                        "<markers>", format!("cannot hash archive for COMPLETE check: {e}")),
+                }
+            }
+            Err(e) => push_unsafe(&mut unsafe_entries, &mut unsafe_count,
+                "<markers>", format!("COMPLETE marker unreadable: {e}")),
+        }
+    }
+
+    let manifest = match verify_backup(path) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            if is_zip(path) {
+                push_unsafe(&mut unsafe_entries, &mut unsafe_count, "<archive>", e.to_string());
+                warnings.push(
+                    "legacy .zip: unsafe-entry enumeration is fail-fast (first problem only)"
+                        .into());
+                None
+            } else {
+                let (m, found, found_count) = scan_tar_unsafe(path);
+                if found_count == 0 {
+                    // Scanner found nothing itemizable (e.g. gzip
+                    // trailer): the strict error is the finding.
+                    push_unsafe(&mut unsafe_entries, &mut unsafe_count,
+                        "<archive>", e.to_string());
+                } else {
+                    // Scanner total may exceed stored cap; count it
+                    // exactly, store only up to the cap.
+                    unsafe_count += found_count;
+                    for entry in found {
+                        if unsafe_entries.len() < MAX_UNSAFE_STORED {
+                            unsafe_entries.push(entry);
+                        }
+                    }
+                }
+                m
+            }
+        }
+    };
+
+    if let Some(m) = &manifest {
+        if !m.files.iter().any(|f| f.path == ".env") {
+            push_unsafe(&mut unsafe_entries, &mut unsafe_count, ".env",
+                "backup contains no .env; not a complete nyams backup".into());
+        }
+        if m.matrix.is_empty() {
+            warnings.push(
+                "legacy manifest without included/opt-in/never matrix".into());
+        }
+        if !m.config_only && m.format == 2 {
+            warnings.push(
+                "manifest does not claim config-only; metadata/images may be inside".into());
+        }
+        if m.config_only && !m.includes_media
+            && m.total_bytes > nyams_config::BACKUP_SIZE_WARN_BYTES
+        {
+            warnings.push(format!(
+                "config-only backup is {} bytes, over the {}-byte size guard \
+                 (created with NYAMS_BACKUP_ALLOW_LARGE=1, or before the guard)",
+                m.total_bytes, nyams_config::BACKUP_SIZE_WARN_BYTES));
+        }
+        if m.includes_media {
+            warnings.push(
+                "backup includes the media tree; restore replaces media too".into());
+        }
+    }
+    if marker == MarkerStatus::Missing {
+        warnings.push("no STARTED/COMPLETE markers (legacy backup)".into());
+    }
+    Ok(DryRun {
+        manifest,
+        archive_bytes,
+        unsafe_entries,
+        unsafe_count,
+        warnings,
+        marker,
+        sidecar,
+    })
+}
+
+/// Tolerant tar rescan for dry-run diagnosis: walk every member,
+/// collecting problems instead of failing at the first. Bounded:
+/// member data is hashed to a sink under a byte budget derived from
+/// the manifest (or a fixed cap without one), so a crafted archive
+/// cannot make the scan expand without limit. Read-only.
+fn scan_tar_unsafe(path: &Path) -> (Option<Manifest>, Vec<UnsafeEntry>, usize) {
+    let mut entries: Vec<UnsafeEntry> = Vec::new();
+    let mut count = 0usize;
+    let bad = |entries: &mut Vec<UnsafeEntry>, count: &mut usize, p: &str, r: String| {
+        push_unsafe(entries, count, p, r);
+    };
+    let (mut meter, _trailer) = match open_gzip(path) {
+        Ok(v) => v,
+        Err(e) => {
+            bad(&mut entries, &mut count, "<archive>", e.to_string());
+            return (None, entries, count);
+        }
+    };
+    let mut manifest: Option<Manifest> = None;
+    let mut budget: u64 = 256 * 1024 * 1024;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pending_path: Option<String> = None;
+    let mut first = true;
+    loop {
+        let mut member = match read_header(&mut meter) {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(e) => {
+                bad(&mut entries, &mut count, "<archive>", e.to_string());
+                break;
+            }
+        };
+        if member.typeflag == b'x' {
+            // Pax header: validate like the strict reader, then the
+            // next member carries the real path.
+            if member.size > (MAX_PATH_BYTES + 64) as u64 {
+                bad(&mut entries, &mut count, &member.path,
+                    "pax header implausibly large".into());
+                break;
+            }
+            let mut data = Vec::with_capacity(member.size as usize);
+            if copy_stream(&mut meter, &mut data, member.size, None).is_err()
+                || skip_pad(&mut meter, member.size).is_err()
+            {
+                bad(&mut entries, &mut count, &member.path, "truncated pax header".into());
+                break;
+            }
+            match parse_pax_path(&data) {
+                Ok(p) => pending_path = Some(p),
+                Err(e) => bad(&mut entries, &mut count, &member.path, e.to_string()),
+            }
+            continue;
+        }
+        if let Some(p) = pending_path.take() {
+            member.path = p;
+        }
+        let is_manifest = first && member.path == MANIFEST_NAME;
+        first = false;
+        if member.size > budget {
+            bad(&mut entries, &mut count, &member.path, format!(
+                "member size {} exceeds dry-run scan budget; not scanned further",
+                member.size));
+            break;
+        }
+        budget -= member.size;
+        // Read+hash the member whatever its problems are, so the
+        // scan stays in sync for the next header.
+        let mut body: Vec<u8> = Vec::new();
+        let mut hash = Sha256::new();
+        let read_ok = if is_manifest && member.size <= MAX_MANIFEST_BYTES as u64 {
+            copy_stream(&mut meter, &mut body, member.size, Some(&mut hash)).is_ok()
+        } else {
+            copy_stream(&mut meter, &mut io::sink(), member.size, Some(&mut hash)).is_ok()
+        };
+        if !read_ok || skip_pad(&mut meter, member.size).is_err() {
+            bad(&mut entries, &mut count, &member.path, "truncated member data".into());
+            break;
+        }
+        if is_manifest {
+            match String::from_utf8(body)
+                .map_err(|_| Error::Corrupt("manifest not utf8".into()))
+                .and_then(|text| parse_manifest(&text))
+            {
+                Ok(m) => {
+                    budget = budget.max(m.total_bytes.saturating_add(16 * 1024 * 1024));
+                    manifest = Some(m);
+                }
+                Err(e) => bad(&mut entries, &mut count, MANIFEST_NAME, e.to_string()),
+            }
+            continue;
+        }
+        if manifest.is_none() && seen.is_empty() {
+            bad(&mut entries, &mut count, &member.path,
+                format!("first member is not {MANIFEST_NAME}; no valid manifest"));
+        }
+        if !matches!(member.typeflag, b'0' | 0) {
+            bad(&mut entries, &mut count, &member.path, format!(
+                "member type {:?}; only regular files allowed", member.typeflag as char));
+        }
+        if let Err(e) = check_rel_path(&member.path) {
+            bad(&mut entries, &mut count, &member.path, e.to_string());
+        }
+        if member.mode & !0o777 != 0 {
+            bad(&mut entries, &mut count, &member.path, format!(
+                "setuid/sticky mode {:o}", member.mode));
+        }
+        if !seen.insert(member.path.clone()) {
+            bad(&mut entries, &mut count, &member.path, "duplicate member".into());
+        }
+        if let Some(m) = &manifest {
+            match m.files.iter().find(|f| f.path == member.path) {
+                None => bad(&mut entries, &mut count, &member.path,
+                    "member not in manifest".into()),
+                Some(entry) => {
+                    if entry.size != member.size {
+                        bad(&mut entries, &mut count, &member.path, format!(
+                            "size {} != manifest {}", member.size, entry.size));
+                    }
+                    if entry.mode != member.mode {
+                        bad(&mut entries, &mut count, &member.path, format!(
+                            "mode {:o} != manifest {:o}", member.mode, entry.mode));
+                    }
+                    if hex(&hash.finalize()) != entry.sha256 {
+                        bad(&mut entries, &mut count, &member.path,
+                            "sha256 mismatch".into());
+                    }
+                    if m.config_only && config_only_excluded(&member.path, false) {
+                        bad(&mut entries, &mut count, &member.path,
+                            "config-only backup contains excluded path".into());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(m) = &manifest {
+        for f in &m.files {
+            if !seen.contains(&f.path) {
+                bad(&mut entries, &mut count, &f.path,
+                    "listed in manifest but missing from archive".into());
+            }
+        }
+    }
+    (manifest, entries, count)
+}
+
 /// Ok(true)=matches, Ok(false)=mismatch, Ok(None)=no sidecar.
 pub fn sidecar_status(archive: &Path) -> Result<Option<bool>> {
     // Always `<archive>.sha256`; with_extension would name a plantable
@@ -1298,7 +2083,12 @@ pub fn sidecar_status(archive: &Path) -> Result<Option<bool>> {
 }
 
 #[derive(Debug)]
-pub struct Listed { pub path: PathBuf, pub size: u64, pub sidecar: Option<bool> }
+pub struct Listed {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sidecar: Option<bool>,
+    pub marker: MarkerStatus,
+}
 pub fn list_backups(dir: &Path, check_hashes: bool) -> Result<Vec<Listed>> {
     let mut out = Vec::new();
     if !dir.exists() { return Ok(out); }
@@ -1312,7 +2102,8 @@ pub fn list_backups(dir: &Path, check_hashes: bool) -> Result<Vec<Listed>> {
             && md.as_ref().is_some_and(|m| m.is_file())
         {
             out.push(Listed { size: md.map(|m| m.len()).unwrap_or(0),
-                sidecar: if check_hashes { sidecar_status(&p)? } else { None }, path: p });
+                sidecar: if check_hashes { sidecar_status(&p)? } else { None },
+                marker: marker_status(&p), path: p });
         }
     }
     out.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
@@ -1355,6 +2146,7 @@ mod tests {
                 path: "a.txt".into(), size: 1,
                 sha256: "A".repeat(64), mode: 0o644,
             }],
+            config_only: true, total_bytes: 1, matrix: vec![matrix_row("nyams")],
         };
         let parsed = parse_manifest(&manifest_text(&m)).unwrap();
         assert_eq!(parsed.nyams_version, m.nyams_version);
@@ -1418,6 +2210,7 @@ mod tests {
             includes_media: false, running_services: vec![],
             files: vec![FileEntry { path: "a.txt".into(), size: 1,
                 sha256: "a".repeat(64), mode: 0o644 }],
+            config_only: false, total_bytes: 1, matrix: Vec::new(),
         };
         let text = manifest_text(&m);
         assert!(parse_manifest(&text).is_ok());
@@ -1451,5 +2244,182 @@ mod tests {
             .map(|(i, &b)| if (148..156).contains(&i) { b' ' as u64 } else { b as u64 })
             .sum();
         assert_eq!(stored, sum);
+    }
+
+    fn seed_install(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir()
+            .join(format!("nyams-bk-matrix-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let dest = root.join("backups");
+        fs::create_dir_all(install.join("config/sonarr")).unwrap();
+        fs::create_dir_all(install.join("config/jellyfin/metadata")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(install.join(".env"), "SECRET=x\n").unwrap();
+        fs::write(install.join("config/sonarr/config.xml"), "<c/>").unwrap();
+        fs::write(install.join("config/sonarr/sonarr.db"), "db").unwrap();
+        fs::write(install.join("config/jellyfin/library.db"), "db").unwrap();
+        fs::write(install.join("config/jellyfin/metadata/poster.jpg"), "jpg").unwrap();
+        (root, install, dest)
+    }
+    fn opts(install: &Path, dest: &Path) -> BackupOptions {
+        BackupOptions {
+            install_dir: install.to_path_buf(),
+            dest_dir: dest.to_path_buf(),
+            media_dir: "/media".into(),
+            includes_media: false,
+            running_services: vec!["sonarr".into(), "jellyfin".into(), "radarr".into()],
+            nyams_version: "test".into(),
+            epoch: 1_700_000_100,
+            exclude: vec!["backups".into()],
+            config_only: true,
+            media_root: None,
+        }
+    }
+
+    #[test]
+    fn matrix_stamped_and_config_only_strict() {
+        let (root, install, dest) = seed_install("stamp");
+        let pre = preflight_backup(&opts(&install, &dest)).unwrap();
+        // radarr running but no config: warned, still in matrix.
+        assert!(pre.warnings.iter().any(|w| w.contains("radarr")), "{:?}", pre.warnings);
+        let created = create_backup(&opts(&install, &dest)).unwrap();
+        let m = verify_backup(&created.archive).unwrap();
+        assert!(m.config_only);
+        assert_eq!(m.total_bytes, m.files.iter().map(|f| f.size).sum::<u64>());
+        assert!(!m.files.iter().any(|f| f.path.contains("metadata")),
+            "metadata must never enter a config-only backup");
+        let services: Vec<&str> = m.matrix.iter().map(|r| r.service.as_str()).collect();
+        assert_eq!(services, ["nyams", "jellyfin", "radarr", "sonarr"]);
+        let sonarr = m.matrix.iter().find(|r| r.service == "sonarr").unwrap();
+        assert!(sonarr.included.contains(&"database".to_string()));
+        assert!(sonarr.opt_in.iter().any(|t| t.contains("--media")));
+        assert!(sonarr.never.contains(&"metadata".to_string()));
+        // Markers: COMPLETE present naming the archive, STARTED gone.
+        assert_eq!(marker_status(&created.archive), MarkerStatus::Complete);
+        assert!(created.complete_marker.is_file());
+        assert!(!started_marker_path(&created.archive).exists());
+        let marker = fs::read_to_string(&created.complete_marker).unwrap();
+        assert!(marker.contains("state=COMPLETE"), "{marker}");
+        // Dry-run of a good backup: safe, no mutation.
+        let before = fs::read(&created.archive).unwrap();
+        let dry = restore_dry_run(&created.archive).unwrap();
+        assert!(dry.is_safe(), "{dry:?}");
+        assert_eq!(dry.unsafe_count, 0);
+        assert_eq!(fs::read(&created.archive).unwrap(), before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_guard_and_missing_env_fail_closed() {
+        let (root, install, dest) = seed_install("guard");
+        // Missing .env: unrestorable config-only backup refused.
+        fs::remove_file(install.join(".env")).unwrap();
+        let err = preflight_backup(&opts(&install, &dest)).unwrap_err();
+        assert!(err.to_string().contains(".env"), "{err}");
+        assert!(create_backup(&opts(&install, &dest)).is_err());
+        fs::write(install.join(".env"), "SECRET=x\n").unwrap();
+        // Oversize config tree: sparse file past the cap, refused at
+        // preflight naming the service + override. (Sparse: no real
+        // 512MiB write; guard reads metadata size.)
+        let big = install.join("config/sonarr/huge.db");
+        let f = File::create(&big).unwrap();
+        f.set_len(nyams_config::BACKUP_SIZE_WARN_BYTES + 1).unwrap();
+        drop(f);
+        let err = preflight_backup(&opts(&install, &dest)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("size guard") && msg.contains("sonarr")
+            && msg.contains("NYAMS_BACKUP_ALLOW_LARGE"), "{msg}");
+        assert!(create_backup(&opts(&install, &dest)).is_err());
+        // Nothing published, no markers left behind.
+        assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dry_run_counts_unsafe_entries_without_mutating() {
+        let (root, install, dest) = seed_install("dryrun");
+        let created = create_backup(&opts(&install, &dest)).unwrap();
+        // Craft a hostile archive: manifest lies about config-only,
+        // lists a metadata file + missing .env is fine here; members
+        // include ../evil, a symlink-type member and a hash lie.
+        let evil: &[u8] = b"pwned";
+        let sha = |d: &[u8]| hex(&Sha256::digest(d));
+        let manifest = format!(
+            "format = 2\nnyams_version = \"x\"\ncreated_epoch = 1\n\
+             install_dir = \"/x\"\nmedia_dir = \"/m\"\nincludes_media = false\n\
+             running_services = []\nconfig_only = true\ntotal_bytes = {}\n\
+             matrix\tnyams\t.env\t\tbackups\n\
+             file\t.env\t3\t{}\t600\n\
+             file\tconfig/jellyfin/metadata/poster.jpg\t{}\t{}\t644\n\
+             file\tgone.txt\t4\t{}\t644\n",
+            3 + evil.len() + 4, sha(b"env"), evil.len(), sha(evil), sha(b"gone"));
+        let mut tar = Vec::new();
+        let member = |tar: &mut Vec<u8>, name: &str, data: &[u8], typeflag: u8, mode: u32| {
+            tar_header_raw(tar, name, "", data.len() as u64, mode, 0, typeflag).unwrap();
+            tar.extend_from_slice(data);
+            tar_pad(tar, data.len() as u64).unwrap();
+        };
+        member(&mut tar, MANIFEST_NAME, manifest.as_bytes(), b'0', 0o600);
+        member(&mut tar, ".env", b"env", b'0', 0o600);
+        member(&mut tar, "config/jellyfin/metadata/poster.jpg", evil, b'0', 0o644);
+        member(&mut tar, "../evil", evil, b'0', 0o600);
+        member(&mut tar, "link", evil, b'2', 0o777);
+        tar.extend_from_slice(&[0u8; BLOCK * 2]);
+        let hostile = root.join("hostile.tar.gz");
+        {
+            let f = File::create(&hostile).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            gz.write_all(&tar).unwrap();
+            gz.finish().unwrap();
+        }
+        let before = fs::read(&hostile).unwrap();
+        let dry = restore_dry_run(&hostile).unwrap();
+        assert!(!dry.is_safe());
+        // Manifest itself is corrupt (config-only lie) so members are
+        // additionally unverifiable; at minimum the traversal, link
+        // type and manifest problems are each counted, not just one.
+        assert!(dry.unsafe_count >= 3, "{dry:?}");
+        let reasons: Vec<&str> = dry.unsafe_entries.iter().map(|e| e.reason.as_str()).collect();
+        assert!(reasons.iter().any(|r| r.contains("unsafe") || r.contains("config_only")
+            || r.contains("excluded")), "{reasons:?}");
+        assert_eq!(fs::read(&hostile).unwrap(), before, "dry-run must not mutate");
+        // STARTED-only marker makes even a good archive unsafe.
+        fs::write(started_marker_path(&created.archive), "state=STARTED\n").unwrap();
+        fs::remove_file(&created.complete_marker).unwrap();
+        let dry = restore_dry_run(&created.archive).unwrap();
+        assert!(!dry.is_safe());
+        assert!(dry.unsafe_entries.iter().any(|e| e.reason.contains("STARTED")), "{dry:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_matrix_tampering_rejected() {
+        let m = Manifest {
+            format: 2, nyams_version: "x".into(), created_epoch: 1,
+            install_dir: "/x".into(), media_dir: "/m".into(), includes_media: false,
+            running_services: vec![],
+            files: vec![FileEntry { path: "config/sonarr/config.xml".into(), size: 1,
+                sha256: "a".repeat(64), mode: 0o644 }],
+            config_only: true, total_bytes: 1, matrix: vec![matrix_row("nyams")],
+        };
+        // Matrix does not cover sonarr present in archive.
+        assert!(parse_manifest(&manifest_text(&m)).is_err());
+        let mut m2 = m.clone();
+        m2.matrix.push(matrix_row("sonarr"));
+        assert!(parse_manifest(&manifest_text(&m2)).is_ok());
+        // total_bytes lie.
+        let text = manifest_text(&m2).replace("total_bytes = 1", "total_bytes = 2");
+        assert!(parse_manifest(&text).is_err());
+        // Config-only lie: excluded path listed.
+        let mut m3 = m2.clone();
+        m3.files[0].path = "config/sonarr/metadata/poster.jpg".into();
+        assert!(parse_manifest(&manifest_text(&m3)).is_err());
+        // Legacy manifest (no new keys) still parses, matrix empty.
+        let legacy = "format = 2\nnyams_version = \"x\"\ncreated_epoch = 1\n\
+            install_dir = \"/x\"\nmedia_dir = \"/m\"\nincludes_media = false\n\
+            running_services = []\n";
+        let parsed = parse_manifest(legacy).unwrap();
+        assert!(parsed.matrix.is_empty() && !parsed.config_only);
     }
 }

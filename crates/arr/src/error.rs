@@ -411,16 +411,6 @@ pub fn summarize_error_body(body: &[u8]) -> String {
     truncate_chars(&redact_credentials(text), 512)
 }
 
-/// Retryable readiness errors: not listening yet / booting gateway.
-/// Auth, redirects, other 4xx, malformed bodies fail fast.
-pub(super) fn is_transient_readiness_error(e: &ApiError) -> bool {
-    match e {
-        ApiError::Unreachable { .. } => true,
-        ApiError::Http { status, .. } => matches!(status, 429 | 502 | 503 | 504),
-        _ => false,
-    }
-}
-
 pub(super) fn check_status(service: &'static str, status: u16, body: &[u8]) -> ApiResult<()> {
     match status {
         200..=299 => Ok(()),

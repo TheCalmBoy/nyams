@@ -5,6 +5,7 @@
 mod backup_policy;
 mod config;
 mod envfile;
+mod manifest;
 mod registry;
 mod qbittorrent;
 mod proxy;
@@ -15,10 +16,17 @@ pub use config::{
     DetectedLayout, Mode, EXTRA_KNOWN_KEYS,
 };
 pub use envfile::{atomic_write, parse_env, Entry, ParseOutcome};
+pub use manifest::{
+    service_manifest, FormField, FormFieldType, Grade, Migration, MigrationKind, Resources,
+    ServiceManifest, SERVICE_MANIFESTS,
+};
 pub use registry::{
-    allocate_media_ports, lan_opt_in_services, media_server_spec, parse_lan_services,
-    service_spec, MediaServer, MediaServerSpec, ServiceSpec, MEDIA_PORT_CLUSTER_BASE,
-    MEDIA_SERVER_REGISTRY, SERVICE_REGISTRY,
+    allocate_media_ports, lan_opt_in_services, media_server_spec, parse_connections,
+    parse_lan_services, providers_for, render_connections, resolve_connections, role_provider,
+    service_roles, service_spec, ConnectionChoice, ConnectionOverride, ConnectionSource,
+    Dependency, MediaServer, MediaServerSpec, Role, RoleProvider, ServiceSpec,
+    CATALOG_SERVICES, MEDIA_PORT_CLUSTER_BASE, MEDIA_SERVER_REGISTRY, ROLE_PROVIDERS,
+    SERVICE_REGISTRY,
 };
 pub use qbittorrent::{
     detect_qbittorrent_local_config, detect_qbittorrent_local_config_in,
@@ -28,7 +36,8 @@ pub use qbittorrent::{
 };
 
 pub use backup_policy::{
-    backup_excluded_config_file, backup_excluded_dir, BACKUP_EXCLUDE_CONFIG_SUFFIXES,
-    BACKUP_EXCLUDE_DIR_NAMES, BACKUP_SIZE_WARN_BYTES,
+    backup_excluded_config_file, backup_excluded_dir, backup_matrix_for, classify_backup_path,
+    BackupClass, ServiceBackupMatrix, BACKUP_EXCLUDE_CONFIG_SUFFIXES, BACKUP_EXCLUDE_DIR_NAMES,
+    BACKUP_SIZE_WARN_BYTES, MATRIX_NEVER_COMMON, MATRIX_OPT_IN_COMMON, SERVICE_BACKUP_MATRIX,
 };
 pub use proxy::{cast_proxies, cast_service_proxies, container_host, parse_proxies, parse_service_proxies, resolve_service_proxies, Proxy, NO_PROXY, PROXY_SERVICES};

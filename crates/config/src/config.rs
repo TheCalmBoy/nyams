@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::envfile::{atomic_write, parse_env, quote_value, MAX_FILE_BYTES};
 use crate::proxy::{cast_proxies, cast_service_proxies};
 use crate::registry::{
-    allocate_media_ports, parse_lan_services, service_spec, MediaServer,
+    allocate_media_ports, parse_connections, parse_lan_services, render_connections,
+    resolve_connections, service_spec, ConnectionChoice, ConnectionOverride, MediaServer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +260,13 @@ fn cast_arr_stack(v: &str) -> Result<String, String> {
         _ => Err(format!("expected arr, holyarrs, unarr or scryer, got {:?}", v.trim())),
     }
 }
+/// `CONNECTIONS` pins, stored canonicalized; empty = every dependent
+/// follows its role default (primary / first enabled). Validation is
+/// the registry's — static impossibilities error at load, a pin to a
+/// disabled provider does not (kept for re-enable, resolver warns).
+fn cast_connections(v: &str) -> Result<String, String> {
+    Ok(render_connections(&parse_connections(v)?))
+}
 fn cast_holyarrs_metadata(v: &str) -> Result<String, String> {
     match v.trim().to_ascii_lowercase().as_str() {
         s @ ("own" | "full") => Ok(s.to_string()),
@@ -343,6 +351,12 @@ fn r_primary_media_server(v: &Option<MediaServer>) -> Option<String> {
 fn r_opt_port(v: &Option<u16>) -> Option<String> {
     v.map(|n| n.to_string())
 }
+/// Unset optional string key: omitted on render, so adding the key
+/// to the schema never rewrites an existing `.env` that lacks it.
+#[allow(clippy::ptr_arg)]
+fn r_opt_string(v: &String) -> Option<String> {
+    if v.is_empty() { None } else { Some(v.clone()) }
+}
 
 // Schema table: field, KEY, type, default(ctx), cast, render, secret.
 // Render returns None to omit an unset optional key.
@@ -385,6 +399,16 @@ macro_rules! schema {
 
             pub fn known_keys() -> &'static [&'static str] {
                 Self::KNOWN_KEYS
+            }
+
+            /// Schema redaction flag for a key — the manifest's
+            /// per-field `secret` must match this (tested), so the
+            /// settings form can never render a secret unmasked.
+            pub fn is_secret_key(key: &str) -> bool {
+                match key {
+                    $( $key => $secret, )*
+                    _ => false,
+                }
             }
 
             fn set(&mut self, key: &str, value: &str) -> Result<bool, String> {
@@ -475,6 +499,11 @@ schema! {
     unarr_enabled, "UNARR_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     scryer_enabled, "SCRYER_ENABLED", bool, |_: &DefaultsCtx| false, cast_bool, some(r_bool), false;
     primary_arr_stack, "PRIMARY_ARR_STACK", String, |_: &DefaultsCtx| "arr".into(), cast_arr_stack, some(r_str), false;
+    // Per-dependent provider pins (`seerr.media-server=ferrofin`);
+    // unset = follow primary/first-enabled. Omitted when empty, so
+    // existing .env files render byte-identical and an older binary
+    // preserves the key as unknown on rollback.
+    connections, "CONNECTIONS", String, |_: &DefaultsCtx| String::new(), cast_connections, r_opt_string, false;
     holyarrs_port, "HOLYARRS_PORT", Option<u16>, |_: &DefaultsCtx| None, cast_opt_port, r_opt_port, false;
     scryer_port, "SCRYER_PORT", Option<u16>, |_: &DefaultsCtx| None, cast_opt_port, r_opt_port, false;
     holyarrs_metadata_mode, "HOLYARRS_METADATA_MODE", String, |_: &DefaultsCtx| "own".into(), cast_holyarrs_metadata, some(r_str), false;
@@ -861,6 +890,16 @@ impl Config {
                 self.dashboard_host
             ));
         }
+        // Degraded Connections resolution is a warning, never a load
+        // failure: pins to disabled providers and unsupported
+        // primaries must stay fixable from Settings.
+        if let Ok(choices) = self.resolve_connections() {
+            for choice in choices {
+                if let Some(warning) = choice.warning {
+                    self.warnings.push(warning);
+                }
+            }
+        }
         for (key, _, line) in &self.unknown {
             if EXTRA_KNOWN_KEYS.contains(&key.as_str()) {
                 continue; // known, owned elsewhere; not a typo
@@ -1040,6 +1079,57 @@ impl Config {
             &self.effective_enabled_media_servers(),
             self.seerr_enabled,
         )
+    }
+
+    /// Validated `CONNECTIONS` pins. Errors only when the field was
+    /// mutated directly to an invalid value, bypassing the cast.
+    pub fn connection_overrides(&self) -> Result<Vec<ConnectionOverride>, String> {
+        parse_connections(&self.connections)
+    }
+
+    /// Resolved provider per enabled dependent/role — the one
+    /// resolver dashboard and reconcile share. Membership truth:
+    /// media set only while the global toggle is on (dormant media
+    /// provides nothing), non-media by their enabled flags
+    /// (external-mode services still provide; reconcile wires them).
+    pub fn resolve_connections(&self) -> Result<Vec<ConnectionChoice>, String> {
+        let mut enabled: BTreeSet<&str> = BTreeSet::new();
+        if self.media_server_enabled {
+            for server in self.effective_enabled_media_servers() {
+                enabled.insert(server.as_str());
+            }
+        }
+        for (name, on) in [
+            ("sonarr", self.sonarr_enabled),
+            ("radarr", self.radarr_enabled),
+            ("lidarr", self.lidarr_enabled),
+            ("bazarr", self.bazarr_enabled),
+            ("prowlarr", self.prowlarr_enabled),
+            ("qbittorrent", self.qbittorrent_enabled),
+            ("sabnzbd", self.sabnzbd_enabled),
+            ("flaresolverr", self.flaresolverr_enabled),
+            ("seerr", self.seerr_enabled),
+            ("unpackerr", self.unpackerr_enabled),
+            ("recyclarr", self.recyclarr_enabled),
+            ("holyarrs", self.holyarrs_enabled),
+            ("unarr", self.unarr_enabled),
+            ("scryer", self.scryer_enabled),
+        ] {
+            if on {
+                enabled.insert(name);
+            }
+        }
+        let primary_media = if self.media_server_enabled {
+            self.effective_primary_media_server().map(|s| s.as_str())
+        } else {
+            None
+        };
+        Ok(resolve_connections(
+            &enabled,
+            primary_media,
+            &self.primary_arr_stack,
+            &self.connection_overrides()?,
+        ))
     }
 
     /// Normalize media keys and persist allocator assignments. Idempotent.

@@ -282,6 +282,206 @@ fn fields_match(obj: &Map<String, Value>, fields: &[(String, Value)]) -> bool {
     })
 }
 
+/// One field that would change. `before`/`after` are display-safe:
+/// secret-named values and URL userinfo are redacted at diff time,
+/// so a `Change` can be logged/Debug-printed/shown in a plan
+/// preview without leaking the credentials it carries.
+#[derive(Clone, PartialEq, Debug)]
+pub struct FieldChange {
+    pub field: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChangeKind {
+    Create,
+    Update,
+    Noop,
+}
+
+/// Desired-vs-actual diff for one managed resource: what apply
+/// would do, field by field. This is the anti-skip-by-name record
+/// (LavX flaw): an existing object whose host/category/secret
+/// drifted is an `Update` naming those fields, never "already
+/// there". Foreign/unmanaged objects are never diffed into an
+/// update by callers — planners decide ownership, this only diffs.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Change {
+    pub kind: ChangeKind,
+    pub resource: String,
+    pub id: Option<i64>,
+    pub fields: Vec<FieldChange>,
+}
+
+impl Change {
+    pub fn is_noop(&self) -> bool {
+        self.kind == ChangeKind::Noop
+    }
+    pub fn field_names(&self) -> Vec<&str> {
+        self.fields.iter().map(|f| f.field.as_str()).collect()
+    }
+    /// `update download client #7: host 127.0.0.1 -> qbittorrent,
+    /// password <redacted> -> <redacted>`; noop names the resource.
+    pub fn summary(&self) -> String {
+        let verb = match self.kind {
+            ChangeKind::Create => "create",
+            ChangeKind::Update => "update",
+            ChangeKind::Noop => "already correct",
+        };
+        let id = self.id.map(|id| format!(" #{id}")).unwrap_or_default();
+        if self.fields.is_empty() {
+            return format!("{verb} {}{id}", self.resource);
+        }
+        let show = |v: &Option<Value>| match v {
+            None => "(absent)".to_string(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        };
+        let parts: Vec<String> = self
+            .fields
+            .iter()
+            .map(|f| format!("{} {} -> {}", f.field, show(&f.before), show(&f.after)))
+            .collect();
+        format!("{verb} {}{id}: {}", self.resource, parts.join(", "))
+    }
+}
+
+/// Counts line for a reconcile pass, LavX-style: how much was
+/// fixed vs already correct, so a no-op run reads as verified,
+/// not as skipped.
+pub fn summarize_changes(changes: &[Change]) -> String {
+    let count = |kind: ChangeKind| changes.iter().filter(|c| c.kind == kind).count();
+    format!(
+        "{} to create, {} to update, {} already correct",
+        count(ChangeKind::Create),
+        count(ChangeKind::Update),
+        count(ChangeKind::Noop)
+    )
+}
+
+fn display_value(field: &str, value: &Value) -> Value {
+    if is_secret_field(field) {
+        return Value::String("<redacted>".into());
+    }
+    match redact_value(value) {
+        Value::String(s) => {
+            Value::String(super::error::redact_url_userinfo(&s))
+        }
+        other => other,
+    }
+}
+
+/// Diff desired `fields` against one actual object (`None` =
+/// absent, a create). Actual values are read from the Servarr
+/// `fields` array first, then top-level keys (enable, syncLevel,
+/// mapping paths). Comparison reuses planner tolerance (masked
+/// secrets, string ports, urlBase/host spellings, absent-default),
+/// so the diff never disagrees with the planner's noop decision
+/// for the same fields. Desired field order is preserved — for
+/// `syncCategories` that order is itself desired state (anime
+/// 5070 before base 5000), so a reordered actual is an update.
+pub fn diff_desired_fields(
+    resource: &str,
+    actual: Option<&Map<String, Value>>,
+    desired: &[(String, Value)],
+) -> Change {
+    let Some(actual) = actual else {
+        return Change {
+            kind: ChangeKind::Create,
+            resource: resource.to_string(),
+            id: None,
+            fields: desired
+                .iter()
+                .map(|(name, want)| FieldChange {
+                    field: name.clone(),
+                    before: None,
+                    after: Some(display_value(name, want)),
+                })
+                .collect(),
+        };
+    };
+    let mut fields = Vec::new();
+    for (name, want) in desired {
+        let got = field_value(actual, name).or_else(|| actual.get(name));
+        let matches = match got {
+            Some(got) => field_values_match(name, got, want),
+            None => matches!(want, Value::Bool(false))
+                || want.as_str().is_some_and(|s| s.is_empty()),
+        };
+        if !matches {
+            fields.push(FieldChange {
+                field: name.clone(),
+                before: got.map(|v| display_value(name, v)),
+                after: Some(display_value(name, want)),
+            });
+        }
+    }
+    Change {
+        kind: if fields.is_empty() {
+            ChangeKind::Noop
+        } else {
+            ChangeKind::Update
+        },
+        resource: resource.to_string(),
+        id: valid_id(actual),
+        fields,
+    }
+}
+
+/// Diff the managed/adopted download client. `include_credentials`
+/// false for adoption (name/category/credentials stay the user's;
+/// only routing + enable are desired).
+pub fn diff_download_client(
+    kind: ArrKind,
+    desired: &DesiredClient,
+    actual: Option<&Map<String, Value>>,
+    include_credentials: bool,
+) -> Change {
+    let mut fields = client_fields(kind, desired, include_credentials);
+    if !include_credentials {
+        let (cat_field, _) = kind.category_field();
+        fields.retain(|(n, _)| n != cat_field);
+    }
+    fields.push(("enable".into(), json!(true)));
+    diff_desired_fields("download client", actual, &fields)
+}
+
+/// Diff a remote path mapping (top-level host/remote/local).
+pub fn diff_remote_path_mapping(
+    desired: &DesiredMapping,
+    actual: Option<&Map<String, Value>>,
+) -> Change {
+    let fields = vec![
+        ("host".into(), json!(desired.host)),
+        ("remotePath".into(), json!(desired.remote_path)),
+        ("localPath".into(), json!(desired.local_path)),
+    ];
+    // Path spelling (trailing slash) is not drift; normalize the
+    // actual side the same way the planner compares it.
+    let normalized = actual.map(|m| {
+        let mut m = m.clone();
+        for key in ["remotePath", "localPath"] {
+            if let Some(v) = m.get(key).and_then(Value::as_str) {
+                let v = norm_path(v);
+                m.insert(key.into(), json!(v));
+            }
+        }
+        m
+    });
+    let desired_norm: Vec<(String, Value)> = fields
+        .into_iter()
+        .map(|(n, v)| {
+            let v = match v.as_str() {
+                Some(s) if n != "host" => json!(norm_path(s)),
+                _ => v,
+            };
+            (n, v)
+        })
+        .collect();
+    diff_desired_fields("remote path mapping", normalized.as_ref(), &desired_norm)
+}
+
 fn apply_fields(obj: &Map<String, Value>, fields: &[(String, Value)]) -> Value {
     let mut payload = obj.clone();
     let updates: Vec<(&str, Value)> =
@@ -544,18 +744,34 @@ pub struct DesiredApplication {
     pub api_key: Secret,
 }
 
+fn application_fields(desired: &DesiredApplication) -> Vec<(String, Value)> {
+    vec![
+        ("prowlarrUrl".into(), json!(desired.prowlarr_url)),
+        ("baseUrl".into(), json!(desired.app_url)),
+        ("apiKey".into(), json!(desired.api_key.expose())),
+        ("syncCategories".into(), json!(desired.kind.sync_categories())),
+    ]
+}
+
+/// Diff the managed Prowlarr application, syncLevel included.
+/// Category order is desired state (5070 before 5000 for Sonarr),
+/// so an actual list in the old order diffs as an update.
+pub fn diff_application(
+    desired: &DesiredApplication,
+    actual: Option<&Map<String, Value>>,
+) -> Change {
+    let mut fields = application_fields(desired);
+    fields.push(("syncLevel".into(), json!("fullSync")));
+    diff_desired_fields("prowlarr application", actual, &fields)
+}
+
 /// Plan Prowlarr registration: fullSync + categories, never addOnly.
 pub fn plan_application(
     desired: &DesiredApplication,
     actual: &[Map<String, Value>],
 ) -> Action {
     let managed_name = desired.kind.managed_app_name();
-    let fields: Vec<(String, Value)> = vec![
-        ("prowlarrUrl".into(), json!(desired.prowlarr_url)),
-        ("baseUrl".into(), json!(desired.app_url)),
-        ("apiKey".into(), json!(desired.api_key.expose())),
-        ("syncCategories".into(), json!(desired.kind.sync_categories())),
-    ];
+    let fields = application_fields(desired);
     if let Some(app) = actual
         .iter()
         .find(|a| a.get("name").and_then(Value::as_str) == Some(managed_name.as_str()))

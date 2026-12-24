@@ -12,6 +12,16 @@
 //!   arbitrary-path oracle); `podman-migrate` confirm = `"migrate"` (stops
 //!   ALL rootless containers, job re-probes the failure class, never reboots).
 //! - `GET /api/logs?service=<name>&tail=<n>` (also `/api/logs/<name>`).
+//! - `GET /api/operations` — persistent operation records (queued/
+//!   running/completed/failed/cancelled, timestamps, error, attempt);
+//!   `POST /api/operations/<id>/cancel` cancels a still-queued op
+//!   (running ops are never killed: 409); `POST .../<id>/retry`
+//!   requeues a failed/cancelled op's recorded action (confirm-gated
+//!   actions and config saves refuse: fresh confirmation/input needed).
+//!   Every transition appends to `operations-audit.log`.
+//! - `GET /api/plan` — pure diff preview: desired config rendered in
+//!   memory vs `.env`/`podman-compose.yml` on disk (changed services/
+//!   keys, secrets redacted, warnings). Mutates nothing.
 //! - `GET|POST /api/config` via `crate::configure`, canonical enabled-set
 //!   keys layered here (`MEDIA_SERVERS_ENABLED`, `PRIMARY_MEDIA_SERVER`,
 //!   read-only underscore fields). Legacy `ENABLED_SERVICES` is read-migrated,
@@ -175,6 +185,12 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
         },
     };
 
+    // Bound successfully: records a dead dashboard left queued/running
+    // are interrupted, never stale-running. (After bind, so a second
+    // dashboard that fails to bind never touches the live one's ops.)
+    crate::operations::repair_interrupted(&app.install_dir);
+    init_operations(&app.install_dir);
+
     let ttl_hours = app.cfg.session_ttl_hours();
     let mut cfg = DashboardConfig::new(app.cfg.admin_password.clone());
     cfg.session_ttl = Duration::from_secs(u64::from(if ttl_hours == 0 { 24 } else { ttl_hours }) * 3600);
@@ -197,7 +213,7 @@ pub fn serve(app: App, port: Option<u16>, open_browser: bool) -> Result<(), Stri
                 "cached": false, "ageSeconds": 0.0, "cacheAgeMs": 0,
                 "attention": [{"sev": "bad", "title": "Configuration could not be loaded",
                                "detail": e, "fix": "Fix ~/.config/nyams/.env"}],
-                "jobs": [], "doctor": [],
+                "jobs": operations_snapshot(), "doctor": [],
             })
             .to_string()
         }
@@ -247,6 +263,11 @@ fn route(method: &str, path: &str, body: &[u8]) -> Reply {
     match (method, path) {
         ("GET" | "HEAD", "/configure") => (200, HTML, INDEX_HTML.to_string()),
         ("POST", "/api/action") => action(body),
+        ("GET" | "HEAD", "/api/plan") => plan(),
+        ("GET" | "HEAD", "/api/operations") => operations_list(),
+        ("POST", p) if p.starts_with("/api/operations/") => {
+            operation_mutation(&p["/api/operations/".len()..])
+        }
         // Secrets redacted in configure, never here.
         ("GET" | "HEAD", "/api/config") => match App::load() {
             Ok(app) => (200, JSON, config_json_with_set(&app)),
@@ -271,14 +292,19 @@ fn route(method: &str, path: &str, body: &[u8]) -> Reply {
                     Box::new(move || {
                         let result = App::load()
                             .and_then(|app| save_config_with_set(&app, &body));
+                        let outcome = result
+                            .as_ref()
+                            .map(|_| "configuration saved".to_string())
+                            .map_err(|e| e.clone());
                         let _ = tx.send(result);
+                        outcome
                     }),
                 );
                 match submitted {
                     Ok(_) => match rx.recv() {
                         Ok(Ok(config)) => (200, JSON, config),
                         Ok(Err(e)) => err(422, e),
-                        Err(_) => err(500, "save operation did not complete"),
+                        Err(_) => err(409, "save operation was cancelled while queued; nothing was saved"),
                     },
                     Err(b) => job_busy_reply(b),
                 }
@@ -292,7 +318,11 @@ fn route(method: &str, path: &str, body: &[u8]) -> Reply {
         ("GET" | "HEAD", p) if p.starts_with("/api/logs/") => {
             logs(&url_decode(&p["/api/logs/".len()..]), query_param(query, "tail").as_deref())
         }
-        (_, "/configure" | "/api/action" | "/api/config" | "/api/logs") => {
+        (_, "/configure" | "/api/action" | "/api/config" | "/api/logs"
+            | "/api/plan" | "/api/operations") => {
+            err(405, "method not allowed")
+        }
+        (_, p) if p.starts_with("/api/operations/") => {
             err(405, "method not allowed")
         }
         _ => err(404, "not found"),
@@ -421,12 +451,16 @@ fn op_scope(kind: &str, service: Option<&str>) -> OpScope {
     }
 }
 
+/// Work returns its outcome so the persistent record can land on
+/// completed (summary) vs failed (error) without parsing jobs.json.
+type OpWork = Box<dyn FnOnce() -> Result<String, String> + Send>;
+
 struct PendingOp {
     id: u64,
     label: String,
     dedupe_key: String,
     scope: OpScope,
-    work: Box<dyn FnOnce() + Send>,
+    work: OpWork,
 }
 
 struct RunningOp {
@@ -437,10 +471,19 @@ struct RunningOp {
 
 #[derive(Default)]
 struct OpQueue {
-    next_id: u64,
     queued: std::collections::VecDeque<PendingOp>,
     running: Vec<RunningOp>,
     install_lock: Option<InstallLock>,
+    /// Install the records belong to; remembered after drain (and
+    /// set at dashboard start) so state shows history, not just live.
+    install_dir: Option<std::path::PathBuf>,
+}
+
+/// Remember the install dir for state/history before any op runs.
+fn init_operations(install_dir: &std::path::Path) {
+    let mut guard = op_queue();
+    let queue = guard.get_or_insert_with(OpQueue::default);
+    queue.install_dir = Some(install_dir.to_path_buf());
 }
 
 static OP_QUEUE: Mutex<Option<OpQueue>> = Mutex::new(None);
@@ -485,7 +528,23 @@ fn submit_op(
     dedupe_key: &str,
     scope: OpScope,
     install_dir: &std::path::Path,
-    work: Box<dyn FnOnce() + Send>,
+    work: OpWork,
+) -> Result<Submitted, JobBusy> {
+    submit_op_ex(label, dedupe_key, scope, install_dir, None, None, work)
+}
+
+/// As [`submit_op`], with a replayable action descriptor (retry)
+/// and/or `retry_of = (original_id, attempt)`. The persistent
+/// record is created only once the op is really queued (never for
+/// a deduped/refused submission), and its id is the queue id.
+fn submit_op_ex(
+    label: &str,
+    dedupe_key: &str,
+    scope: OpScope,
+    install_dir: &std::path::Path,
+    action: Option<Value>,
+    retry_of: Option<(u64, u32)>,
+    work: OpWork,
 ) -> Result<Submitted, JobBusy> {
     let mut guard = op_queue();
     let queue = guard.get_or_insert_with(OpQueue::default);
@@ -518,8 +577,15 @@ fn submit_op(
             running: queue.running.iter().map(|r| r.label.clone()).collect(),
         });
     }
-    queue.next_id += 1;
-    let id = queue.next_id;
+    queue.install_dir = Some(install_dir.to_path_buf());
+    let record = crate::operations::create(
+        install_dir,
+        label,
+        action,
+        retry_of.map(|(id, _)| id),
+        retry_of.map(|(_, attempt)| attempt).unwrap_or(1),
+    );
+    let id = record.id;
     queue.queued.push_back(PendingOp {
         id,
         label: label.to_string(),
@@ -569,19 +635,30 @@ fn dispatch_locked(queue: &mut OpQueue) {
             label: op.label.clone(),
             scope: op.scope.clone(),
         });
+        if let Some(dir) = &queue.install_dir {
+            crate::operations::transition(dir, op.id, crate::operations::RUNNING, "", None);
+        }
         let spawned = std::thread::Builder::new()
             .name("nyams-job".to_string())
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 // Panic in a job must not wedge the queue: completion
-                // (and dispatch of the next op) always runs.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op.work));
-                finish_op(op.id);
+                // (and dispatch of the next op) always runs, and the
+                // record lands on failed, never stale-running.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op.work))
+                    .unwrap_or_else(|_| Err("operation panicked; see dashboard log".to_string()));
+                finish_op(op.id, outcome);
             });
         if spawned.is_err() {
             // Thread spawn failure: drop the running row and keep
-            // dispatching; the op is lost but the queue is not wedged.
+            // dispatching; the record says failed, queue not wedged.
             queue.running.retain(|r| r.id != op.id);
+            if let Some(dir) = &queue.install_dir {
+                crate::operations::transition(
+                    dir, op.id, crate::operations::FAILED, "",
+                    Some("could not start operation thread"),
+                );
+            }
         }
     }
     if queue.queued.is_empty() && queue.running.is_empty() {
@@ -589,36 +666,241 @@ fn dispatch_locked(queue: &mut OpQueue) {
     }
 }
 
-fn finish_op(id: u64) {
+fn finish_op(id: u64, outcome: Result<String, String>) {
     let mut guard = op_queue();
     if let Some(queue) = guard.as_mut() {
         queue.running.retain(|r| r.id != id);
+        if let Some(dir) = queue.install_dir.clone() {
+            match &outcome {
+                Ok(summary) => crate::operations::transition(
+                    &dir, id, crate::operations::COMPLETED, summary, None),
+                Err(e) => crate::operations::transition(
+                    &dir, id, crate::operations::FAILED, "", Some(e)),
+            };
+        }
         dispatch_locked(queue);
     }
 }
 
-/// Queued + running operations for the Activity view (in-memory only:
-/// a crashed dashboard leaves no stale "running" rows in jobs.json).
+/// Cancel a still-queued operation. Running ops are never killed
+/// (no safe interrupt point inside compose/podman work): 409 says
+/// so plainly. Removing a queued barrier may unblock later ops.
+fn cancel_queued(id: u64) -> Result<crate::operations::Operation, Reply> {
+    let mut guard = op_queue();
+    let Some(queue) = guard.as_mut() else {
+        return Err(err(404, format!("operation {id} not found")));
+    };
+    if queue.running.iter().any(|r| r.id == id) {
+        return Err(err(409, format!(
+            "operation {id} is already running and cannot be cancelled;              it will finish or fail on its own and the result will be recorded"
+        )));
+    }
+    let Some(at) = queue.queued.iter().position(|op| op.id == id) else {
+        // Not live: answer from the record (already finished etc.).
+        return Err(match queue.install_dir.as_deref()
+            .and_then(|dir| crate::operations::get(dir, id)) {
+            Some(op) => err(409, format!(
+                "operation {id} is {}; only queued operations can be cancelled",
+                op.status
+            )),
+            None => err(404, format!("operation {id} not found")),
+        });
+    };
+    let op = queue.queued.remove(at).expect("index checked");
+    drop(op); // drops the work closure; a waiting config save unblocks via channel close
+    let record = queue.install_dir.as_deref().and_then(|dir| {
+        crate::operations::transition(
+            dir, id, crate::operations::CANCELLED,
+            "cancelled while queued; nothing was run", None)
+    });
+    dispatch_locked(queue);
+    record.ok_or_else(|| err(500, format!("operation {id} cancelled but its record is missing")))
+}
+
+/// Operations for state/Activity: live queued+running first (with
+/// queue position), then persistent history newest-first. Live rows
+/// win over their record; a crashed dashboard's records were
+/// repaired to failed/interrupted at start, never stale-running.
 pub(crate) fn operations_snapshot() -> Vec<Value> {
     let guard = op_queue();
     let Some(queue) = guard.as_ref() else {
         return Vec::new();
     };
-    let mut out: Vec<Value> = queue
-        .running
-        .iter()
-        .map(|r| {
-            json!({"id": format!("op-{}", r.id), "label": r.label,
-                   "status": "running", "when": "now",
-                   "detail": "operation in progress"})
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::new();
+    let mut live_ids = std::collections::BTreeSet::new();
+    for r in &queue.running {
+        live_ids.insert(r.id);
+        let mut row = queue.install_dir.as_deref()
+            .and_then(|dir| crate::operations::get(dir, r.id))
+            .map(|op| op.to_value())
+            .unwrap_or_else(|| json!({"id": format!("op-{}", r.id),
+                "operationId": r.id, "label": r.label}));
+        row["status"] = json!("running");
+        row["when"] = json!("now");
+        row["detail"] = json!("operation in progress");
+        row["canCancel"] = json!(false);
+        row["canRetry"] = json!(false);
+        out.push(row);
+    }
     for (i, op) in queue.queued.iter().enumerate() {
-        out.push(json!({"id": format!("op-{}", op.id), "label": op.label,
-                        "status": "queued", "when": "queued",
-                        "detail": format!("waiting: {} operation(s) ahead", i + queue.running.len())}));
+        live_ids.insert(op.id);
+        let mut row = queue.install_dir.as_deref()
+            .and_then(|dir| crate::operations::get(dir, op.id))
+            .map(|rec| rec.to_value())
+            .unwrap_or_else(|| json!({"id": format!("op-{}", op.id),
+                "operationId": op.id, "label": op.label}));
+        row["status"] = json!("queued");
+        row["when"] = json!("queued");
+        row["detail"] = json!(format!(
+            "waiting: {} operation(s) ahead", i + queue.running.len()));
+        row["position"] = json!(i + queue.running.len());
+        row["canCancel"] = json!(true);
+        row["canRetry"] = json!(false);
+        out.push(row);
+    }
+    if let Some(dir) = &queue.install_dir {
+        for op in crate::operations::list(dir) {
+            if !live_ids.contains(&op.id) {
+                out.push(op.to_value());
+            }
+        }
     }
     out
+}
+
+
+/// `GET /api/operations`: persistent records, newest first.
+fn operations_list() -> Reply {
+    let app = match App::load() {
+        Ok(app) => app,
+        Err(e) => return err(500, e),
+    };
+    init_operations(&app.install_dir);
+    let ops: Vec<Value> = crate::operations::list(&app.install_dir)
+        .iter()
+        .map(|op| op.to_value())
+        .collect();
+    (200, JSON, json!({"ok": true, "operations": ops}).to_string())
+}
+
+/// `POST /api/operations/<id>/cancel|retry`.
+fn operation_mutation(rest: &str) -> Reply {
+    let Some((id_raw, verb)) = rest.split_once('/') else {
+        return err(404, "not found");
+    };
+    let Ok(id) = id_raw.parse::<u64>() else {
+        return err(400, format!("invalid operation id {id_raw:?}"));
+    };
+    let app = match App::load() {
+        Ok(app) => app,
+        Err(e) => return err(500, e),
+    };
+    init_operations(&app.install_dir);
+    match verb {
+        "cancel" => match cancel_queued(id) {
+            Ok(op) => (200, JSON, json!({"ok": true, "operation": op.to_value()}).to_string()),
+            Err(reply) => reply,
+        },
+        "retry" => {
+            let Some(op) = crate::operations::get(&app.install_dir, id) else {
+                return err(404, format!("operation {id} not found"));
+            };
+            // Live queued/running rows are not retryable either;
+            // retry_action checks the recorded status, and the queue
+            // is the authority while an op is live.
+            let live = {
+                let guard = op_queue();
+                guard.as_ref().is_some_and(|q| {
+                    q.running.iter().any(|r| r.id == id)
+                        || q.queued.iter().any(|o| o.id == id)
+                })
+            };
+            if live {
+                return err(409, format!(
+                    "operation {id} is still queued or running; wait for it to finish before retrying"
+                ));
+            }
+            let descriptor = match crate::operations::retry_action(&op) {
+                Ok(d) => d,
+                Err(e) => return err(409, e),
+            };
+            // Re-enter the normal action path: same validation,
+            // queueing, dedupe and recording as a fresh click, with
+            // the new record linked back via retryOf/attempt.
+            action_inner(descriptor.to_string().as_bytes(), Some((id, op.attempt + 1)))
+        }
+        _ => err(404, "not found"),
+    }
+}
+
+/// `GET /api/plan`: pure diff of desired config (rendered in
+/// memory) vs `.env` + `podman-compose.yml` on disk. Reads only;
+/// Apply/start is what writes. Primary/trial/LAN state is spelled
+/// out in warnings so the preview answers "what is primary, what
+/// is trial, what is exposed" without guessing.
+fn plan() -> Reply {
+    let app = match App::load() {
+        Ok(app) => app,
+        Err(e) => return err(500, e),
+    };
+    let desired_env = match app.cfg.render() {
+        Ok(text) => text,
+        Err(e) => return err(422, format!("desired configuration does not render: {e}")),
+    };
+    let rendered = match crate::stack::compose_config(&app)
+        .and_then(|cfg| nyams_compose::render(&cfg).map_err(|e| e.to_string()))
+    {
+        Ok(r) => r,
+        Err(e) => return err(422, format!("desired compose does not render: {e}")),
+    };
+    let mut warnings: Vec<String> = app.cfg.warnings.clone();
+    warnings.extend(rendered.warnings.iter().cloned());
+    let desired = &rendered.desired;
+    warnings.push(format!(
+        "Primary media server: {}; enabled media servers: {}. Seerr/Bazarr follow the primary; other enabled servers run side-by-side and keep their own data.",
+        desired.primary_media_server.as_deref().unwrap_or("none"),
+        if desired.media_servers.is_empty() { "none".to_string() }
+        else { desired.media_servers.join(", ") },
+    ));
+    let trial: Vec<&str> = ["holyarrs", "unarr", "scryer"]
+        .into_iter()
+        .filter(|name| desired.services.iter().any(|s| s == name)
+            && app.cfg.primary_arr_stack != *name)
+        .collect();
+    warnings.push(format!(
+        "Primary Arr stack: {}{}. Original Arr is the fallback: switching primary does not copy or delete any stack's config/data; trial stacks start with a fresh empty library.",
+        app.cfg.primary_arr_stack,
+        if trial.is_empty() { String::new() }
+        else { format!("; trial side-by-side: {}", trial.join(", ")) },
+    ));
+    warnings.push(format!(
+        "LAN-exposed services (plaintext HTTP on your network): {}. Everything else is loopback-only.",
+        if desired.lan_exposed.is_empty() { "none".to_string() }
+        else { desired.lan_exposed.join(", ") },
+    ));
+    let actual_env = std::fs::read_to_string(&app.env_path).ok();
+    let actual_compose = std::fs::read_to_string(app.compose_path()).ok();
+    let mut body = crate::operations::plan_diff(
+        &desired_env,
+        actual_env.as_deref(),
+        &rendered.compose_yaml,
+        actual_compose.as_deref(),
+        warnings,
+    );
+    if body["env"]["changed"] == true {
+        if let Some(w) = body["warnings"].as_array_mut() {
+            w.push(json!(
+                ".env changes are what the next save/Apply writes; \
+                 \"added\" keys are usually defaults being stamped in, \
+                 not new choices you made"
+            ));
+        }
+    }
+    body["desiredServices"] = json!(desired.services);
+    body["primaryMediaServer"] = json!(desired.primary_media_server);
+    body["primaryArrStack"] = json!(app.cfg.primary_arr_stack);
+    body["lanExposed"] = json!(desired.lan_exposed);
+    (200, JSON, body.to_string())
 }
 
 /// Strictly typed payload: wrong-type field is 400, never silently `None`
@@ -629,6 +911,7 @@ struct ParsedAction {
     enabled: Option<bool>,
     confirm: Option<String>,
     file: Option<String>,
+    operation_id: Option<u64>,
 }
 
 fn parse_action(body: &[u8]) -> Result<ParsedAction, Reply> {
@@ -638,7 +921,10 @@ fn parse_action(body: &[u8]) -> Result<ParsedAction, Reply> {
         return Err(err(400, "action body must be a JSON object"));
     };
     for key in obj.keys() {
-        if !matches!(key.as_str(), "kind" | "service" | "enabled" | "confirm" | "file") {
+        if !matches!(
+            key.as_str(),
+            "kind" | "service" | "enabled" | "confirm" | "file" | "operationId"
+        ) {
             return Err(err(400, format!("unknown action field {key:?}")));
         }
     }
@@ -657,6 +943,12 @@ fn parse_action(body: &[u8]) -> Result<ParsedAction, Reply> {
         }
         "backup" | "configure" => (false, false, false, false, false),
         "restore" => (false, false, true, true, false),
+        // 0.3.5 UI kinds: queue controls, restore dry-run, update
+        // hold/undo. operationId applies only to cancel/retry.
+        "cancel-operation" | "retry-operation" => (false, false, false, false, false),
+        "restore-dry-run" => (false, false, false, true, false),
+        "update-hold" => (true, true, false, false, true),
+        "update-undo" => (true, false, true, false, true),
         // Confirm-only, no service scope: migrate stops ALL rootless containers,
         // a service field must not make it look scoped.
         "podman-migrate" => (false, false, true, false, false),
@@ -697,17 +989,65 @@ fn parse_action(body: &[u8]) -> Result<ParsedAction, Reply> {
         }
         Some(_) => return Err(err(400, "\"enabled\" must be a boolean")),
     };
+    let operation_id = match obj.get("operationId") {
+        None => None,
+        Some(v) if matches!(kind.as_str(), "cancel-operation" | "retry-operation") => {
+            // UI sends the state row id: a number, or "op-<n>".
+            let parsed = match v {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s
+                    .trim()
+                    .strip_prefix("op-")
+                    .unwrap_or(s.trim())
+                    .parse::<u64>()
+                    .ok(),
+                _ => None,
+            };
+            match parsed {
+                Some(id) => Some(id),
+                None => {
+                    return Err(err(
+                        400,
+                        "\"operationId\" must be an operation number or \"op-<number>\"",
+                    ))
+                }
+            }
+        }
+        Some(_) => {
+            return Err(err(
+                400,
+                format!("\"operationId\" does not apply to action {kind:?}"),
+            ))
+        }
+    };
+    if matches!(kind.as_str(), "cancel-operation" | "retry-operation")
+        && operation_id.is_none()
+    {
+        return Err(err(400, format!("{kind} needs operationId")));
+    }
+    if kind == "update-hold" && enabled.is_none() {
+        return Err(err(
+            400,
+            "update-hold needs \"enabled\": true to hold, false to release",
+        ));
+    }
     Ok(ParsedAction {
         confirm: string_field("confirm", confirm_ok)?,
         file: string_field("file", file_ok)?,
         kind,
         service,
         enabled,
+        operation_id,
     })
 }
 
 fn action(body: &[u8]) -> Reply {
-    let ParsedAction { kind, service, enabled, confirm, file } = match parse_action(body) {
+    action_inner(body, None)
+}
+
+fn action_inner(body: &[u8], retry_of: Option<(u64, u32)>) -> Reply {
+    let ParsedAction { kind, service, enabled, confirm, file, operation_id } =
+        match parse_action(body) {
         Ok(parsed) => parsed,
         Err(reply) => return reply,
     };
@@ -715,6 +1055,14 @@ fn action(body: &[u8]) -> Reply {
 
     if kind == "logs" {
         return logs(service.as_deref().unwrap_or_default(), None);
+    }
+    // Queue controls map onto the operations endpoints' logic:
+    // cancel is synchronous (only queued ops), retry requeues the
+    // recorded action through the normal action path.
+    if kind == "cancel-operation" || kind == "retry-operation" {
+        let id = operation_id.unwrap_or_default();
+        let verb = if kind == "cancel-operation" { "cancel" } else { "retry" };
+        return operation_mutation(&format!("{id}/{verb}"));
     }
     // Load up front: unknown service/corrupt config is synchronous, not a
     // 202 failing later. The job reloads App (no stale config).
@@ -754,8 +1102,14 @@ fn action(body: &[u8]) -> Reply {
     let install_dir = app.install_dir.clone();
     // Typed confirmation + bare filename checked before any job; a path is
     // refused, never basename'd into a different archive than typed.
-    let restore_file = if kind == "restore" {
-        if confirm.as_deref() != Some("restore") {
+    if kind == "update-undo" && confirm.as_deref() != Some("undo") {
+        return err(
+            400,
+            "Type undo to confirm undoing the last update (restores the              pre-update config snapshot and pins the previous image).",
+        );
+    }
+    let restore_file = if kind == "restore" || kind == "restore-dry-run" {
+        if kind == "restore" && confirm.as_deref() != Some("restore") {
             return err(400, "Type restore to confirm restoring a backup over the current install. Media files are never deleted.");
         }
         let file = file.as_deref().unwrap_or("").trim();
@@ -768,7 +1122,7 @@ fn action(body: &[u8]) -> Reply {
             || !file.ends_with(".tar.gz")
         {
             return err(400, format!(
-                "restore needs `file` as a bare backup filename \
+                "{kind} needs `file` as a bare backup filename \
                  (e.g. nyams-backup-….tar.gz) from the backups folder; \
                  got {file:?}. To restore an archive stored elsewhere, \
                  use `nyams restore <path>` in a terminal."
@@ -831,6 +1185,15 @@ fn action(body: &[u8]) -> Reply {
         "configure" => "Apply configuration".to_string(),
         "podman-migrate" => "Repair Podman (system migrate + start stack)".to_string(),
         "destroy" => format!("Destroy {target}"),
+        "restore-dry-run" => format!(
+            "Restore dry-run {}",
+            restore_file.as_deref().unwrap_or("backup")
+        ),
+        "update-hold" => format!(
+            "{} updates for {target}",
+            if enabled == Some(true) { "Hold" } else { "Release hold on" }
+        ),
+        "update-undo" => format!("Undo update of {target}"),
         _ => return err(400, format!("unknown action kind {kind:?}")), // parse-checked
     };
 
@@ -845,15 +1208,44 @@ fn action(body: &[u8]) -> Reply {
         service.as_deref().unwrap_or(""),
         restore_file.as_deref().unwrap_or("")
     );
+    // Replayable descriptor for retry: kind/service/resolved-enabled
+    // only. Confirm-gated kinds store none (retry must never replay
+    // a typed confirmation); flip intents are resolved now so a
+    // retry re-applies the same end state, not another flip.
+    let descriptor = if matches!(
+        kind.as_str(),
+        "destroy" | "restore" | "podman-migrate" | "update-undo" | "restore-dry-run"
+    ) {
+        None
+    } else {
+        let mut d = json!({"kind": kind});
+        if let Some(svc) = &service {
+            d["service"] = json!(svc);
+        }
+        let resolved_enabled = match (kind.as_str(), enabled, service.as_deref()) {
+            ("toggle", None, Some(svc)) => crate::stack::enabled_set(&app.cfg)
+                .ok()
+                .map(|set| !set.contains(svc)),
+            ("lan", None, Some(svc)) => crate::stack::enabled_set(&app.cfg)
+                .and_then(|set| crate::stack::effective_lan_services(&app.cfg, &set))
+                .ok()
+                .map(|lan| !lan.contains(svc)),
+            _ => enabled,
+        };
+        if let Some(e) = resolved_enabled {
+            d["enabled"] = json!(e);
+        }
+        Some(d)
+    };
     let job_install_dir = install_dir.clone();
-    let submitted = submit_op(&label, &dedupe_key, scope, &install_dir, Box::new(move || {
+    let submitted = submit_op_ex(&label, &dedupe_key, scope, &install_dir, descriptor, retry_of, Box::new(move || {
             let install_dir = job_install_dir;
             let label = job_label;
             let app = match App::load() {
                 Ok(app) => app,
                 Err(e) => {
                     crate::jobs::record_in(&install_dir, &label, "failed", &e);
-                    return;
+                    return Err(e);
                 }
             };
             // Record outcome only: a "running" row would stay running forever.
@@ -886,17 +1278,36 @@ fn action(body: &[u8]) -> Reply {
                 // Re-probes failure class, migrates, starts the stack.
                 "podman-migrate" => crate::stack::podman_migrate_recovery(&app),
                 "destroy" => destroy(&app, job_service.as_deref()),
+                "restore-dry-run" => {
+                    let file = app
+                        .install_dir
+                        .join("backups")
+                        .join(restore_file.as_deref().unwrap_or_default());
+                    crate::backup_ops::restore_dry_run(&file)
+                }
+                "update-hold" => crate::update::set_hold(
+                    &app.install_dir,
+                    job_service.as_deref().unwrap_or_default(),
+                    enabled == Some(true),
+                ),
+                "update-undo" => crate::update::undo_update(
+                    &app,
+                    job_service.as_deref().unwrap_or_default(),
+                ),
                 _ => Err("unknown action".to_string()), // checked above
             };
-            // update records its own outcome; do not double-record.
+            // update records its own jobs-ring outcome; do not
+            // double-record there. The operation record always gets
+            // the outcome from the queue wrapper.
             if job_kind != "update" {
-                match result {
+                match &result {
                     Ok(summary) => {
-                        crate::jobs::record_in(&app.install_dir, &label, "succeeded", &summary)
+                        crate::jobs::record_in(&app.install_dir, &label, "succeeded", summary)
                     }
-                    Err(e) => crate::jobs::record_in(&app.install_dir, &label, "failed", &e),
+                    Err(e) => crate::jobs::record_in(&app.install_dir, &label, "failed", e),
                 }
             }
+            result
     }));
     match submitted {
         Ok(sub) => (
@@ -1069,15 +1480,83 @@ fn arr_stack_services(stack: &str) -> Vec<String> {
     }
 }
 
+fn arr_stack_enabled(app: &App, stack: &str) -> bool {
+    match stack {
+        "holyarrs" => app.cfg.holyarrs_enabled,
+        "unarr" => app.cfg.unarr_enabled,
+        "scryer" => app.cfg.scryer_enabled,
+        _ => app.cfg.sonarr_enabled || app.cfg.radarr_enabled,
+    }
+}
+
+/// Containers to stop when `stack` stops being primary, so the
+/// fallback cannot keep grabbing with its old wiring. Original Arr
+/// keeps Prowlarr/Bazarr/Seerr running (shared: HolyArrs bridges to
+/// Prowlarr, Seerr/Bazarr follow the new primary); only the
+/// grabbing automation (Sonarr/Radarr/Lidarr) stops.
+fn fallback_stop_services(stack: &str) -> Vec<String> {
+    if stack == "arr" {
+        ["sonarr", "radarr", "lidarr"]
+            .iter().map(|s| s.to_string()).collect()
+    } else {
+        vec![stack.to_string()]
+    }
+}
+
 /// One-click trial: enable + start side-by-side, primary untouched,
-/// existing stacks and data untouched.
+/// existing stacks and data untouched. A failed start rolls the
+/// enable back (unless it was already enabled) so config never
+/// claims a trial that is not running.
 fn trial_arr_stack(app: &App, stack: &str) -> Result<String, String> {
+    if app.cfg.primary_arr_stack == stack {
+        let output = crate::stack::start(app, &arr_stack_services(stack))?;
+        return Ok(format!(
+            "{output}\n{} is already the primary Arr stack.",
+            arr_stack_title(stack)
+        ));
+    }
+    let was_enabled = arr_stack_enabled(app, stack);
     crate::configure::save_json(
         &app_migrated(app)?,
         enable_arr_stack_patch(stack).to_string().as_bytes(),
     )?;
     let app = App::load()?;
-    let output = crate::stack::start(&app, &arr_stack_services(stack))?;
+    let output = match crate::stack::start(&app, &arr_stack_services(stack)) {
+        Ok(output) => output,
+        Err(e) => {
+            if was_enabled {
+                return Err(format!(
+                    "{} trial failed to start: {e}; it stays enabled                      (it already was) and {} stays primary",
+                    arr_stack_title(stack),
+                    arr_stack_title(&app.cfg.primary_arr_stack),
+                ));
+            }
+            let key = match stack {
+                "holyarrs" => "HOLYARRS_ENABLED",
+                "unarr" => "UNARR_ENABLED",
+                _ => "SCRYER_ENABLED",
+            };
+            let rollback = App::load().and_then(|app| {
+                crate::configure::save_json(
+                    &app_migrated(&app)?,
+                    json!({ key: false }).to_string().as_bytes(),
+                )
+                .map(|_| ())
+            });
+            return Err(match rollback {
+                Ok(()) => format!(
+                    "{} trial failed to start: {e}; the enable was                      rolled back and {} stays primary — nothing else changed",
+                    arr_stack_title(stack),
+                    arr_stack_title(&app.cfg.primary_arr_stack),
+                ),
+                Err(re) => format!(
+                    "{} trial failed to start: {e}; rolling the enable                      back ALSO failed ({re}), so {} is still enabled in                      config but not running — switch it off in the catalog",
+                    arr_stack_title(stack),
+                    arr_stack_title(stack),
+                ),
+            });
+        }
+    };
     Ok(format!(
         "{output}\n{} is running side-by-side as a trial. {} stays primary; \
          no existing config or data was touched. Make {} primary when ready, \
@@ -1089,22 +1568,69 @@ fn trial_arr_stack(app: &App, stack: &str) -> Result<String, String> {
 }
 
 /// One-click switch: enable + declare primary + start + reconcile.
-/// The previous primary stays enabled as fallback with data kept;
-/// switching back is the same one click.
+/// If the new primary fails to start, PRIMARY_ARR_STACK rolls back
+/// to the previous primary (the new stack stays enabled as a trial)
+/// so wiring never targets a dead stack. On success the previous
+/// primary's grabbing containers are stopped (data kept, still
+/// enabled as fallback; reconcile no longer wires it), so fallback
+/// and primary never grab the same releases.
 fn set_arr_primary(app: &App, stack: &str) -> Result<String, String> {
     let previous = app.cfg.primary_arr_stack.clone();
+    if previous == stack {
+        let output = crate::stack::start(app, &arr_stack_services(stack))?;
+        return Ok(format!(
+            "{output}\n{} is already the primary Arr stack.",
+            arr_stack_title(stack)
+        ));
+    }
     let mut patch = enable_arr_stack_patch(stack);
     patch["PRIMARY_ARR_STACK"] = json!(stack);
     crate::configure::save_json(&app_migrated(app)?, patch.to_string().as_bytes())?;
     let app = App::load()?;
-    let output = crate::stack::start(&app, &arr_stack_services(stack))?;
+    let output = match crate::stack::start(&app, &arr_stack_services(stack)) {
+        Ok(output) => output,
+        Err(e) => {
+            let rollback = App::load().and_then(|app| {
+                crate::configure::save_json(
+                    &app_migrated(&app)?,
+                    json!({ "PRIMARY_ARR_STACK": previous }).to_string().as_bytes(),
+                )
+                .map(|_| ())
+            });
+            return Err(match rollback {
+                Ok(()) => format!(
+                    "{} failed to start: {e}; primary was rolled back to                      {} (wiring still targets it) and {} stays enabled                      as a trial — fix the start failure, then Make primary again",
+                    arr_stack_title(stack),
+                    arr_stack_title(&previous),
+                    arr_stack_title(stack),
+                ),
+                Err(re) => format!(
+                    "{} failed to start: {e}; rolling primary back to {}                      ALSO failed ({re}), so config still declares {}                      primary while it is not running — set                      PRIMARY_ARR_STACK={previous} in Settings or fix the start",
+                    arr_stack_title(stack),
+                    arr_stack_title(&previous),
+                    arr_stack_title(stack),
+                ),
+            });
+        }
+    };
+    // Stop the fallback's grabbing containers. Failure is a warning,
+    // not a failed switch (the new primary is up), but it is named:
+    // a still-running fallback can grab duplicates.
+    let stop_note = match crate::stack::stop(&app, &fallback_stop_services(&previous)) {
+        Ok(_) => format!(
+            "{} fallback containers stopped so it cannot keep grabbing;              its config/data is kept and it stays enabled — switch back              any time with Make primary on {} (note: a whole-stack start              restarts enabled fallback containers)",
+            arr_stack_title(&previous),
+            arr_stack_title(&previous),
+        ),
+        Err(e) => format!(
+            "WARNING: {} fallback containers could not be stopped ({e});              while they run they may grab the same releases as {}.              Stop them from the Services page",
+            arr_stack_title(&previous),
+            arr_stack_title(stack),
+        ),
+    };
     Ok(format!(
-        "{output}\n{} is now the primary Arr stack; new wiring targets it. \
-         {} stays enabled as fallback with its config/data kept — \
-         switch back any time with Make primary on {}.",
+        "{output}\n{} is now the primary Arr stack; new wiring targets it. {stop_note}.",
         arr_stack_title(stack),
-        arr_stack_title(&previous),
-        arr_stack_title(&previous),
     ))
 }
 
@@ -1826,7 +2352,37 @@ fn set_primary(app: &App, service: &str) -> Result<String, String> {
     }
     let current = crate::stack::enabled_set(&app.cfg)?;
     let plan = plan_primary(&current, service);
-    apply_set_plan(app, service, &plan)
+    match apply_set_plan(app, service, &plan) {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            // Start failed after the declaration was saved: roll the
+            // declared primary back so Seerr/Bazarr keep following a
+            // server that runs. The service stays enabled.
+            let Some(previous) = current
+                .declared_primary
+                .clone()
+                .filter(|p| p != service)
+            else {
+                return Err(e);
+            };
+            let mut services = current.services.clone();
+            services.insert(service.to_string());
+            let rollback = SetPlan {
+                changed: true,
+                services,
+                declared_primary: Some(previous.clone()),
+                want: true,
+            };
+            match App::load().and_then(|app| save_set(&app, &rollback).map(|_| ())) {
+                Ok(()) => Err(format!(
+                    "{e}; primary media server was rolled back to                      {previous} (Seerr/Bazarr keep following it) and                      {service} stays enabled — fix the start failure,                      then Make primary again"
+                )),
+                Err(re) => Err(format!(
+                    "{e}; rolling primary back to {previous} ALSO failed                      ({re}), so config still declares {service} primary                      while it may not be running"
+                )),
+            }
+        }
+    }
 }
 
 /// Flip LAN bind, recreate if enabled+local; disabled/external just
@@ -2243,6 +2799,7 @@ mod tests {
                 o.lock().unwrap().push("enable-start".into());
                 let _ = rx.lock().unwrap().recv();
                 o.lock().unwrap().push("enable-end".into());
+                Ok("ferrofin enabled".to_string())
             }),
         ).unwrap();
         assert_eq!(first.position, 0);
@@ -2251,7 +2808,7 @@ mod tests {
         let second = submit_op(
             "Make ferrofin primary", "primary:ferrofin:None:",
             op_scope("primary", Some("ferrofin")), &dir,
-            Box::new(move || o.lock().unwrap().push("primary".into())),
+            Box::new(move || { o.lock().unwrap().push("primary".into()); Ok("primary".to_string()) }),
         ).unwrap();
         assert_eq!(second.position, 1);
         assert_eq!(second.running, vec!["Enable ferrofin".to_string()]);
@@ -2262,17 +2819,41 @@ mod tests {
             Box::new(|| panic!("deduped op must not run")),
         ).unwrap();
         assert!(dup.deduped && dup.id == second.id);
+        // Cancel-queued: a third op queued behind the barrier is
+        // cancelled and never runs; running/unknown refuse honestly.
+        let cancelled = submit_op(
+            "Enable holyarrs", "toggle:holyarrs:Some(true):",
+            op_scope("toggle", Some("holyarrs")), &dir,
+            Box::new(|| panic!("cancelled op must not run")),
+        ).unwrap();
+        let record = cancel_queued(cancelled.id).unwrap();
+        assert_eq!(record.status, crate::operations::CANCELLED);
+        assert_eq!(cancel_queued(first.id).unwrap_err().0, 409, "running is not cancellable");
+        assert_eq!(cancel_queued(999_999).unwrap_err().0, 404);
+        assert_eq!(cancel_queued(cancelled.id).unwrap_err().0, 409, "already cancelled");
         // Snapshot shows running + queued for Activity.
         let snap = operations_snapshot();
         assert!(snap.iter().any(|j| j["status"] == "running" && j["label"] == "Enable ferrofin"));
         assert!(snap.iter().any(|j| j["status"] == "queued" && j["label"] == "Make ferrofin primary"));
         release_tx.send(()).unwrap();
-        // Wait for drain: install lock released, queue empty.
+        // Wait for drain: no live rows (history persists by design).
+        let live = |snap: &[Value]| snap.iter().any(|j|
+            matches!(j["status"].as_str(), Some("queued" | "running")));
         for _ in 0..200 {
-            if operations_snapshot().is_empty() { break; }
+            if !live(&operations_snapshot()) { break; }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(operations_snapshot().is_empty());
+        let snap = operations_snapshot();
+        assert!(!live(&snap), "{snap:?}");
+        // Records persisted with terminal statuses + audit trail.
+        let by_label = |label: &str| snap.iter()
+            .find(|j| j["label"] == label).unwrap().clone();
+        assert_eq!(by_label("Enable ferrofin")["status"], "completed");
+        assert_eq!(by_label("Make ferrofin primary")["status"], "completed");
+        assert_eq!(by_label("Enable holyarrs")["status"], "cancelled");
+        assert!(by_label("Enable ferrofin")["finishedAt"].as_u64().unwrap() > 0);
+        let audit = std::fs::read_to_string(dir.join("operations-audit.log")).unwrap();
+        assert!(audit.contains("\"cancelled\"") && audit.contains("\"completed\""), "{audit}");
         assert_eq!(
             *order.lock().unwrap(),
             vec!["enable-start", "enable-end", "primary"],
@@ -2293,6 +2874,7 @@ mod tests {
                 Box::new(move || {
                     st.lock().unwrap().push(name);
                     let _ = rx.lock().unwrap().recv();
+                    Ok("started".to_string())
                 }),
             ).unwrap();
             assert_eq!(sub.position, 0, "{svc} should start immediately");
@@ -2301,7 +2883,7 @@ mod tests {
         let sub = submit_op(
             "Restart sonarr", "restart:sonarr",
             op_scope("restart", Some("sonarr")), &dir,
-            Box::new(|| {}),
+            Box::new(|| Ok("restarted".to_string())),
         ).unwrap();
         assert_eq!(sub.position, 2);
         for _ in 0..200 {
@@ -2312,23 +2894,26 @@ mod tests {
         let _ = rel2_tx.send(());
         let _ = rel2_tx.send(());
         for _ in 0..200 {
-            if operations_snapshot().is_empty() { break; }
+            if !live(&operations_snapshot()) { break; }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(operations_snapshot().is_empty());
+        assert!(!live(&operations_snapshot()));
 
         // Panic in a job must not wedge the queue or hold install lock.
-        submit_op("Boom", "boom", OpScope::exclusive(), &dir,
+        let boom = submit_op("Boom", "boom", OpScope::exclusive(), &dir,
                   Box::new(|| panic!("job blew up"))).unwrap();
         for _ in 0..200 {
-            if operations_snapshot().is_empty() { break; }
+            if !live(&operations_snapshot()) { break; }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(operations_snapshot().is_empty());
+        assert!(!live(&operations_snapshot()));
+        let boom_rec = crate::operations::get(&dir, boom.id).unwrap();
+        assert_eq!(boom_rec.status, crate::operations::FAILED);
+        assert!(boom_rec.error.unwrap().contains("panicked"));
 
         // CLI-held install lock: synchronous 409 naming the holder.
         let cli = InstallLock::try_acquire(&dir, "nyams update").unwrap();
-        match submit_op("Start stack", "start:stack", OpScope::exclusive(), &dir, Box::new(|| {})) {
+        match submit_op("Start stack", "start:stack", OpScope::exclusive(), &dir, Box::new(|| Ok("x".to_string()))) {
             Err(b) => {
                 let (status, _, body) = job_busy_reply(b);
                 assert_eq!(status, 409);
@@ -2802,5 +3387,32 @@ mod tests {
         assert!(err.contains("media"), "{err}");
         assert!(app.install_dir.join("config/sonarr/media/movie.mkv").exists());
         assert!(app.install_dir.join("data/sonarr").exists());
+    }
+
+    #[test]
+    fn parse_action_035_kinds() {
+        let ok = parse_action(br#"{"kind":"cancel-operation","operationId":"op-7"}"#)
+            .unwrap();
+        assert_eq!(ok.operation_id, Some(7));
+        let ok = parse_action(br#"{"kind":"retry-operation","operationId":3}"#).unwrap();
+        assert_eq!(ok.operation_id, Some(3));
+        assert!(parse_action(br#"{"kind":"cancel-operation"}"#).is_err());
+        assert!(
+            parse_action(br#"{"kind":"start","operationId":1}"#).is_err(),
+            "operationId must not ride other kinds"
+        );
+        assert!(parse_action(
+            br#"{"kind":"restore-dry-run","file":"nyams-backup-1.tar.gz"}"#
+        )
+        .is_ok());
+        assert!(parse_action(br#"{"kind":"update-hold","service":"sonarr"}"#).is_err());
+        assert!(parse_action(
+            br#"{"kind":"update-hold","service":"sonarr","enabled":true}"#
+        )
+        .is_ok());
+        assert!(parse_action(
+            br#"{"kind":"update-undo","service":"sonarr","confirm":"undo"}"#
+        )
+        .is_ok());
     }
 }

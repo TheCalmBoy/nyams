@@ -1859,7 +1859,7 @@ fn reconcile_prowlarr_application_fullsync_never_addonly() {
     assert_eq!(payload_field(&payload, "apiKey"), json!(SONARR_SECRET));
     assert_eq!(
         payload_field(&payload, "syncCategories"),
-        json!([5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5070, 5080])
+        json!([5070, 5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5080])
     );
     assert_eq!(payload_field(&payload, "customField"), json!("keep"));
     let applied = payload.as_object().unwrap().clone();

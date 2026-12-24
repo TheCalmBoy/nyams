@@ -381,6 +381,11 @@ pub(crate) fn migrate_legacy_enabled_services(
             ("seerr", &mut cfg.seerr_enabled),
             ("unpackerr", &mut cfg.unpackerr_enabled),
             ("recyclarr", &mut cfg.recyclarr_enabled),
+            // Alt Arr stacks: omitting these silently disabled a
+            // legacy-enabled HolyArrs/Unarr/Scryer on migration (P3).
+            ("holyarrs", &mut cfg.holyarrs_enabled),
+            ("unarr", &mut cfg.unarr_enabled),
+            ("scryer", &mut cfg.scryer_enabled),
         ] {
             *field = set.contains(name);
         }

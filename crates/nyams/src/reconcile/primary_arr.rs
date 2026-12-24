@@ -108,7 +108,12 @@ fn reconcile_holyarrs(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Str
                 }
             }
         }
-        if changed{let _=cfg.save(&app.env_path); notes.push("old-app keys minted".into());}
+        if changed{
+            match cfg.save(&app.env_path){
+                Ok(_)=>notes.push("old-app keys minted".into()),
+                Err(e)=>errors.push(format!("old-app keys minted but saving them to .env failed: {e}; Seerr/Prowlarr cannot use them until this is fixed")),
+            }
+        }
     }
     // subtitle languages + no-account providers
     let langs:Vec<Value>=app.cfg.subtitle_languages.split(',').map(str::trim).filter(|s|!s.is_empty()).map(|l|json!({"language":l,"forced":false,"hearing_impaired":"either"})).collect();
@@ -175,7 +180,7 @@ fn reconcile_scryer(app:&App,desired:&DesiredState,t:&Arc<dyn Transport>)->Strin
         }
         if let Ok(v)=gql("mutation($i:CreateMyApiKeyInput!){createMyApiKey(input:$i){apiKey}}",json!({"i":{"label":"nyams","expiry":"NEVER"}}),&token){
             if let Some(k)=v.pointer("/createMyApiKey/apiKey").and_then(Value::as_str){
-                let mut cfg=app.cfg.clone();cfg.scryer_api_key=k.to_string();let _=cfg.save(&app.env_path);token=k.to_string();
+                let mut cfg=app.cfg.clone();cfg.scryer_api_key=k.to_string();if let Err(e)=cfg.save(&app.env_path){return format!("Scryer: API key minted but saving it to .env failed: {e}; wiring skipped");}token=k.to_string();
             }
         }
     }

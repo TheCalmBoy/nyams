@@ -21,7 +21,39 @@
    Toasts report only
    what the server actually answered: 202 = queued, result in Activity;
    errors show the server's own error message. There is no demo data:
-   if /api/state fails, the UI says so and offers retry. */
+   if /api/state fails, the UI says so and offers retry.
+
+   0.3.5 P0 surfaces (all defensive — a field the backend does not
+   send yet renders an honest empty state, never invented data):
+   - operations: state.operations[] {id,label,status,detail,when,
+     position,service,attempt,cancellable,retryable,cancelAction,
+     retryAction}. Cancel shows only for queued/pending, Retry only
+     for failed/cancelled; an explicit *Action object is POSTed
+     verbatim, else {kind:"cancel-operation"|"retry-operation",
+     operationId}. Without operations[], jobs[] history is listed
+     with no queue-control buttons (not reported = not offered).
+   - plan/diff preview before Apply: the local config diff
+     (baseline vs form, secrets masked) is always real; backend
+     steps come from state.plan|applyPlan|planPreview or
+     GET /api/plan {steps|changes|actions:[{action,service,detail,
+     destructive}]} when present, else the panel says so.
+   - connections: state.connections[] (or wiring, or per-service
+     connections/dependencies) {dependent,provider,kind,status,
+     detail}; grouped per dependent. Absent = honest empty state.
+   - catalog grade/migration badges: grade / migrationStatus (or
+     migration{status,label}) on services, arrStacks, catalog[]
+     entries merged by name. Absent = no badge, never a guessed grade.
+   - backup matrix: state.backups[] {file,when,sizeBytes,includes,
+     verified,dryRun,dryRunAction} and/or state.backupMatrix rows
+     {service,config,data,media,note}; restore dry-run POSTs the
+     explicit dryRunAction or {kind:"restore-dry-run",file}.
+     Unreported cells render "Not reported", never a guessed tick.
+   - update hold/undo: per-service updateHeld/held/pinned and
+     updateUndo{available,from,to,when} (or state.updates[]).
+     Hold POSTs {kind:"update-hold",service,enabled}; undo goes
+     through the typed-confirm dialog, then
+     {kind:"update-undo",service,confirm:"undo"} (or the explicit
+     *Action object verbatim). */
 const CSRF = '{{CSRF}}';
 const { h, render } = preact;
 const { useState, useEffect, useRef } = preactHooks;
@@ -71,6 +103,14 @@ dialog .desc{white-space:pre-wrap;overflow-wrap:anywhere}
 .queue-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0;max-width:100%}
 .freshness{overflow-wrap:anywhere;min-width:0}
 .freshness .btn{flex:none}
+.op-row,.conn-row,.plan-step,.backup-row,.upd-row{min-width:0}
+.op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:anywhere}
+.op-label,.op-detail,.conn-detail,.plan-detail,.backup-file,.upd-detail{overflow-wrap:anywhere}
+.op-actions,.conn-actions,.backup-actions,.upd-actions{display:flex;flex-wrap:wrap;gap:8px;min-width:0;max-width:100%}
+.badge.grade,.badge.migration{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+.matrix-wrap{max-width:100%;min-width:0}
+.matrix td,.matrix th{overflow-wrap:anywhere;min-width:0}
+.diff-old,.diff-new{overflow-wrap:anywhere;min-width:0}
 `;
 document.head.appendChild(guard);
 
@@ -262,7 +302,22 @@ function createLatestLoader(fetchState, onState, onError) {
 /* Fill only structural defaults so a partial/error state payload
    renders honestly instead of crashing; never invent health data. */
 function normalizeState(s) {
-  const services = Array.isArray(s.services) ? s.services : [];
+  /* Catalog metadata (grade/migration/…) may ride in state.catalog[]
+     keyed by name instead of on the service row; merge it under the
+     row (row fields win) so badges render either way. */
+  const catalogByName = new Map(
+    (Array.isArray(s.catalog) ? s.catalog : [])
+      .filter(c => c && typeof c === "object" && (c.name || c.id))
+      .map(c => [String(c.name || c.id).toLowerCase(), c]));
+  const updatesByName = new Map(
+    (Array.isArray(s.updates) ? s.updates : [])
+      .filter(u => u && typeof u === "object" && (u.service || u.name || u.id))
+      .map(u => [String(u.service || u.name || u.id).toLowerCase(), u]));
+  const services = (Array.isArray(s.services) ? s.services : []).map(svc => {
+    if (!svc || typeof svc !== "object") return svc;
+    const key = String(svc.name || "").toLowerCase();
+    return { ...(catalogByName.get(key) || {}), ...(updatesByName.get(key) || {}), ...svc };
+  });
   const attention = Array.isArray(s.attention) ? s.attention : [];
   return {
     ...s,
@@ -332,7 +387,7 @@ function resourceView(d) {
     diskFreeBytes: Number.isFinite(diskFreeRaw) && diskFreeRaw >= 0 ? diskFreeRaw : null,
   };
 }
-const routes = [["overview", "Overview"], ["services", "Services"], ["activity", "Activity"], ["settings", "Settings"]];
+const routes = [["overview", "Overview"], ["services", "Services"], ["connections", "Connections"], ["activity", "Activity"], ["settings", "Settings"]];
 
 function useRoute() {
   const get = () => {
@@ -367,7 +422,7 @@ const monoText = hex => {
   return (.2126 * r + .7152 * g + .0722 * b) > .32 ? "#14100a" : "#fff";
 };
 const COLORS = { jellyfin: "#7b5cd6", ferrofin: "#e67e22", sonarr: "#2e9be6", radarr: "#e6b93d", lidarr: "#3fae6a", prowlarr: "#d65c5c", qbittorrent: "#4a7dd6", bazarr: "#c65cd6", seerr: "#5c8ad6", flaresolverr: "#d67b3d", holyarrs: "#c9a227", unarr: "#3fae8a", scryer: "#8a5cd6" };
-const ICONS = { overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', services: 'M4 6h16M4 12h16M4 18h16', activity: 'M3 12h4l3-8 4 16 3-8h4', settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2' };
+const ICONS = { overview: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', services: 'M4 6h16M4 12h16M4 18h16', connections: 'M7 7h4v4H7zM13 13h4v4h-4zM11 9h4a2 2 0 0 1 2 2v2M7 15H5a2 2 0 0 1-2-2v-2', activity: 'M3 12h4l3-8 4 16 3-8h4', settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2' };
 /* ---- media catalog: enabled set + primary + per-service LAN ----
    Media servers are a category, not a radio group: any subset may
    be enabled and run concurrently; exactly one enabled server is
@@ -485,6 +540,489 @@ function RoleBadge({ role }) {
     off: "Off — config/data kept on disk",
   }[role] || role}>${ROLE_LABEL[role] || role}</span>`;
 }
+/* ---- 0.3.5 P0 surfaces: defensive normalizers + components ----
+   Every helper below treats a missing/wrong-typed field as "not
+   reported" (null/undefined), never as a guessed value. Buttons
+   are offered only for states the backend actually reported. */
+const asList = v => Array.isArray(v) ? v.filter(x => x && typeof x === "object") : null;
+const str = v => v == null ? "" : String(v);
+const firstOf = (o, names) => {
+  for (const n of names) if (o && o[n] !== undefined && o[n] !== null && o[n] !== "") return o[n];
+  return undefined;
+};
+const boolOf = v => v === true || v === "true" ? true : v === false || v === "false" ? false : undefined;
+const normStatus = v => str(v).trim().toLowerCase().replace(/[\s_]+/g, "-");
+/* An explicit backend action object is POSTed verbatim; anything
+   malformed falls back to the documented default payload. */
+const explicitAction = v =>
+  v && typeof v === "object" && !Array.isArray(v) && typeof v.kind === "string" && v.kind
+    ? v : null;
+
+/* Catalog grade: letter, word, or score — rendered as reported,
+   absent = no badge (never an invented grade). */
+function gradeView(item) {
+  const raw = item && typeof item === "object"
+    ? firstOf(item, ["grade", "qualityGrade", "catalogGrade", "rating"]) : item;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const note = item && typeof item === "object"
+    ? str(firstOf(item, ["gradeNote", "gradeDetail", "gradeReason"])) : "";
+  let cls = "grade-neutral";
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const pct = raw > 5 ? raw : raw * 20;
+    cls = pct >= 90 ? "grade-a" : pct >= 75 ? "grade-b" : pct >= 60 ? "grade-c"
+      : pct >= 40 ? "grade-d" : "grade-f";
+    return { label: `Grade ${raw}${raw > 5 ? "/100" : "/5"}`, cls,
+             title: note || `Catalog grade ${raw}` };
+  }
+  const word = str(raw).trim();
+  const letter = word.match(/^[a-fA-F][+-]?$/)?.[0].toLowerCase();
+  const wordCls = { great: "grade-a", excellent: "grade-a", good: "grade-b",
+    ok: "grade-c", fair: "grade-c", poor: "grade-d", bad: "grade-f", shit: "grade-f" };
+  if (letter) cls = `grade-${letter[0]}`;
+  else if (wordCls[word.toLowerCase()]) cls = wordCls[word.toLowerCase()];
+  return { label: `Grade ${word}`, cls, title: note || `Catalog grade: ${word}` };
+}
+/* Migration state: what actually happens to config/data when this
+   catalog entry is enabled or made primary. Absent = no badge. */
+function migrationView(item) {
+  if (!item || typeof item !== "object") return null;
+  let raw = firstOf(item, ["migrationStatus", "migrationState", "dataMigration"]);
+  if (raw === undefined && item.migration !== undefined) {
+    raw = typeof item.migration === "object" && item.migration !== null
+      ? firstOf(item.migration, ["status", "state", "label"]) : item.migration;
+  }
+  if (raw === undefined || raw === "") return null;
+  if (raw === true) return { label: "Config/data migrated", cls: "migration-ok",
+    title: "Config/data was migrated from the previous stack" };
+  if (raw === false) return { label: "Not migrated", cls: "migration-warn",
+    title: "Config/data was not migrated — this starts fresh" };
+  const known = {
+    "fresh": ["Fresh library — nothing copied", "migration-warn"],
+    "fresh-library": ["Fresh library — nothing copied", "migration-warn"],
+    "empty": ["Fresh library — nothing copied", "migration-warn"],
+    "copied": ["Config/data migrated", "migration-ok"],
+    "config-copied": ["Config/data migrated", "migration-ok"],
+    "migrated": ["Config/data migrated", "migration-ok"],
+    "complete": ["Config/data migrated", "migration-ok"],
+    "not-migrated": ["Not migrated", "migration-warn"],
+    "none": ["Not migrated", "migration-warn"],
+    "partial": ["Partially migrated", "migration-warn"],
+    "in-progress": ["Migration in progress", "migration-warn"],
+    "manual": ["Manual migration", "migration-warn"],
+    "unsupported": ["Migration unsupported", "migration-bad"],
+  };
+  const hit = known[normStatus(raw)];
+  if (hit) return { label: hit[0], cls: hit[1], title: `Migration: ${str(raw)}` };
+  return { label: `Migration: ${str(raw)}`, cls: "migration-neutral",
+           title: `Migration: ${str(raw)}` };
+}
+function CatalogBadges({ item }) {
+  const grade = gradeView(item);
+  const migration = migrationView(item);
+  if (!grade && !migration) return null;
+  return html`<span class="catalog-badges">
+    ${grade && html`<span class="badge grade ${grade.cls}" title=${grade.title}>${grade.label}</span>`}
+    ${migration && html`<span class="badge migration ${migration.cls}" title=${migration.title}>${migration.label}</span>`}
+  </span>`;
+}
+/* Merge grade/migration metadata from service/catalog rows into
+   locally-built catalog rows (media catalog), by name. */
+function mergeCatalogMeta(rows, meta) {
+  const byName = new Map((meta || [])
+    .filter(m => m && typeof m === "object" && (m.name || m.id))
+    .map(m => [String(m.name || m.id).toLowerCase(), m]));
+  return rows.map(r => byName.has(r.name) ? { ...byName.get(r.name), ...r,
+    grade: r.grade ?? byName.get(r.name).grade,
+    migrationStatus: r.migrationStatus ?? byName.get(r.name).migrationStatus,
+    migration: r.migration ?? byName.get(r.name).migration } : r);
+}
+
+/* Operations queue. reported=false means the backend sent no
+   operations field: history (jobs) may still list, but cancel /
+   retry buttons are not offered for controls nobody reported. */
+function operationActions(op) {
+  const status = normStatus(op && op.status);
+  const cancellable = boolOf(firstOf(op || {}, ["cancellable", "cancelable", "canCancel"]));
+  const retryable = boolOf(firstOf(op || {}, ["retryable", "canRetry"]));
+  return {
+    canCancel: ["queued", "pending", "waiting"].includes(status) && cancellable !== false,
+    canRetry: ["failed", "error", "cancelled", "canceled"].includes(status) && retryable !== false,
+  };
+}
+function normalizeOperations(d) {
+  let raw = d ? firstOf(d, ["operations", "operationQueue", "queue"]) : undefined;
+  if (raw && typeof raw === "object" && !Array.isArray(raw))
+    raw = firstOf(raw, ["items", "list", "queue", "operations"]);
+  const reported = Array.isArray(raw);
+  const source = reported ? raw : (Array.isArray(d?.jobs) ? d.jobs : []);
+  const items = asList(source).map((op, i) => ({
+    raw: op,
+    id: str(firstOf(op, ["id", "operationId"]) ?? i),
+    label: str(firstOf(op, ["label", "title", "kind"])) || "Operation",
+    status: str(firstOf(op, ["status", "state"])) || "unknown",
+    detail: str(op.detail),
+    when: str(firstOf(op, ["when", "queuedAt", "startedAt", "finishedAt", "createdAt"])),
+    position: Number.isFinite(Number(op.position)) && op.position != null ? Number(op.position) : null,
+    service: str(op.service),
+    attempt: Number.isFinite(Number(op.attempt)) && op.attempt != null ? Number(op.attempt) : null,
+  }));
+  return { reported, items };
+}
+function opActionPayload(op, verb) {
+  const raw = (op && op.raw) || op || {};
+  const explicit = explicitAction(verb === "cancel"
+    ? (raw.cancelAction || raw.actions?.cancel)
+    : (raw.retryAction || raw.actions?.retry));
+  if (explicit) return explicit;
+  return { kind: `${verb}-operation`,
+           operationId: firstOf(raw, ["id", "operationId"]) ?? (op && op.id) };
+}
+function OperationsPanel({ d, act, busy }) {
+  const { reported, items } = normalizeOperations(d);
+  const queued = items.filter(o => normStatus(o.status) === "queued").length;
+  const running = items.filter(o => normStatus(o.status) === "running").length;
+  return html`<section class="panel ops-panel" aria-label="Operations">
+    <h2>Operations ${items.length > 0 && html`<span class="badge" aria-hidden="true">${running} running · ${queued} queued</span>`}</h2>
+    ${!reported && items.length === 0 && html`<p class="desc">No operations reported. This Nyams version does not report its operation queue yet — actions you run still land in the history below with their real result.</p>`}
+    ${!reported && items.length > 0 && html`<p class="desc" role="status">Queue controls are not reported by this Nyams version, so cancel and retry are not offered here. This is the recorded history:</p>`}
+    ${reported && items.length === 0 && html`<p class="desc">Queue is empty — nothing running or waiting.</p>`}
+    ${items.length > 0 && html`<ul class="op-list">${items.map(op => {
+      const { canCancel, canRetry } = reported ? operationActions(op.raw) : {};
+      const meta = [op.when, op.service, op.position > 0 ? `position ${op.position} in queue` : "",
+        op.attempt > 1 ? `attempt ${op.attempt}` : ""].filter(Boolean).join(" · ");
+      return html`<li key=${op.id} class="op-row">
+        <div class="op-main"><strong class="op-label">${op.label}</strong>
+          <span class="sev ${jobSev(normStatus(op.status))}">${op.status}</span>
+          ${meta && html`<p class="op-meta">${meta}</p>`}
+          ${op.detail && (op.detail.length > 280
+            ? html`<p class="op-detail">${trunc(op.detail, 280)}</p><details><summary>Full detail</summary><p class="op-detail">${op.detail}</p></details>`
+            : html`<p class="op-detail">${op.detail}</p>`)}
+        </div>
+        ${(canCancel || canRetry) && html`<span class="op-actions">
+          ${canCancel && html`<button class="btn small" disabled=${busy}
+            aria-label=${`Cancel queued operation: ${op.label}`}
+            onClick=${() => act("cancel-operation", op)}>Cancel queued</button>`}
+          ${canRetry && html`<button class="btn small" disabled=${busy}
+            aria-label=${`Retry operation: ${op.label}`}
+            onClick=${() => act("retry-operation", op)}>Retry</button>`}
+        </span>`}
+      </li>`;
+    })}</ul>`}
+  </section>`;
+}
+
+/* Connections: per dependent, which provider it actually uses.
+   Grouped by dependent so "what does Sonarr talk to" reads in one
+   place. No wiring field = honest empty, no derived guesses. */
+function normalizeConnections(d) {
+  const sources = [];
+  let reported = false;
+  for (const key of ["connections", "wiring"]) {
+    if (Array.isArray(d?.[key])) { reported = true; sources.push(...asList(d[key])); }
+  }
+  if (Array.isArray(d?.dependencyGraph?.edges)) {
+    reported = true; sources.push(...asList(d.dependencyGraph.edges));
+  }
+  for (const svc of asList(d?.services) || []) {
+    for (const key of ["connections", "dependencies"]) {
+      if (Array.isArray(svc[key])) {
+        reported = true;
+        sources.push(...asList(svc[key]).map(c =>
+          ({ dependent: svc.title || svc.name, ...c })));
+      }
+    }
+  }
+  const items = sources.map(c => ({
+    dependent: str(firstOf(c, ["dependent", "from", "service", "consumer", "client"])) || "Unknown dependent",
+    provider: str(firstOf(c, ["provider", "to", "target", "dependency", "server"])) || "Unknown provider",
+    kind: str(firstOf(c, ["kind", "type", "role"])) || "connection",
+    status: str(firstOf(c, ["status", "state"]))
+      || (c.ok === true ? "connected" : c.ok === false ? "failed" : "unknown"),
+    detail: str(firstOf(c, ["detail", "description", "error", "note"])),
+    host: str(firstOf(c, ["host", "url", "address", "endpoint"])),
+  }));
+  return { reported, items };
+}
+function groupConnections(items) {
+  const groups = new Map();
+  for (const c of items || []) {
+    if (!groups.has(c.dependent)) groups.set(c.dependent, []);
+    groups.get(c.dependent).push(c);
+  }
+  return [...groups.entries()].map(([dependent, rows]) => ({ dependent, rows }));
+}
+function connectionSev(status) {
+  const s = normStatus(status);
+  if (["ok", "connected", "healthy", "ready", "up"].includes(s)) return "ok";
+  if (["failed", "error", "broken", "missing", "unreachable", "down"].includes(s)) return "bad";
+  if (["degraded", "warn", "warning", "stale", "unknown"].includes(s)) return "warn";
+  return "skip";
+}
+function Connections({ d }) {
+  const { reported, items } = normalizeConnections(d);
+  const groups = groupConnections(items);
+  const bad = items.filter(c => connectionSev(c.status) === "bad").length;
+  const ok = items.filter(c => connectionSev(c.status) === "ok").length;
+  return html`<h1 tabindex="-1">Connections</h1>
+  <p class="sub">Which provider each app actually uses — download clients, indexers, metadata and requests, grouped by the app that depends on them.</p>
+  ${!reported && html`<p class="empty">Connection wiring is not reported by this Nyams version yet. When it is, each app will list its providers here with their real status — nothing is guessed in the meantime. Wiring is still reconciled automatically on start; check Doctor in Settings for wiring problems.</p>`}
+  ${reported && items.length === 0 && html`<p class="empty">No connections reported. No app currently depends on another app's provider, or wiring has not run yet — start the stack to reconcile it.</p>`}
+  ${items.length > 0 && html`<div>
+    <p class="desc" role="status">${ok} connected · ${bad} failed · ${items.length - ok - bad} other/unknown, across ${groups.length} dependent app${groups.length === 1 ? "" : "s"}.</p>
+    ${groups.map(g => html`<section key=${g.dependent} class="panel conn-group" aria-label=${`Connections for ${g.dependent}`}>
+      <h2>${g.dependent} <span class="badge" aria-hidden="true">${g.rows.length}</span></h2>
+      <ul class="conn-list">${g.rows.map((c, i) => html`<li key=${`${c.provider}|${c.kind}|${i}`} class="conn-row">
+        <div class="conn-main"><strong>${c.provider}</strong>
+          <span class="badge">${c.kind}</span>
+          <span class="sev ${connectionSev(c.status)}">${c.status}</span>
+          ${c.host && html`<p class="conn-detail">${c.host}</p>`}
+          ${c.detail && html`<p class="conn-detail">${c.detail}</p>`}
+        </div></li>`)}</ul>
+    </section>`)}
+  </div>`}`;
+}
+
+/* Plan/diff preview before Apply. The local config diff is always
+   exact (baseline vs form, secrets masked); backend container /
+   wiring steps render only when the backend reports a plan. */
+const SECRET_KEY = /PASSWORD|TOKEN|SECRET|PROXIES/;
+function diffValue(key, v) {
+  if (SECRET_KEY.test(key)) return v ? "(value hidden)" : "(unchanged — hidden)";
+  if (v === true) return "On";
+  if (v === false) return "Off";
+  if (v === "" || v == null) return "(empty)";
+  return String(v);
+}
+function configDiff(baselineJson, form) {
+  if (!form || !baselineJson) return [];
+  let base;
+  try { base = JSON.parse(baselineJson); } catch (_) { return []; }
+  const keys = [...new Set([...Object.keys(base || {}), ...Object.keys(form)])];
+  return keys
+    .filter(k => JSON.stringify(base?.[k] ?? "") !== JSON.stringify(form[k] ?? ""))
+    .map(k => ({ key: k, secret: SECRET_KEY.test(k),
+                 from: diffValue(k, base?.[k]), to: diffValue(k, form[k]) }));
+}
+function planSteps(plan) {
+  const raw = Array.isArray(plan) ? plan
+    : asList(firstOf(plan || {}, ["steps", "changes", "actions", "items"])) || [];
+  return (raw || []).filter(s => s && typeof s === "object").map(s => {
+    const action = str(firstOf(s, ["action", "kind", "op"])) || "change";
+    return { action,
+      target: str(firstOf(s, ["service", "target", "name"])),
+      detail: str(firstOf(s, ["detail", "description", "summary"])),
+      destructive: s.destructive === true || /remove|delete|destroy|recreate/i.test(action) };
+  });
+}
+function planFromState(d, cfg) {
+  return firstOf(d || {}, ["plan", "applyPlan", "planPreview"])
+    ?? firstOf(cfg || {}, ["_plan", "plan"]);
+}
+function PlanPreview({ diff, plan, planState, onPreview, busy }) {
+  const steps = planSteps(plan);
+  const planKnown = plan !== undefined && plan !== null;
+  return html`<section class="plan-preview" aria-label="Plan preview">
+    <h3>Plan preview — before you apply</h3>
+    ${diff.length === 0 && steps.length === 0 && html`<p class="desc">No unsaved changes. Edit configuration above and the exact changes will be listed here before “Save and apply” does anything.</p>`}
+    ${diff.length > 0 && html`<div><p class="desc" role="status">${diff.length} configuration change${diff.length === 1 ? "" : "s"} will be saved:</p>
+      <ul class="diff-list">${diff.map(c => html`<li key=${c.key} class="diff-row"
+        aria-label=${`${c.key}: ${c.from} to ${c.to}`}>
+        <code>${c.key}</code>
+        <span class="diff-old">${c.from}</span><span aria-hidden="true">→</span>
+        <span class="diff-new">${c.to}</span>
+      </li>`)}</ul></div>`}
+    ${steps.length > 0 && html`<div><p class="desc">Container and wiring steps the backend reports for this apply:</p>
+      <ul class="plan-list">${steps.map((s, i) => html`<li key=${i} class="plan-step">
+        <div class="plan-main"><span class="badge ${s.destructive ? "warn" : ""}">${s.action}</span>
+        ${s.target && html`<strong> ${s.target}</strong>`}
+        ${s.destructive && html`<span class="badge warn">Recreates/removes</span>`}
+        ${s.detail && html`<p class="plan-detail">${s.detail}</p>`}</div>
+      </li>`)}</ul></div>`}
+    ${planKnown && steps.length === 0 && html`<p class="desc" role="status">Backend plan reports no container or wiring changes for this apply.</p>`}
+    ${!planKnown && planState?.status !== "unavailable" && html`<div class="actions">
+      <button class="btn small" disabled=${busy || planState?.status === "loading"}
+        onClick=${onPreview}>${planState?.status === "loading" ? "Loading plan…" : "Preview container & wiring plan"}</button>
+      <span class="desc">Local changes above are exact; container/wiring effects come from the backend plan.</span>
+    </div>`}
+    ${planState?.status === "unavailable" && html`<p class="desc" role="status">Container & wiring plan is not available from this Nyams version${planState.error ? ` (server said: ${planState.error})` : ""}. The local changes above are still exact — apply will save them and reconcile wiring as usual.</p>`}
+  </section>`;
+}
+
+/* Backup matrix + restore dry-run. Unreported inclusion/verified
+   cells say "Not reported" — a guessed tick here would be a lie
+   about what a restore can bring back. */
+function normalizeBackups(d) {
+  const raw = firstOf(d || {}, ["backups", "backupArchives"])
+    ?? (d?.backup && typeof d.backup === "object" ? d.backup.archives : undefined);
+  if (!Array.isArray(raw)) return null;
+  return asList(raw).map(b => {
+    let includes = null;
+    if (Array.isArray(b.includes)) includes = new Set(b.includes.map(x => str(x).toLowerCase()));
+    else if (b.includes && typeof b.includes === "object")
+      includes = new Set(Object.entries(b.includes).filter(([, v]) => v === true)
+        .map(([k]) => k.toLowerCase()));
+    else if (b.configOnly === true) includes = new Set(["config"]);
+    return { raw: b,
+      file: str(firstOf(b, ["file", "name", "archive"])),
+      when: str(firstOf(b, ["when", "createdAt", "date"])),
+      sizeBytes: Number.isFinite(Number(b.sizeBytes ?? b.size)) && (b.sizeBytes ?? b.size) != null
+        ? Number(b.sizeBytes ?? b.size) : null,
+      includes,
+      verified: boolOf(firstOf(b, ["verified", "hashVerified", "sha256Verified"])),
+      status: str(b.status),
+      dryRun: (b.dryRun && typeof b.dryRun === "object") ? b.dryRun
+        : (b.restoreDryRun && typeof b.restoreDryRun === "object") ? b.restoreDryRun : null };
+  });
+}
+function backupMatrixRows(d) {
+  let raw = firstOf(d || {}, ["backupMatrix"])
+    ?? (d?.backup && typeof d.backup === "object" ? d.backup.matrix : undefined);
+  if (raw && typeof raw === "object" && !Array.isArray(raw))
+    raw = firstOf(raw, ["rows", "services", "items"]);
+  if (!Array.isArray(raw)) return null;
+  return asList(raw).map(r => ({
+    service: str(firstOf(r, ["service", "name", "title"])) || "Unknown service",
+    config: boolOf(firstOf(r, ["config", "configuration"])),
+    data: boolOf(firstOf(r, ["data", "appdata", "database"])),
+    media: boolOf(r.media),
+    note: str(firstOf(r, ["note", "detail", "excludedReason", "reason"])),
+  }));
+}
+const matrixCell = v => v === true ? "Included" : v === false ? "Excluded" : "Not reported";
+function dryRunView(dry) {
+  if (!dry || typeof dry !== "object") return null;
+  const list = v => Array.isArray(v) ? v.map(str).filter(Boolean) : [];
+  return { status: str(dry.status), detail: str(firstOf(dry, ["detail", "summary"])),
+    wouldOverwrite: list(firstOf(dry, ["wouldOverwrite", "overwrites", "files"])),
+    warnings: list(dry.warnings) };
+}
+function BackupsPanel({ d, act, busy }) {
+  const backups = normalizeBackups(d);
+  const matrix = backupMatrixRows(d);
+  const lastDry = dryRunView(d?.restoreDryRun);
+  return html`<section class="panel backups-panel" aria-label="Backups">
+    <h2>Backups</h2>
+    ${backups === null && matrix === null && html`<div>
+      <p class="desc">Backup contents are not reported by this Nyams version yet, so there is no matrix to show — which services' config/data a backup includes, and whether an archive verified, will appear here when the backend reports them. Backing up and restoring still work:</p>
+      <div class="actions">
+        <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
+        <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
+      </div></div>`}
+    ${matrix !== null && html`<div class="matrix-wrap" tabindex="0" role="region" aria-label="Backup inclusion matrix, scrollable">
+      <table class="matrix"><caption>What a backup includes, per service</caption>
+      <thead><tr><th scope="col">Service</th><th scope="col">Config</th><th scope="col">Data</th><th scope="col">Media</th><th scope="col">Note</th></tr></thead>
+      <tbody>${matrix.map(r => html`<tr key=${r.service}>
+        <th scope="row" data-label="Service">${r.service}</th>
+        <td data-label="Config">${matrixCell(r.config)}</td>
+        <td data-label="Data">${matrixCell(r.data)}</td>
+        <td data-label="Media">${matrixCell(r.media)}</td>
+        <td data-label="Note">${r.note || "—"}</td></tr>`)}</tbody></table></div>`}
+    ${backups !== null && backups.length === 0 && html`<p class="desc">No backup archives reported yet. “Back up now” creates the first one.</p>`}
+    ${backups !== null && backups.length > 0 && html`<div class="matrix-wrap" tabindex="0" role="region" aria-label="Backup archives, scrollable">
+      <table class="matrix"><caption>Backup archives</caption>
+      <thead><tr><th scope="col">File</th><th scope="col">When</th><th scope="col">Size</th><th scope="col">Config</th><th scope="col">Media</th><th scope="col">Verified</th><th scope="col">Check</th></tr></thead>
+      <tbody>${backups.map(b => html`<tr key=${b.file || b.when}>
+        <td data-label="File" class="backup-file">${b.file || "—"}</td>
+        <td data-label="When">${b.when || "—"}</td>
+        <td data-label="Size" class="num">${fmtBytes(b.sizeBytes)}</td>
+        <td data-label="Config">${b.includes ? matrixCell(b.includes.has("config")) : "Not reported"}</td>
+        <td data-label="Media">${b.includes ? matrixCell(b.includes.has("media")) : "Not reported"}</td>
+        <td data-label="Verified">${b.verified === true ? "Verified" : b.verified === false ? "Failed" : (b.status || "Not reported")}</td>
+        <td data-label="Check"><span class="backup-actions">
+          <button class="btn small" disabled=${busy || !b.file}
+            aria-label=${`Restore dry-run for ${b.file || "this backup"} — checks what would be overwritten, changes nothing`}
+            onClick=${() => act("restore-dry-run", b)}>Restore dry-run</button>
+        </span></td></tr>`)}</tbody></table></div>`}
+    ${backups !== null && backups.map(b => {
+      const dry = dryRunView(b.dryRun);
+      return dry && html`<div key=${`dry-${b.file}`} class="dry-run" role="status">
+        <strong>Restore dry-run${b.file ? ` — ${b.file}` : ""}${dry.status ? `: ${dry.status}` : ""}</strong>
+        ${dry.detail && html`<p class="desc">${dry.detail}</p>`}
+        ${dry.wouldOverwrite.length > 0 && html`<p class="desc">Would overwrite: ${dry.wouldOverwrite.join(", ")}</p>`}
+        ${dry.warnings.map(w => html`<p key=${w} class="ram-warn" role="alert">${w}</p>`)}
+      </div>`;
+    })}
+    ${lastDry && html`<div class="dry-run" role="status">
+      <strong>Latest restore dry-run${lastDry.status ? `: ${lastDry.status}` : ""}</strong>
+      ${lastDry.detail && html`<p class="desc">${lastDry.detail}</p>`}
+      ${lastDry.wouldOverwrite.length > 0 && html`<p class="desc">Would overwrite: ${lastDry.wouldOverwrite.join(", ")}</p>`}
+      ${lastDry.warnings.map(w => html`<p key=${w} class="ram-warn" role="alert">${w}</p>`)}
+    </div>`}
+    ${(backups !== null || matrix !== null) && html`<div class="actions" style="margin-top:14px">
+      <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
+      <button class="btn" disabled=${busy} onClick=${() => act("restore")}>Restore backup…</button>
+      <span class="desc">Dry-run checks an archive without overwriting anything; Restore asks you to type “restore” first.</span>
+    </div>`}
+  </section>`;
+}
+
+/* Update hold / undo, per service. Reported only when the backend
+   sends hold/undo fields; otherwise the panel says so plainly. */
+function updateView(svc) {
+  if (!svc || typeof svc !== "object") return { reported: false };
+  const holdRaw = firstOf(svc, ["updateHeld", "held", "updateHold", "pinned", "holdUpdates"]);
+  const held = boolOf(holdRaw && typeof holdRaw === "object" ? holdRaw.held : holdRaw);
+  const undoRaw = firstOf(svc, ["updateUndo", "undoUpdate", "lastUpdate"]);
+  const undoObj = undoRaw && typeof undoRaw === "object" ? undoRaw : null;
+  const undoAvailable = undoRaw === true || undoObj?.available === true
+    || svc.undoAvailable === true;
+  const reported = held !== undefined || undoRaw !== undefined
+    || svc.undoAvailable !== undefined;
+  return { reported, held, undoAvailable,
+    undoFrom: str(firstOf(undoObj || {}, ["from", "fromVersion", "previous"])),
+    undoTo: str(firstOf(undoObj || {}, ["to", "toVersion", "current"])),
+    undoWhen: str(firstOf(undoObj || {}, ["when", "updatedAt", "date"])) };
+}
+function normalizeUpdates(d) {
+  const byName = new Map();
+  for (const u of asList(d?.updates) || []) {
+    const name = str(firstOf(u, ["service", "name", "id"])).toLowerCase();
+    if (name) byName.set(name, u);
+  }
+  const rows = [];
+  const seen = new Set();
+  for (const svc of asList(d?.services) || []) {
+    const merged = { ...(byName.get(str(svc.name).toLowerCase()) || {}), ...svc };
+    const view = updateView(merged);
+    if (view.reported) { rows.push({ svc: merged, view }); seen.add(str(svc.name).toLowerCase()); }
+  }
+  for (const [name, u] of byName) {
+    if (seen.has(name)) continue;
+    const svc = { name, title: str(firstOf(u, ["title", "label"])) || name, ...u };
+    const view = updateView(svc);
+    if (view.reported) rows.push({ svc, view });
+  }
+  return rows;
+}
+function UpdatesPanel({ d, act, busy }) {
+  const rows = normalizeUpdates(d);
+  return html`<section class="panel updates-panel" aria-label="Updates">
+    <h2>Updates</h2>
+    ${rows.length === 0 && html`<div>
+      <p class="desc">Update holds and undo are not reported by this Nyams version yet. “Update stack” pulls the latest images and recreates containers; there is no per-service hold or undo to offer here until the backend reports them.</p>
+      <div class="actions"><button class="btn" disabled=${busy} onClick=${() => act("update")}>Update stack</button></div>
+    </div>`}
+    ${rows.length > 0 && html`<ul class="upd-list">${rows.map(({ svc, view }) => html`
+      <li key=${svc.name} class="upd-row">
+        <div class="upd-main"><strong>${svc.title || svc.name}</strong>
+          ${view.held === true && html`<span class="badge warn">Update held</span>`}
+          ${view.held === false && html`<span class="badge">Not held</span>`}
+          ${view.undoAvailable && html`<span class="badge">Undo available</span>`}
+          ${(view.undoFrom || view.undoTo || view.undoWhen) && html`<p class="upd-detail">Last update${view.undoFrom ? ` from ${view.undoFrom}` : ""}${view.undoTo ? ` to ${view.undoTo}` : ""}${view.undoWhen ? ` · ${view.undoWhen}` : ""}</p>`}
+        </div>
+        <span class="upd-actions">
+          ${view.held !== undefined && html`<button class="btn small" disabled=${busy}
+            aria-pressed=${view.held}
+            aria-label=${`${view.held ? "Release update hold on" : "Hold updates for"} ${svc.title || svc.name}`}
+            onClick=${() => act("update-hold", svc)}>${view.held ? "Release hold" : "Hold updates"}</button>`}
+          ${view.undoAvailable && html`<button class="btn small" disabled=${busy}
+            aria-label=${`Undo last update of ${svc.title || svc.name}`}
+            onClick=${() => act("update-undo", svc)}>Undo update…</button>`}
+        </span>
+      </li>`)}</ul>`}
+  </section>`;
+}
+
 function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
   /* No sample, no number: engine down / state unknown / not running
      renders "—", even if a payload carries 0s. A sampled 0% CPU on a
@@ -504,6 +1042,9 @@ function ServiceCard({ s, act, busy, hostBytes, engineDown }) {
         ${isPrimary ? html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>` : html`<${RoleBadge} role=${s.role}/>`}
         ${typeof s.lan === "boolean" && html`<span class="badge ${s.lan ? "lan" : ""}" title=${s.lan ? "Reachable on the LAN (plaintext HTTP)" : "Loopback only"}>${s.lan ? "LAN" : "Loopback"}</span>`}
         ${highRam && html`<span class="badge warn" title=${`${s.title} is using over 20% of host RAM`}>High RAM</span>`}
+        <${CatalogBadges} item=${s}/>
+        ${updateView(s).held === true && html`<span class="badge warn" title="Updates are held for this service">Update held</span>`}
+        ${updateView(s).undoAvailable && html`<span class="badge" title="The last update can be undone from Settings">Undo available</span>`}
         </h3><p>${s.description}</p></div></div>
     <span class="svc-status"><${Pill} s=${s}/></span>
     <span class="num svc-port">${s.mode === "external" ? "External" : s.port ? `:${s.port}` : "—"}</span>
@@ -653,6 +1194,9 @@ function migrateConfirm(item) {
    podman-migrate is unscoped: no service/file keys, ever. */
 function confirmPayload(confirm, text, file) {
   if (!confirm) return null;
+  if (explicitAction(confirm.action)) return confirm.action;
+  if (confirm.kind === "update-undo")
+    return { kind: "update-undo", service: confirm.service, confirm: text };
   if (confirm.kind === "destroy")
     return { kind: "destroy", service: confirm.service, confirm: text };
   if (confirm.kind === "restore")
@@ -718,8 +1262,8 @@ function Rail({ d, act, busy }) {
    subset may run), one Primary badge, per-service LAN switch,
    idle-RAM estimate + warnings. Pure render from the /api/config
    body; actions go through the same act() jobs as service rows. */
-function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes }) {
-  const rows = mediaCatalogRows(cfg);
+function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes, meta }) {
+  const rows = mergeCatalogMeta(mediaCatalogRows(cfg), meta);
   const ramWarn = mediaRamWarning(rows, hostBytes);
   const portWarn = mediaPortWarning(rows);
   const setWarn = cfg && cfg._enabled_set_error
@@ -740,7 +1284,8 @@ function MediaCatalog({ cfg, cfgErr, act, busy, hostBytes }) {
         <span class="mono" style=${`background:${COLORS[r.name] || "#3b6fe0"};color:${monoText(COLORS[r.name] || "#3b6fe0")}`} aria-hidden="true">${r.title.slice(0, 1)}</span>
         <div class="catalog-id"><h3>${r.title}
           ${r.primary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
-          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span></h3>
+          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span>
+          <${CatalogBadges} item=${r}/></h3>
           <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
         <span class="catalog-actions">
           ${r.enabled && !r.primary && html`<button class="btn small ghost" disabled=${busy}
@@ -784,7 +1329,7 @@ function ArrCatalog({ d, act, busy }) {
     </ol>
     <div class="arr-grid">${stacks.map(stack => html`
       <article key=${stack.id} class="arr-card ${stack.primary ? "is-primary" : ""}">
-        <div class="arr-card-head"><h3>${stack.title}</h3><${RoleBadge} role=${stack.role}/></div>
+        <div class="arr-card-head"><h3>${stack.title}</h3><${RoleBadge} role=${stack.role}/><${CatalogBadges} item=${stack}/></div>
         <p class="desc">${stack.description} · ${stack.ram}</p>
         <p class="arr-status">
           ${stack.enabled ? `${stack.running}/${(stack.members || []).length} running` : "Off"}
@@ -843,15 +1388,17 @@ function Services({ d, act, busy }) {
   </div>
   <${ArrCatalog} d=${d} act=${act} busy=${busy}/>
   <${MediaCatalog} cfg=${catalogCfg} cfgErr=${catalogErr} act=${actAndReload} busy=${busy}
-    hostBytes=${resourceView(d).hostMem}/>
+    hostBytes=${resourceView(d).hostMem} meta=${d.services}/>
   ${list.length ? html`<section class="panel" style="margin-top:22px"><${ServiceTable} list=${list} act=${act} busy=${busy} hostBytes=${resourceView(d).hostMem} engineDown=${!!d.engineError}/></section>`
     : html`<p class="empty">No services match. <button class="btn small" onClick=${() => { setQ(""); setF("all"); }}>Clear search and filter</button></p>`}`;
 }
 
 const trunc = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n) + "…" : s; };
-function Activity({ d }) {
+function Activity({ d, act, busy }) {
   return html`<h1 tabindex="-1">Activity</h1>
-  <p class="sub">Every operation Nyams ran, with the actual error and the fix — never a bare “HTTPError”.</p>
+  <p class="sub">Every operation Nyams ran, with the actual error and the fix — never a bare “HTTPError”. Queued operations can be cancelled and failed ones retried when the backend reports queue controls.</p>
+  <${OperationsPanel} d=${d} act=${act} busy=${busy}/>
+  <h2 style="margin-top:26px">History</h2>
   ${d.jobs.length ? html`<div class="panel activity"><div class="act-head" aria-hidden="true"><span>When</span><span>Operation</span><span>Result</span><span>Detail</span></div>
   ${d.jobs.map(j => html`<article class="act-row" key=${j.id}>
     <span class="act-when">${j.when}</span>
@@ -875,6 +1422,20 @@ function Settings({ d, act, say, reload, busy }) {
   const [form, setForm] = useState(null);
   const [baseline, setBaseline] = useState(null);
   const [saving, setSaving] = useState(false);
+  /* Backend plan preview: fetched on demand from GET /api/plan;
+     a backend without it answers an error, shown honestly in the
+     panel instead of pretending the local diff is the whole plan. */
+  const [planState, setPlanState] = useState({ status: "idle", plan: null, error: "" });
+  const previewPlan = async () => {
+    setPlanState({ status: "loading", plan: null, error: "" });
+    try {
+      const p = await api("/api/plan");
+      if (p && p.error) throw new Error(p.error);
+      setPlanState({ status: "loaded", plan: p, error: "" });
+    } catch (e) {
+      setPlanState({ status: "unavailable", plan: null, error: e.message });
+    }
+  };
   const loadCfg = () => {
     setCfgErr("");
     api("/api/config").then(c => {
@@ -990,7 +1551,7 @@ function Settings({ d, act, say, reload, busy }) {
       f.MEDIA_SERVERS_ENABLED === "none" ? "" : f.MEDIA_SERVERS_ENABLED, svc, true),
     PRIMARY_MEDIA_SERVER: svc,
   });
-  const catalogRows = form ? mediaCatalogRows(form) : [];
+  const catalogRows = form ? mergeCatalogMeta(mediaCatalogRows(form), d.services) : [];
   const ramWarn = mediaRamWarning(catalogRows, resourceView(d).hostMem);
   const portWarn = mediaPortWarning(catalogRows);
   const dirty = !!(form && baseline && JSON.stringify(form) !== baseline);
@@ -1060,7 +1621,8 @@ function Settings({ d, act, say, reload, busy }) {
         <span class="mono" style=${`background:${COLORS[r.name] || "#3b6fe0"};color:${monoText(COLORS[r.name] || "#3b6fe0")}`} aria-hidden="true">${r.title.slice(0, 1)}</span>
         <div class="catalog-id"><h3>${r.title}
           ${r.primary && html`<span class="badge primary" title="Primary media server — Seerr and Bazarr follow this one">Primary</span>`}
-          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span></h3>
+          <span class="badge ${r.lan ? "lan" : ""}">${r.lan ? "LAN" : "Loopback"}</span>
+          <${CatalogBadges} item=${r}/></h3>
           <p>${r.description} · port ${r.port} · ~${r.ramMb} MB RAM idle (estimate)</p></div>
         <span class="catalog-actions">
           <label class="check"><input type="checkbox" checked=${r.enabled}
@@ -1110,6 +1672,9 @@ function Settings({ d, act, say, reload, busy }) {
             ${proxyNames().map(n => html`<option key=${n} value=${n}>${n}</option>`)}
           </select></div>`)}
       </div>
+      <${PlanPreview} diff=${configDiff(baseline, form)}
+        plan=${planState.status === "loaded" ? planState.plan : planFromState(d, cfg)}
+        planState=${planState} onPreview=${previewPlan} busy=${busy || saving}/>
       <div class="actions" style="margin-top:14px">
         <button class="btn primary" disabled=${saving || busy} onClick=${() => save(true)}>${saving ? "Saving…" : "Save and apply"}</button>
         <button class="btn" disabled=${saving || busy} onClick=${() => save(false)}>Save only</button>
@@ -1120,6 +1685,8 @@ function Settings({ d, act, say, reload, busy }) {
       <p class="desc">“Save and apply” saves, then queues a stack start so the new configuration, wiring and containers take effect. Dashboard host/port changes restart the dashboard on Save and apply (or next nyams start).</p>
     </div>`}
   </div>
+  <div style="margin-top:26px"><${BackupsPanel} d=${d} act=${act} busy=${busy}/></div>
+  <div style="margin-top:22px"><${UpdatesPanel} d=${d} act=${act} busy=${busy}/></div>
   <h2 style="margin-top:26px">Health checks (doctor)</h2>
   ${d.doctor.length ? html`<${DoctorList} doctor=${d.doctor}/>` : html`<p class="desc">No health checks reported.</p>`}
   <h2 style="margin-top:26px">Danger zone</h2>
@@ -1322,6 +1889,21 @@ function App() {
       setConfirm(migrateConfirm(obj));
       return;
     }
+    if (kind === "update-undo") {
+      /* Undoing an update recreates the container on the previous
+         image — typed confirm, like restore/destroy. */
+      setManage(null);
+      setConfirmText("");
+      setConfirmErr("");
+      setConfirmFile("");
+      const view = updateView(obj);
+      setConfirm({ kind, service: obj?.name, expected: "undo",
+        action: explicitAction(obj?.undoAction || obj?.actions?.undo),
+        title: `Undo last update of ${obj?.title || obj?.name || "this service"}?`,
+        body: `This recreates ${obj?.title || obj?.name || "the service"} on the previous image${view.undoFrom ? ` (${view.undoFrom})` : ""}${view.undoTo ? ` instead of ${view.undoTo}` : ""}. Config and media are kept; the service restarts.`,
+        confirmLabel: "Undo update" });
+      return;
+    }
     if (kind === "destroy" || kind === "restore") {
       setManage(null);
       setConfirmText("");
@@ -1357,6 +1939,29 @@ function App() {
           queuedResp = await postAction({ kind: "backup" });
           queued("Backup", queuedResp);
           break;
+        case "cancel-operation":
+          queuedResp = await postAction(opActionPayload(obj, "cancel"));
+          queued(`Cancel queued operation: ${obj.label}`, queuedResp);
+          break;
+        case "retry-operation":
+          queuedResp = await postAction(opActionPayload(obj, "retry"));
+          queued(`Retry operation: ${obj.label}`, queuedResp);
+          break;
+        case "restore-dry-run": {
+          const explicit = explicitAction(obj?.raw?.dryRunAction || obj?.raw?.actions?.dryRun);
+          queuedResp = await postAction(explicit || { kind: "restore-dry-run", file: obj.file });
+          say(`Restore dry-run for ${obj.file} started — it overwrites nothing; the result lands in Activity.`);
+          refreshSoon();
+          break;
+        }
+        case "update-hold": {
+          const held = updateView(obj).held === true;
+          const explicit = explicitAction(obj?.holdAction || obj?.actions?.hold);
+          queuedResp = await postAction(explicit
+            || { kind: "update-hold", service: svc, enabled: !held });
+          queued(`${held ? "Release update hold on" : "Hold updates for"} ${target}`, queuedResp);
+          break;
+        }
         case "toggle":
           queuedResp = await postAction({ kind: "toggle", service: svc, enabled: !obj.enabled });
           queued(`${obj.enabled ? "Disable" : "Enable"} ${target}`, queuedResp);
@@ -1455,6 +2060,8 @@ function App() {
       queuedResp = await postAction(confirmPayload(confirm, confirmText.trim(), file));
       const label = confirm.kind === "destroy"
         ? `Destroy ${confirm.service || "stack"}`
+        : confirm.kind === "update-undo"
+          ? `Undo update of ${confirm.service || "service"}`
         : confirm.kind === "podman-migrate"
           ? "Repair Podman (podman system migrate + start stack)"
           : `Restore ${file}`;
@@ -1502,7 +2109,8 @@ function App() {
     <${FreshnessBanner} d=${d}/>
     ${route === "overview" && html`<${Overview} d=${d} act=${act} busy=${busy}/>`}
     ${route === "services" && html`<${Services} d=${d} act=${act} busy=${busy}/>`}
-    ${route === "activity" && html`<${Activity} d=${d}/>`}
+    ${route === "connections" && html`<${Connections} d=${d}/>`}
+    ${route === "activity" && html`<${Activity} d=${d} act=${act} busy=${busy}/>`}
     ${route === "settings" && html`<${Settings} d=${d} act=${act} say=${say} reload=${load} busy=${busy}/>`}
   <${Toast} toast=${toast} close=${() => setToast(null)}/>
   ${manageSvc && html`<dialog ref=${dlg} aria-labelledby="manage-title" onClose=${() => setManage(null)}>
@@ -1514,6 +2122,11 @@ function App() {
     <div class="actions" style="margin-top:16px">
       <button class="btn" disabled=${busy} onClick=${() => act("restart", manageSvc)}>Restart ${manageSvc.title}</button>
       <button class="btn" disabled=${busy} onClick=${() => act("update", manageSvc)}>Update ${manageSvc.title}</button>
+      ${updateView(manageSvc).held !== undefined && html`<button class="btn" disabled=${busy}
+        aria-pressed=${updateView(manageSvc).held}
+        onClick=${() => act("update-hold", manageSvc)}>${updateView(manageSvc).held ? "Release update hold" : "Hold updates"}</button>`}
+      ${updateView(manageSvc).undoAvailable && html`<button class="btn" disabled=${busy}
+        onClick=${() => act("update-undo", manageSvc)}>Undo update…</button>`}
       <button class="btn" disabled=${busy} onClick=${() => act("logs", manageSvc)}>Logs</button>
       <button class="btn danger" disabled=${busy} onClick=${() => act("destroy", manageSvc)}>Destroy…</button>
       <span style="flex:1"></span>

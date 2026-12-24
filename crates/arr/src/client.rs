@@ -2,9 +2,8 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::error::{
-    check_status, is_transient_readiness_error, ApiError, ApiResult, Secret,
-};
+use super::error::{check_status, ApiError, ApiResult, Secret};
+use super::retry::{classify_retry, RetryClass, RetryContext};
 use super::transport::{Response, Transport};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,9 +45,15 @@ impl ArrKind {
             ArrKind::Prowlarr => ("category", "prowlarr"),
         }
     }
+    /// Categories Prowlarr syncs to this Arr, in mapping order:
+    /// anime 5070 before base TV 5000 (5070 is a subset of 5000
+    /// and first match wins when Prowlarr maps an indexer's
+    /// categories — nixflix ordering). The order is desired
+    /// state, not a set: planners/diffs compare it exactly, so an
+    /// application stored in the old 5000-first order updates once.
     pub fn sync_categories(self) -> &'static [i64] {
         match self {
-            ArrKind::Sonarr => &[5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5070, 5080],
+            ArrKind::Sonarr => &[5070, 5000, 5010, 5020, 5030, 5040, 5045, 5050, 5060, 5080],
             ArrKind::Radarr => &[2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080],
             ArrKind::Lidarr => &[3000, 3010, 3020, 3030, 3040],
             ArrKind::Prowlarr => &[],
@@ -57,6 +62,32 @@ impl ArrKind {
     pub fn managed_app_name(self) -> String {
         format!("{} (NYAMS)", self.name())
     }
+}
+
+/// Order a mapped-category list so a subcategory precedes its
+/// base category (anime 5070 before TV 5000): Prowlarr mapping
+/// is first-match, so base-first would swallow anime releases
+/// into the plain TV category. Stable for everything else;
+/// duplicates are dropped keeping first occurrence. Any future
+/// indexer/application category list nyams writes goes through
+/// this (or `sync_categories`, already ordered) — never raw.
+pub fn order_mapped_categories(categories: &[i64]) -> Vec<i64> {
+    let mut ordered: Vec<i64> = Vec::with_capacity(categories.len());
+    for &cat in categories {
+        if !ordered.contains(&cat) {
+            ordered.push(cat);
+        }
+    }
+    if let (Some(anime), Some(base)) = (
+        ordered.iter().position(|c| *c == 5070),
+        ordered.iter().position(|c| *c == 5000),
+    ) {
+        if anime > base {
+            let cat = ordered.remove(anime);
+            ordered.insert(base, cat);
+        }
+    }
+    ordered
 }
 
 
@@ -231,19 +262,27 @@ impl ArrClient {
         json_object(self.kind.name(), &resp.body, "system status")
     }
 
-    /// Poll until ready/deadline. Auth/redirects/other 4xx abort;
-    /// unreachable and 429/502/503/504 (still booting/migrating) retry
-    /// to deadline. Sleep capped at remaining deadline.
+    /// Poll until ready/deadline, classified by
+    /// [`classify_retry`] in readiness context: unreachable and
+    /// 429/502/503/504 (still booting/migrating) retry to
+    /// deadline, early 500 retries briefly, 401/auth early-stops
+    /// (waiting cannot fix a wrong key), other 4xx/redirects
+    /// abort. Sleep capped at remaining deadline.
     pub fn wait_ready(&self, deadline: Duration) -> ApiResult<Map<String, Value>> {
         let start = std::time::Instant::now();
+        let mut attempt: u32 = 0;
         loop {
             match self.system_status() {
                 Ok(s) => return Ok(s),
-                Err(e) if is_transient_readiness_error(&e) => {
+                Err(e)
+                    if classify_retry(&e, attempt, RetryContext::Readiness)
+                        == RetryClass::Retry =>
+                {
                     let elapsed = start.elapsed();
                     if elapsed >= deadline {
                         return Err(e);
                     }
+                    attempt += 1;
                     std::thread::sleep(
                         Duration::from_millis(500).min(deadline - elapsed),
                     );

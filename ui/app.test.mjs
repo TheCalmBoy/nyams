@@ -740,6 +740,301 @@ check("catalog styles: primary badge, LAN badge, RAM warning, rows",
       stylesCss.includes(".badge.primary") && stylesCss.includes(".badge.lan") &&
       stylesCss.includes(".ram-warn") && stylesCss.includes(".catalog-row"));
 
+/* ---- 9. 0.3.5 P0 surfaces: operations, plan, connections,
+ * catalog badges, backup matrix, update hold/undo. Fixtures are
+ * deliberately long/messy: unbroken tokens, unicode, wrong types,
+ * missing fields — the shapes that broke the UI before. ---- */
+const messy = "x".repeat(500);
+const messyPath = "/home/pedi/" + "very-long-folder-name/".repeat(20) + "config.xml";
+const messyLabel = `Restart sonarr-${messy} ünïcodé 🎬 ${messyPath}`;
+
+/* operations: reported queue, button gating by status */
+const opsState = { operations: [
+  { id: 7, label: messyLabel, status: "queued", position: 2, service: "sonarr",
+    detail: `Waiting behind update ${messyPath}` },
+  { id: 8, label: "Update stack", status: "running" },
+  { id: 9, label: "Backup", status: "failed", detail: `disk full ${messy}`,
+    attempt: 2 },
+  { id: 10, label: "Restore", status: "cancelled" },
+  { id: 11, label: "Start", status: "succeeded" },
+  { id: 12, label: "Queued but locked", status: "queued", cancellable: false },
+  { id: 13, label: "Failed no retry", status: "failed", retryable: false },
+], jobs: [] };
+const opsNorm = sandbox.normalizeOperations(opsState);
+check("operations: reported, messy rows normalized",
+      opsNorm.reported && opsNorm.items.length === 7 &&
+      opsNorm.items[0].label === messyLabel && opsNorm.items[0].position === 2);
+check("operations: cancel only queued, retry only failed/cancelled",
+      sandbox.operationActions({ status: "queued" }).canCancel &&
+      !sandbox.operationActions({ status: "running" }).canCancel &&
+      !sandbox.operationActions({ status: "succeeded" }).canCancel &&
+      sandbox.operationActions({ status: "failed" }).canRetry &&
+      sandbox.operationActions({ status: "cancelled" }).canRetry &&
+      !sandbox.operationActions({ status: "queued" }).canRetry &&
+      !sandbox.operationActions({ status: "queued", cancellable: false }).canCancel &&
+      !sandbox.operationActions({ status: "failed", canRetry: false }).canRetry);
+const opsText = render(sandbox.OperationsPanel, { d: opsState, act: () => {}, busy: false });
+check("operations panel: Cancel queued + Retry buttons, counts, messy label kept",
+      opsText.includes("Cancel queued") && opsText.includes("Retry") &&
+      opsText.includes("running") && opsText.includes("queued") &&
+      opsText.includes(messyLabel) && opsText.includes("position 2 in queue") &&
+      opsText.includes("attempt 2"), opsText.slice(0, 400));
+check("operations panel: locked queued / no-retry rows get no button (aria labels)",
+      !opsText.includes("Cancel queued operation: Queued but locked") &&
+      !opsText.includes("Retry operation: Failed no retry") &&
+      opsText.includes("Cancel queued operation:"));
+check("op payloads: default kind+operationId, explicit action verbatim",
+      JSON.stringify(sandbox.opActionPayload(opsNorm.items[0], "cancel")) ===
+        '{"kind":"cancel-operation","operationId":7}' &&
+      JSON.stringify(sandbox.opActionPayload(
+        { raw: { id: 1, retryAction: { kind: "backup" } } }, "retry")) ===
+        '{"kind":"backup"}' &&
+      JSON.stringify(sandbox.opActionPayload(
+        { raw: { id: 2, cancelAction: "bogus" } }, "cancel")) ===
+        '{"kind":"cancel-operation","operationId":2}');
+/* operations absent: jobs history, NO fake queue controls */
+const jobsOnly = { jobs: [{ id: 1, label: "Update stack", status: "queued",
+  when: "2026-12-24 10:00 UTC", detail: messy }] };
+const jobsOpsText = render(sandbox.OperationsPanel, { d: jobsOnly, act: () => {}, busy: false });
+check("operations absent: honest note, history listed, no cancel/retry offered",
+      !sandbox.normalizeOperations(jobsOnly).reported &&
+      jobsOpsText.includes("Queue controls are not reported") &&
+      jobsOpsText.includes("Update stack") &&
+      !jobsOpsText.includes("Cancel queued") && !jobsOpsText.includes(">Retry<"));
+check("operations absent + no jobs: honest empty state",
+      render(sandbox.OperationsPanel, { d: { jobs: [] }, act: () => {}, busy: false })
+        .includes("does not report its operation queue yet"));
+check("operations reported empty: queue-is-empty, not an error",
+      render(sandbox.OperationsPanel, { d: { operations: [], jobs: [] }, act: () => {}, busy: false })
+        .includes("Queue is empty"));
+check("operations nested {items:[...]} + wrong types survive",
+      sandbox.normalizeOperations({ operations: { items: [{ label: 42, status: null },
+        "junk", null, { id: "op-9", title: "T", state: "pending" }] } }).items.length === 2);
+
+/* plan/diff preview: exact local diff, secrets masked */
+const diffBase = JSON.stringify({ MEDIA_DIRECTORY: "/old/media", USE_VPN: false,
+  NYAMS_ADMIN_PASSWORD: "", PROXIES: "", TZ: "UTC" });
+const diff = sandbox.configDiff(diffBase, { MEDIA_DIRECTORY: messyPath, USE_VPN: true,
+  NYAMS_ADMIN_PASSWORD: "hunter2-secret", PROXIES: "main=http://user:pass@127.0.0.1:7897",
+  TZ: "UTC" });
+check("configDiff: only changed keys, bool/long values exact",
+      diff.length === 4 && diff.find(c => c.key === "MEDIA_DIRECTORY").to === messyPath &&
+      diff.find(c => c.key === "USE_VPN").from === "Off" &&
+      diff.find(c => c.key === "USE_VPN").to === "On" &&
+      !diff.some(c => c.key === "TZ"));
+check("configDiff: secrets never rendered",
+      !JSON.stringify(diff).includes("hunter2-secret") &&
+      !JSON.stringify(diff).includes("user:pass") &&
+      diff.find(c => c.key === "NYAMS_ADMIN_PASSWORD").to === "(value hidden)");
+check("configDiff: no changes / junk baseline = empty",
+      sandbox.configDiff(diffBase, JSON.parse(diffBase)).length === 0 &&
+      sandbox.configDiff("not json", { A: 1 }).length === 0 &&
+      sandbox.configDiff(null, null).length === 0);
+const planFixture = { steps: [
+  { action: "recreate", service: "sonarr", detail: `Bind changes ${messyPath}` },
+  { action: "noop", service: "radarr" },
+  { kind: "wire", target: "prowlarr", description: "Indexer sync" },
+  "junk", null ] };
+check("planSteps: shapes normalized, recreate flagged destructive",
+      sandbox.planSteps(planFixture).length === 3 &&
+      sandbox.planSteps(planFixture)[0].destructive &&
+      !sandbox.planSteps(planFixture)[1].destructive &&
+      sandbox.planSteps(planFixture)[2].target === "prowlarr" &&
+      sandbox.planSteps(null).length === 0 && sandbox.planSteps({}).length === 0);
+const planText = render(sandbox.PlanPreview, { diff, plan: planFixture,
+  planState: { status: "loaded" }, onPreview: () => {}, busy: false });
+check("plan preview: diff + steps + destructive badge before Apply",
+      planText.includes("Plan preview — before you apply") &&
+      planText.includes("MEDIA_DIRECTORY") && planText.includes("Recreates/removes") &&
+      planText.includes("Indexer sync") && !planText.includes("hunter2-secret"));
+check("plan preview: no changes honest empty + preview button offered",
+      render(sandbox.PlanPreview, { diff: [], plan: null,
+        planState: { status: "idle" }, onPreview: () => {}, busy: false })
+        .includes("No unsaved changes") &&
+      render(sandbox.PlanPreview, { diff, plan: null,
+        planState: { status: "idle" }, onPreview: () => {}, busy: false })
+        .includes("Preview container & wiring plan"));
+check("plan preview: backend unavailable stated, local diff still exact",
+      render(sandbox.PlanPreview, { diff, plan: null,
+        planState: { status: "unavailable", error: "HTTP 404: no plan" },
+        onPreview: () => {}, busy: false })
+        .includes("not available from this Nyams version") &&
+      sandbox.planFromState({ applyPlan: planFixture }, null) === planFixture &&
+      sandbox.planFromState({}, { _plan: planFixture }) === planFixture);
+check("settings wires plan preview above Save and apply + GET /api/plan",
+      appJs.indexOf("<${PlanPreview}") < appJs.indexOf('"Save and apply"') &&
+      appJs.includes('api("/api/plan")'));
+
+/* connections: per-dependent grouping, honest empty */
+const connState = { services: [], connections: [
+  { dependent: "Sonarr", provider: `qBittorrent-${messy}`, kind: "download-client",
+    status: "connected", host: "http://qbittorrent:8080/" + messy },
+  { dependent: "Sonarr", provider: "Prowlarr", kind: "indexer", status: "failed",
+    detail: `401 from ${messyPath}` },
+  { dependent: "Seerr", provider: "Ferrofin", kind: "media-server", status: "ok" },
+  { from: "Bazarr", to: "Sonarr", type: "subtitle-source", ok: false },
+  { dependent: "Radarr" },
+  "junk",
+] };
+const connNorm = sandbox.normalizeConnections(connState);
+check("connections: normalized, missing provider/status honest unknowns",
+      connNorm.reported && connNorm.items.length === 5 &&
+      connNorm.items[4].provider === "Unknown provider" &&
+      connNorm.items[4].status === "unknown" &&
+      connNorm.items[3].status === "failed");
+check("connections grouped per dependent",
+      sandbox.groupConnections(connNorm.items).map(g => g.dependent).join(",") ===
+        "Sonarr,Seerr,Bazarr,Radarr" &&
+      sandbox.groupConnections(connNorm.items)[0].rows.length === 2);
+const connText = render(sandbox.Connections, { d: connState });
+check("connections view: groups, kinds, status text, counts",
+      connText.includes("Sonarr") && connText.includes("Seerr") &&
+      connText.includes("download-client") && connText.includes("failed") &&
+      connText.includes("connected") && connText.includes(messy));
+check("connections absent: honest empty, nothing guessed",
+      !sandbox.normalizeConnections({ services: [] }).reported &&
+      render(sandbox.Connections, { d: { services: [] } })
+        .includes("not reported by this Nyams version yet"));
+check("connections per-service dependencies honoured",
+      sandbox.normalizeConnections({ services: [{ name: "sonarr", title: "Sonarr",
+        dependencies: [{ provider: "Prowlarr", kind: "indexer", status: "connected" }] }] })
+        .items[0].dependent === "Sonarr");
+check("connections route registered with nav icon",
+      appJs.includes('["connections", "Connections"]') &&
+      appJs.includes('route === "connections"') && appJs.includes("connections: 'M7 7h4v4H7z"));
+
+/* catalog grade/migration badges */
+check("gradeView: letter/word/score, absent = null",
+      sandbox.gradeView({ grade: "B+" }).label === "Grade B+" &&
+      sandbox.gradeView({ grade: "B+" }).cls === "grade-b" &&
+      sandbox.gradeView({ grade: "great" }).cls === "grade-a" &&
+      sandbox.gradeView({ grade: 82 }).label === "Grade 82/100" &&
+      sandbox.gradeView({ grade: 4.5 }).label === "Grade 4.5/5" &&
+      sandbox.gradeView({}) === null && sandbox.gradeView({ grade: "" }) === null &&
+      sandbox.gradeView(null) === null);
+check("migrationView: known states, explicit false, absent = null",
+      sandbox.migrationView({ migrationStatus: "fresh" }).label.includes("Fresh library") &&
+      sandbox.migrationView({ migration: { status: "copied" } }).cls === "migration-ok" &&
+      sandbox.migrationView({ migrationStatus: false }).label === "Not migrated" &&
+      sandbox.migrationView({ migration: "weird-custom-state" }).label ===
+        "Migration: weird-custom-state" &&
+      sandbox.migrationView({ migration: "trial side-by-side text" }) !== null &&
+      sandbox.migrationView({}) === null);
+const badgeText = render(sandbox.CatalogBadges,
+  { item: { grade: "A", migrationStatus: "partial" } });
+check("catalog badges render grade + migration text",
+      badgeText.includes("Grade A") && badgeText.includes("Partially migrated") &&
+      render(sandbox.CatalogBadges, { item: {} }) === "");
+check("catalog[] metadata merges into service rows in normalizeState",
+      state({ services: [svc({ name: "ferrofin", title: "Ferrofin" })],
+              catalog: [{ name: "ferrofin", grade: "B", migrationStatus: "fresh" }] })
+        .services[0].grade === "B");
+check("media catalog rows pick up grade/migration meta by name",
+      sandbox.mergeCatalogMeta(sandbox.mediaCatalogRows(catalogCfg),
+        [{ name: "plex", grade: "C", migrationStatus: "manual" }])
+        .find(r => r.name === "plex").grade === "C");
+check("service card shows grade/migration/held/undo badges when reported",
+      (() => { const t = card(svc({ grade: "B", migrationStatus: "fresh",
+          updateHeld: true, updateUndo: { available: true } }), false);
+        /* CatalogBadges is a subcomponent (stub flatten drops it);
+           its own render is asserted above — here: wiring + inline badges. */
+        return t.includes("Update held") && t.includes("Undo available") &&
+          appJs.includes("<${CatalogBadges} item=${s}/>"); })());
+
+/* backup matrix + restore dry-run */
+const backupState = {
+  backupMatrix: [
+    { service: `Sonarr-${messy}`, config: true, data: true, media: false,
+      note: `Metadata excluded ${messyPath}` },
+    { service: "Ferrofin", config: true },
+    { service: "qBittorrent", config: false, data: false, media: false },
+  ],
+  backups: [
+    { file: `nyams-backup-${messy}.tar.gz`, when: "2026-12-24 09:00 UTC",
+      sizeBytes: 4_200_000, includes: ["config"], verified: true,
+      dryRun: { status: "ok", detail: "Archive readable",
+        wouldOverwrite: ["config/sonarr/config.xml", messyPath],
+        warnings: ["Sonarr is running"] } },
+    { file: "nyams-backup-old.tar.gz", when: "2026-12-20", sizeBytes: null },
+    { name: "legacy.zip", includes: { config: true, media: true }, verified: false },
+  ],
+};
+check("backupMatrixRows: bool/unknown cells, messy note kept",
+      sandbox.backupMatrixRows(backupState).length === 3 &&
+      sandbox.backupMatrixRows(backupState)[1].data === undefined &&
+      sandbox.backupMatrixRows({}) === null);
+check("normalizeBackups: includes set/object, verified tri-state",
+      sandbox.normalizeBackups(backupState)[0].includes.has("config") &&
+      !sandbox.normalizeBackups(backupState)[0].includes.has("media") &&
+      sandbox.normalizeBackups(backupState)[1].includes === null &&
+      sandbox.normalizeBackups(backupState)[1].verified === undefined &&
+      sandbox.normalizeBackups(backupState)[2].verified === false &&
+      sandbox.normalizeBackups({}) === null);
+const backupText = render(sandbox.BackupsPanel, { d: backupState, act: () => {}, busy: false });
+check("backup matrix + archives render with dry-run buttons",
+      backupText.includes("What a backup includes, per service") &&
+      backupText.includes("Included") && backupText.includes("Excluded") &&
+      backupText.includes("Not reported") && backupText.includes("Verified") &&
+      backupText.includes("Failed") && backupText.includes("Restore dry-run") &&
+      backupText.includes("Would overwrite") && backupText.includes("Sonarr is running") &&
+      backupText.includes(messy), backupText.slice(0, 400));
+check("backups absent: honest empty, backup/restore still offered",
+      render(sandbox.BackupsPanel, { d: {}, act: () => {}, busy: false })
+        .includes("Backup contents are not reported") &&
+      render(sandbox.BackupsPanel, { d: { backups: [] }, act: () => {}, busy: false })
+        .includes("No backup archives reported yet"));
+check("dry-run action wired: explicit verbatim else kind+file",
+      appJs.includes('kind: "restore-dry-run", file: obj.file') &&
+      appJs.includes("dryRunAction"));
+
+/* update hold/undo */
+const updState = { services: [
+  svc({ name: "sonarr", title: "Sonarr", updateHeld: true,
+        updateUndo: { available: true, from: `v4-${messy}`, to: "v5",
+                      when: "2026-12-24" } }),
+  svc({ name: "radarr", title: "Radarr", held: false }),
+  svc({ name: "lidarr", title: "Lidarr" }),
+], updates: [{ service: "prowlarr", title: "Prowlarr", pinned: true }] };
+check("updateView: held/undo reported only when fields present",
+      sandbox.updateView(updState.services[0]).held === true &&
+      sandbox.updateView(updState.services[0]).undoAvailable &&
+      sandbox.updateView(updState.services[1]).held === false &&
+      !sandbox.updateView(updState.services[2]).reported &&
+      sandbox.normalizeUpdates(updState).length === 3);
+const updText = render(sandbox.UpdatesPanel, { d: updState, act: () => {}, busy: false });
+check("updates panel: held/not-held/undo, release+hold+undo buttons",
+      updText.includes("Update held") && updText.includes("Not held") &&
+      updText.includes("Undo available") && updText.includes("Release hold") &&
+      updText.includes("Hold updates") && updText.includes("Undo update…") &&
+      updText.includes(messy));
+check("updates absent: honest empty, no fake hold/undo",
+      render(sandbox.UpdatesPanel, { d: { services: [svc({})] }, act: () => {}, busy: false })
+        .includes("not reported by this Nyams version yet"));
+check("update-undo confirm payload exact; hold payload wired",
+      JSON.stringify(sandbox.confirmPayload(
+        { kind: "update-undo", service: "sonarr" }, "undo", "")) ===
+        '{"kind":"update-undo","service":"sonarr","confirm":"undo"}' &&
+      appJs.includes('kind: "update-hold", service: svc, enabled: !held') &&
+      appJs.includes('expected: "undo"'));
+check("settings mounts backups + updates panels; activity mounts operations",
+      appJs.includes("<${BackupsPanel}") && appJs.includes("<${UpdatesPanel}") &&
+      appJs.includes("<${OperationsPanel}"));
+
+/* overflow guardrails for the new surfaces (static, as §1) */
+for (const [name, needle] of [
+  ["op/conn/plan/backup/upd rows min-width:0", ".op-row,.conn-row,.plan-step,.backup-row,.upd-row{min-width:0}"],
+  ["op/conn/plan/upd main wraps anywhere", ".op-main,.conn-main,.plan-main,.upd-main{min-width:0;overflow-wrap:anywhere}"],
+  ["grade/migration badges wrap", ".badge.grade,.badge.migration{white-space:normal;overflow-wrap:anywhere"],
+  ["matrix cells wrap", ".matrix td,.matrix th{overflow-wrap:anywhere;min-width:0}"],
+  ["diff old/new wrap", ".diff-old,.diff-new{overflow-wrap:anywhere;min-width:0}"],
+]) check(`css: ${name}`, injectedCss.includes(needle), `missing ${needle}`);
+check("new-surface styles: stacked matrix + wrap rows at narrow widths",
+      stylesCss.includes("@media (max-width:700px)") &&
+      stylesCss.includes(".matrix td::before") &&
+      stylesCss.includes("attr(data-label)") &&
+      stylesCss.includes(".op-row,.conn-row,.upd-row{display:grid;grid-template-columns:minmax(0,1fr) auto") &&
+      stylesCss.includes(".diff-row{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr) auto minmax(0,1fr)"));
+
 /* ---- 7. generated page in sync, placeholders intact ----
  * Mirror crates/dashboard/build.rs: inline css + vendor + app.js
  * into the index.html shell. ui/dist/ is gitignored build output,

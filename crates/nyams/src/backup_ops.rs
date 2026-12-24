@@ -290,19 +290,101 @@ fn service_size_report(m: &Manifest) -> String {
     out
 }
 
+/// Included/opt-in/never matrix as stamped in the manifest, plus the
+/// plain not-backed-up banner: what restore will NOT bring back must
+/// be readable before anyone relies on the backup.
+fn matrix_report(m: &Manifest) -> String {
+    let mut out = String::new();
+    if m.matrix.is_empty() {
+        out.push_str("backup matrix: none (legacy manifest)");
+    } else {
+        out.push_str("backup matrix (included / opt-in / never):");
+        for row in &m.matrix {
+            let join = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(", ") };
+            out.push_str(&format!(
+                "\n  {}: included [{}] opt-in [{}] never [{}]",
+                row.service,
+                join(&row.included),
+                join(&row.opt_in),
+                join(&row.never)
+            ));
+        }
+    }
+    out.push_str(
+        "\nNOT backed up: metadata, images/artwork, trickplay, cache, logs, \
+         transcode scratch and each service's own rotating backups \
+         (re-downloaded or regenerated after restore)",
+    );
+    if m.includes_media {
+        out.push_str("; media tree IS included (--media)");
+    } else {
+        out.push_str("; media tree is NOT included (use `nyams backup --media` for that)");
+    }
+    out
+}
+
 fn manifest_summary(m: &Manifest) -> String {
     let total: u64 = manifest_total(m);
     format!(
         "{} file(s), {} uncompressed, format {}, nyams {}, created_epoch {}, \
-         includes_media={}, running at backup: [{}]",
+         includes_media={}, config_only={}, running at backup: [{}]",
         m.files.len(),
         human_size(total),
         m.format,
         m.nyams_version,
         m.created_epoch,
         m.includes_media,
+        m.config_only,
         m.running_services.join(", ")
-    ) + "\n" + &service_size_report(m)
+    ) + "\n" + &service_size_report(m) + "\n" + &matrix_report(m)
+}
+
+/// Human dry-run report shared by `--verify` and restore's gate.
+fn dry_run_report(path: &Path, dry: &nyams_backup::DryRun) -> String {
+    let mut out = format!(
+        "restore dry-run (no changes made): {}\narchive: {}, markers: {}, sidecar: {}",
+        path.display(),
+        human_size(dry.archive_bytes),
+        dry.marker.describe(),
+        match dry.sidecar {
+            Some(true) => "OK",
+            Some(false) => "MISMATCH",
+            None => "none (unchecked)",
+        }
+    );
+    if let Some(m) = &dry.manifest {
+        out.push_str(&format!("\n{}", manifest_summary(m)));
+    } else {
+        out.push_str("\nmanifest: none valid");
+    }
+    for warning in &dry.warnings {
+        out.push_str(&format!("\nwarning: {warning}"));
+    }
+    if dry.unsafe_count == 0 {
+        out.push_str("\nunsafe entries: 0 — safe to restore");
+    } else {
+        out.push_str(&format!(
+            "\nunsafe entries: {} — restore would be refused:",
+            dry.unsafe_count
+        ));
+        for entry in &dry.unsafe_entries {
+            out.push_str(&format!("\n  {}: {}", entry.path, entry.reason));
+        }
+        if dry.unsafe_count > dry.unsafe_entries.len() {
+            out.push_str(&format!(
+                "\n  … and {} more",
+                dry.unsafe_count - dry.unsafe_entries.len()
+            ));
+        }
+    }
+    out
+}
+
+/// Restore dry-run as a standalone surface (CLI `--verify` and the
+/// restore gate both use it; dashboard can call it directly):
+/// validates the archive and counts unsafe entries, mutates nothing.
+pub fn restore_dry_run(file: &Path) -> Result<String, String> {
+    backup_verify(file)
 }
 
 pub fn backup(
@@ -322,23 +404,22 @@ pub fn backup(
     backup_create(app, &dest, media)
 }
 
+/// `nyams backup --verify <file>` is the restore dry-run surface:
+/// full verification + manifest/matrix + unsafe-entry count, with
+/// zero mutation. Exit is Err (non-zero) when restore would refuse.
 fn backup_verify(path: &Path) -> Result<String, String> {
     if !path.is_file() {
         return Err(format!("backup file {} not found", path.display()));
     }
-    let note = sidecar_note(path)?;
-    let manifest =
-        nyams_backup::verify_backup(path).map_err(|e| verify_error(path, e))?;
-    check_decompression_cap(
-        manifest_total(&manifest),
-        fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-    )?;
-    Ok(format!(
-        "backup OK: {}\n{}\n{}",
-        path.display(),
-        manifest_summary(&manifest),
-        note.unwrap_or("no checksum sidecar (unchecked)")
-    ))
+    let dry = nyams_backup::restore_dry_run(path)
+        .map_err(|e| verify_error(path, e))?;
+    let report = dry_run_report(path, &dry);
+    if !dry.is_safe() {
+        return Err(format!("backup NOT safe to restore\n{report}"));
+    }
+    let manifest = dry.manifest.as_ref().expect("safe dry-run has manifest");
+    check_decompression_cap(manifest_total(manifest), dry.archive_bytes)?;
+    Ok(format!("backup OK\n{report}"))
 }
 
 fn backup_list(app: &App, dest: &Path) -> Result<String, String> {
@@ -358,10 +439,39 @@ fn backup_list(app: &App, dest: &Path) -> Result<String, String> {
                 None => "sidecar unchecked (use --verify)",
             };
             out.push_str(&format!(
-                "{}  {}  {}\n",
+                "{}  {}  {}  {}\n",
                 item.path.display(),
                 human_size(item.size),
-                sidecar
+                sidecar,
+                item.marker.describe()
+            ));
+        }
+        // Incomplete backups: STARTED marker whose archive never
+        // published (crash/kill mid-backup). Named plainly so they
+        // are never mistaken for restorable backups.
+        let mut incomplete: Vec<PathBuf> = fs::read_dir(dest)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().ends_with(".tar.gz.STARTED"))
+                            .unwrap_or(false)
+                    })
+                    .filter(|p| {
+                        let archive = PathBuf::from(
+                            p.to_string_lossy().trim_end_matches(".STARTED").to_string(),
+                        );
+                        !archive.exists()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        incomplete.sort();
+        for marker in incomplete {
+            out.push_str(&format!(
+                "incomplete backup (STARTED, never published; safe to delete): {}\n",
+                marker.display()
             ));
         }
     }
@@ -550,13 +660,20 @@ fn backup_create(app: &App, dest: &Path, media: bool) -> Result<String, String> 
                 dest.display()
             );
         }
+        // Fail closed: unmeasurable free space must not stop the
+        // stack and then fill the disk mid-backup.
         None => {
-            eprintln!(
-                "warning: could not measure free space on {}; backup needs ~{}",
+            return Err(format!(
+                "could not measure free space on {} (df failed); backup needs \
+                 ~{}. Refusing before anything is stopped — check the \
+                 destination filesystem and retry.",
                 dest.display(),
                 human_size(required)
-            );
+            ));
         }
+    }
+    for warning in &preflight.warnings {
+        eprintln!("warning: {warning}");
     }
     // Secrets warning before creation, not after.
     eprintln!(
@@ -774,15 +891,23 @@ pub fn restore(app: &App, file: &Path, yes: bool) -> Result<String, String> {
             app.install_dir.display()
         ));
     }
-    let sidecar = sidecar_note(file)?;
-    let manifest =
-        nyams_backup::verify_backup(file).map_err(|e| verify_error(file, e))?;
-    if !manifest.files.iter().any(|f| f.path == ".env") {
+    // Restore dry-run gate: validate archive/manifest/markers and
+    // count unsafe entries before staging anything. Unsafe = refuse
+    // with the full list; install untouched, nothing stopped.
+    let dry = nyams_backup::restore_dry_run(file)
+        .map_err(|e| verify_error(file, e))?;
+    eprintln!("{}", dry_run_report(file, &dry));
+    if !dry.is_safe() {
         return Err(format!(
-            "{} contains no .env; not a complete nyams backup, install untouched",
-            file.display()
+            "refusing to restore {}: {} unsafe entr{} (see dry-run above); \
+             install untouched, nothing was stopped",
+            file.display(),
+            dry.unsafe_count,
+            if dry.unsafe_count == 1 { "y" } else { "ies" }
         ));
     }
+    let sidecar = sidecar_note(file)?;
+    let manifest = dry.manifest.expect("safe dry-run has manifest");
     // Bomb/free-space guards before extraction (swap renames need no room).
     let archive_len = fs::metadata(file).map(|m| m.len()).unwrap_or(0);
     check_decompression_cap(manifest_total(&manifest), archive_len)?;
@@ -1696,5 +1821,55 @@ mod tests {
             let mode = fs::metadata(&created.archive).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "archive contains secrets");
         }
+    }
+
+    #[test]
+    fn verify_is_restore_dry_run_with_matrix_and_markers() {
+        let root = tmp("dryrun-surface");
+        let install = root.join("nyams");
+        fs::create_dir_all(install.join("config/sonarr")).unwrap();
+        fs::write(install.join(".env"), "SECRET=x\n").unwrap();
+        fs::write(install.join("config/sonarr/config.xml"), "<c/>").unwrap();
+        let dest = root.join("backups");
+        fs::create_dir_all(&dest).unwrap();
+        let created = nyams_backup::create_backup(&nyams_backup::BackupOptions {
+            install_dir: install.clone(),
+            dest_dir: dest.clone(),
+            media_dir: String::new(),
+            includes_media: false,
+            running_services: vec!["sonarr".into()],
+            nyams_version: "test".into(),
+            epoch: 42,
+            exclude: EXCLUDE_ALWAYS.iter().map(|s| s.to_string()).collect(),
+            config_only: true,
+            media_root: None,
+        })
+        .unwrap();
+        let report = restore_dry_run(&created.archive).unwrap();
+        assert!(report.contains("restore dry-run (no changes made)"), "{report}");
+        assert!(report.contains("backup matrix"), "{report}");
+        assert!(report.contains("sonarr: included [database"), "{report}");
+        assert!(report.contains("NOT backed up: metadata, images"), "{report}");
+        assert!(report.contains("media tree is NOT included"), "{report}");
+        assert!(report.contains("unsafe entries: 0"), "{report}");
+        assert!(report.contains("COMPLETE marker present"), "{report}");
+        // STARTED without COMPLETE: dry-run refuses, list names it.
+        fs::remove_file(&created.complete_marker).unwrap();
+        fs::write(
+            nyams_backup::started_marker_path(&created.archive),
+            "state=STARTED\n",
+        )
+        .unwrap();
+        let err = restore_dry_run(&created.archive).unwrap_err();
+        assert!(err.contains("NOT safe to restore"), "{err}");
+        assert!(err.contains("STARTED"), "{err}");
+        let a = app(install, root.join("media"));
+        let listed = backup_list(&a, &dest).unwrap();
+        assert!(listed.contains("STARTED without COMPLETE"), "{listed}");
+        // Orphan STARTED (archive never published) is listed too.
+        fs::write(dest.join("nyams-backup-99.tar.gz.STARTED"), "state=STARTED\n").unwrap();
+        let listed = backup_list(&a, &dest).unwrap();
+        assert!(listed.contains("incomplete backup"), "{listed}");
+        assert!(listed.contains("nyams-backup-99"), "{listed}");
     }
 }

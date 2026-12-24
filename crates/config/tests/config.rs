@@ -1155,3 +1155,434 @@ fn media_vaapi_auto_on_off() {
         cfg.warnings
     );
 }
+
+// ------------------------------------------------ Connections + manifest
+
+use nyams_config::{
+    parse_connections, providers_for, render_connections, resolve_connections, service_manifest,
+    service_roles, ConnectionSource, FormFieldType, Role, CATALOG_SERVICES, MEDIA_SERVER_REGISTRY,
+    ROLE_PROVIDERS, SERVICE_MANIFESTS, SERVICE_REGISTRY,
+};
+use std::collections::BTreeSet;
+
+fn choice<'a>(
+    choices: &'a [nyams_config::ConnectionChoice],
+    dependent: &str,
+    role: Role,
+) -> &'a nyams_config::ConnectionChoice {
+    choices
+        .iter()
+        .find(|c| c.dependent == dependent && c.role == role)
+        .unwrap_or_else(|| panic!("no choice for {dependent}.{}", role.as_str()))
+}
+
+#[test]
+fn catalog_is_media_plus_service_registry_minus_non_catalog() {
+    let mut expected: BTreeSet<&str> = MEDIA_SERVER_REGISTRY.iter().map(|s| s.name).collect();
+    expected.extend(
+        SERVICE_REGISTRY
+            .iter()
+            .map(|s| s.name)
+            .filter(|n| !matches!(*n, "watchtower" | "gluetun")),
+    );
+    assert_eq!(CATALOG_SERVICES.iter().copied().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(CATALOG_SERVICES.len(), expected.len(), "no duplicates");
+    for service in CATALOG_SERVICES {
+        assert!(service_roles(service).is_some(), "{service} has roles");
+    }
+    assert!(service_roles("watchtower").is_some(), "registry row exists");
+    assert!(service_manifest("watchtower").is_none(), "but no catalog manifest");
+    assert!(service_manifest("gluetun").is_none());
+}
+
+#[test]
+fn role_model_every_provider_implements_and_every_dependency_resolvable() {
+    // Every provider's backing services exist and declare the role
+    // (the `arr` group members each declare arr-stack).
+    for provider in ROLE_PROVIDERS {
+        assert!(!provider.services.is_empty(), "{}", provider.provider);
+        for service in provider.services {
+            let (implements, _) = service_roles(service)
+                .unwrap_or_else(|| panic!("provider service {service} unknown"));
+            assert!(
+                implements.contains(&provider.role),
+                "{service} must declare implements {}",
+                provider.role.as_str()
+            );
+            assert!(CATALOG_SERVICES.contains(service), "{service} in catalog");
+        }
+    }
+    // Every role has at least one provider; every dependency's
+    // supported list names real providers of that role; no service
+    // depends on a role it implements (self-wiring is not a choice).
+    for role in Role::ALL {
+        assert!(!providers_for(role).is_empty(), "{}", role.as_str());
+        assert_eq!(Role::from_name(role.as_str()), Some(role));
+    }
+    for service in CATALOG_SERVICES {
+        let (implements, dependencies) = service_roles(service).unwrap();
+        let mut seen = BTreeSet::new();
+        for dependency in dependencies {
+            assert!(seen.insert(dependency.role), "{service} duplicate dependency");
+            assert!(
+                !implements.contains(&dependency.role),
+                "{service} depends on a role it implements"
+            );
+            for supported in dependency.supported {
+                assert!(
+                    providers_for(dependency.role)
+                        .iter()
+                        .any(|p| p.provider == *supported),
+                    "{service} supported {supported} is not a {} provider",
+                    dependency.role.as_str()
+                );
+            }
+        }
+    }
+    // The six roles are all actually used on both sides.
+    for role in Role::ALL {
+        assert!(
+            CATALOG_SERVICES.iter().any(|s| service_roles(s).unwrap().0.contains(&role)),
+            "nobody implements {}",
+            role.as_str()
+        );
+        assert!(
+            CATALOG_SERVICES
+                .iter()
+                .any(|s| service_roles(s).unwrap().1.iter().any(|d| d.role == role))
+                || role == Role::Requests
+                || role == Role::Subtitles,
+            "nobody depends on {}",
+            role.as_str()
+        );
+    }
+}
+
+#[test]
+fn connections_parse_validate_and_render_canonical() {
+    let pins = parse_connections(" bazarr.arr-stack = arr , SEERR.Media-Server=Ferrofin ").unwrap();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(
+        render_connections(&pins),
+        "bazarr.arr-stack=arr,seerr.media-server=ferrofin",
+        "catalog order regardless of entry order"
+    );
+    assert_eq!(parse_connections("").unwrap(), vec![]);
+    assert_eq!(parse_connections("  ").unwrap(), vec![]);
+    for (raw, needle) in [
+        ("seerr.media-server", "not <dependent>.<role>=<provider>"),
+        ("nope.media-server=jellyfin", "not a known service"),
+        ("watchtower.media-server=jellyfin", "not a catalog service"),
+        ("seerr.bogus=jellyfin", "role \"bogus\" is unknown"),
+        ("jellyfin.media-server=plex", "does not depend on media-server"),
+        ("seerr.media-server=sonarr", "does not implement media-server"),
+        ("seerr.media-server=silo", "cannot wire seerr to media-server provider \"silo\""),
+        ("seerr.arr-stack=scryer", "cannot wire seerr to arr-stack provider \"scryer\""),
+        ("recyclarr.arr-stack=holyarrs", "supported: arr"),
+        (
+            "seerr.media-server=jellyfin,seerr.media-server=plex",
+            "pins seerr.media-server more than once",
+        ),
+        ("seerr.media-server=jellyfin,", "empty entry"),
+    ] {
+        let err = parse_connections(raw).expect_err(raw);
+        assert!(err.contains(needle), "{raw}: {err}");
+    }
+}
+
+#[test]
+fn connections_config_key_compat_and_round_trip() {
+    // Absent key: omitted on render (existing .env byte-identical),
+    // every dependent follows defaults.
+    let cfg = parse("SEERR_ENABLED=true\n");
+    assert_eq!(cfg.connections, "");
+    assert!(!cfg.render().unwrap().contains("CONNECTIONS"));
+    assert!(nyams_config::is_known_key("CONNECTIONS"));
+
+    let cfg = parse(
+        "MEDIA_SERVERS_ENABLED=jellyfin,ferrofin\n\
+         PRIMARY_MEDIA_SERVER=jellyfin\n\
+         SEERR_ENABLED=true\n\
+         CONNECTIONS=seerr.media-server=ferrofin\n",
+    );
+    assert_eq!(cfg.connections, "seerr.media-server=ferrofin");
+    let rendered = cfg.render().unwrap();
+    assert!(rendered.contains("CONNECTIONS=\"seerr.media-server=ferrofin\""), "{rendered}");
+    assert_eq!(parse(&rendered).connections, cfg.connections);
+
+    let err = parse_err("CONNECTIONS=seerr.media-server=silo\n");
+    assert!(err.contains(".env:1:CONNECTIONS"), "{err}");
+    assert!(err.contains("cannot wire seerr"), "{err}");
+}
+
+#[test]
+fn resolver_defaults_follow_primary_and_first_enabled() {
+    let enabled: BTreeSet<&str> = [
+        "jellyfin", "ferrofin", "sonarr", "radarr", "prowlarr", "qbittorrent", "sabnzbd",
+        "bazarr", "seerr",
+    ]
+    .into_iter()
+    .collect();
+    let choices = resolve_connections(&enabled, Some("ferrofin"), "arr", &[]);
+    let seerr_media = choice(&choices, "seerr", Role::MediaServer);
+    assert_eq!(seerr_media.provider, Some("ferrofin"));
+    assert_eq!(seerr_media.source, ConnectionSource::Primary);
+    assert_eq!(seerr_media.warning, None);
+    assert_eq!(choice(&choices, "seerr", Role::ArrStack).provider, Some("arr"));
+    assert_eq!(choice(&choices, "bazarr", Role::MediaServer).provider, Some("ferrofin"));
+    // No primary key for download/indexer: first enabled in table order.
+    let sonarr_dl = choice(&choices, "sonarr", Role::DownloadClient);
+    assert_eq!(sonarr_dl.provider, Some("qbittorrent"));
+    assert_eq!(sonarr_dl.source, ConnectionSource::FirstEnabled);
+    assert_eq!(choice(&choices, "sonarr", Role::Indexer).provider, Some("prowlarr"));
+    assert_eq!(choice(&choices, "prowlarr", Role::ArrStack).provider, Some("arr"));
+    // Disabled dependents produce no choices.
+    assert!(choices.iter().all(|c| c.dependent != "holyarrs"));
+    assert!(choices.iter().all(|c| c.dependent != "jellyfin"), "no dependencies");
+}
+
+#[test]
+fn resolver_pin_wins_and_disabled_pin_falls_back_with_warning() {
+    let enabled: BTreeSet<&str> = ["jellyfin", "ferrofin", "sonarr", "seerr", "sabnzbd"]
+        .into_iter()
+        .collect();
+    let pins = parse_connections("seerr.media-server=jellyfin,sonarr.download-client=qbittorrent")
+        .unwrap();
+    let choices = resolve_connections(&enabled, Some("ferrofin"), "arr", &pins);
+    let seerr_media = choice(&choices, "seerr", Role::MediaServer);
+    assert_eq!(seerr_media.provider, Some("jellyfin"), "pin beats primary");
+    assert_eq!(seerr_media.source, ConnectionSource::Override);
+    // qBittorrent pinned but disabled: kept, warned, SABnzbd used.
+    let sonarr_dl = choice(&choices, "sonarr", Role::DownloadClient);
+    assert_eq!(sonarr_dl.provider, Some("sabnzbd"));
+    assert_eq!(sonarr_dl.source, ConnectionSource::FirstEnabled);
+    let warning = sonarr_dl.warning.as_deref().unwrap();
+    assert!(warning.contains("qbittorrent is not enabled"), "{warning}");
+    assert!(warning.contains("kept for re-enable"), "{warning}");
+}
+
+#[test]
+fn resolver_unsupported_primary_never_silently_substitutes_for_seerr() {
+    // Silo primary + Jellyfin secondary + Seerr: reconcile refuses;
+    // resolver must say no provider, not quietly pick Jellyfin.
+    let enabled: BTreeSet<&str> = ["silo", "jellyfin", "sonarr", "seerr", "bazarr"]
+        .into_iter()
+        .collect();
+    let choices = resolve_connections(&enabled, Some("silo"), "arr", &[]);
+    let seerr_media = choice(&choices, "seerr", Role::MediaServer);
+    assert_eq!(seerr_media.provider, None);
+    assert_eq!(seerr_media.source, ConnectionSource::None);
+    let warning = seerr_media.warning.as_deref().unwrap();
+    assert!(warning.contains("silo cannot be wired into seerr"), "{warning}");
+    assert!(warning.contains("CONNECTIONS=seerr.media-server="), "{warning}");
+    assert!(warning.contains("no secondary is substituted"), "{warning}");
+    // Bazarr media integration: same refusal.
+    assert_eq!(choice(&choices, "bazarr", Role::MediaServer).provider, None);
+    // ...but an explicit pin fixes Seerr without changing primary.
+    let pins = parse_connections("seerr.media-server=jellyfin").unwrap();
+    let choices = resolve_connections(&enabled, Some("silo"), "arr", &pins);
+    assert_eq!(choice(&choices, "seerr", Role::MediaServer).provider, Some("jellyfin"));
+}
+
+#[test]
+fn resolver_arr_primary_states() {
+    // HolyArrs primary: Seerr follows it; Bazarr/Recyclarr cannot,
+    // and fall back to the original Arr with a warning (what
+    // reconcile already does), never silently.
+    let enabled: BTreeSet<&str> =
+        ["jellyfin", "sonarr", "radarr", "holyarrs", "seerr", "bazarr", "recyclarr"]
+            .into_iter()
+            .collect();
+    let choices = resolve_connections(&enabled, Some("jellyfin"), "holyarrs", &[]);
+    assert_eq!(choice(&choices, "seerr", Role::ArrStack).provider, Some("holyarrs"));
+    assert_eq!(choice(&choices, "seerr", Role::ArrStack).source, ConnectionSource::Primary);
+    let bazarr_arr = choice(&choices, "bazarr", Role::ArrStack);
+    assert_eq!(bazarr_arr.provider, Some("arr"));
+    assert!(bazarr_arr.warning.as_deref().unwrap().contains("holyarrs cannot be wired into bazarr"));
+    assert_eq!(choice(&choices, "recyclarr", Role::ArrStack).provider, Some("arr"));
+
+    // Scryer primary: Seerr has no Scryer integration at all.
+    let enabled: BTreeSet<&str> = ["jellyfin", "sonarr", "scryer", "seerr"].into_iter().collect();
+    let choices = resolve_connections(&enabled, Some("jellyfin"), "scryer", &[]);
+    let seerr_arr = choice(&choices, "seerr", Role::ArrStack);
+    assert_eq!(seerr_arr.provider, None);
+    assert!(seerr_arr.warning.as_deref().unwrap().contains("scryer cannot be wired into seerr"));
+
+    // Primary Arr declared but disabled: warn + first enabled,
+    // matching primary-Arr reconcile ("original Arr keeps running").
+    let enabled: BTreeSet<&str> = ["jellyfin", "sonarr", "seerr"].into_iter().collect();
+    let choices = resolve_connections(&enabled, Some("jellyfin"), "holyarrs", &[]);
+    let seerr_arr = choice(&choices, "seerr", Role::ArrStack);
+    assert_eq!(seerr_arr.provider, Some("arr"));
+    assert_eq!(seerr_arr.source, ConnectionSource::FirstEnabled);
+    assert!(seerr_arr.warning.as_deref().unwrap().contains("holyarrs is not enabled"));
+}
+
+#[test]
+fn resolver_required_missing_warns_optional_missing_is_quiet() {
+    let enabled: BTreeSet<&str> = ["seerr", "sonarr"].into_iter().collect();
+    let choices = resolve_connections(&enabled, None, "arr", &[]);
+    let seerr_media = choice(&choices, "seerr", Role::MediaServer);
+    assert_eq!(seerr_media.provider, None);
+    assert!(seerr_media.required);
+    assert!(
+        seerr_media.warning.as_deref().unwrap().contains("needs a media-server provider"),
+        "{:?}",
+        seerr_media.warning
+    );
+    // Sonarr without downloader/indexer still monitors: quiet None.
+    let sonarr_dl = choice(&choices, "sonarr", Role::DownloadClient);
+    assert_eq!(sonarr_dl.provider, None);
+    assert!(!sonarr_dl.required);
+    assert_eq!(sonarr_dl.warning, None);
+    // `arr` provider counts enabled via Sonarr alone.
+    assert_eq!(choice(&choices, "seerr", Role::ArrStack).provider, Some("arr"));
+}
+
+#[test]
+fn config_resolve_connections_membership_and_warnings() {
+    // Dormant media provides nothing; Seerr warning surfaces in
+    // config warnings (Settings), load does not fail.
+    let cfg = parse("MEDIA_SERVER_ENABLED=false\nSEERR_ENABLED=true\n");
+    let choices = cfg.resolve_connections().unwrap();
+    assert_eq!(choice(&choices, "seerr", Role::MediaServer).provider, None);
+    assert!(
+        cfg.warnings.iter().any(|w| w.contains("needs a media-server provider")),
+        "{:?}",
+        cfg.warnings
+    );
+    // Default stack: no connection warnings at all.
+    let cfg = parse("");
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("CONNECTIONS") || w.contains("provider")),
+        "{:?}",
+        cfg.warnings
+    );
+    let choices = cfg.resolve_connections().unwrap();
+    assert_eq!(choice(&choices, "sonarr", Role::DownloadClient).provider, Some("qbittorrent"));
+    // External-mode service still provides (reconcile wires it).
+    let cfg = parse("QBITTORRENT_MODE=external\nQBITTORRENT_EXTERNAL_URL=http://127.0.0.1:8080\n");
+    let choices = cfg.resolve_connections().unwrap();
+    assert_eq!(choice(&choices, "sonarr", Role::DownloadClient).provider, Some("qbittorrent"));
+}
+
+#[test]
+fn manifest_completeness_every_catalog_service() {
+    assert_eq!(SERVICE_MANIFESTS.len(), CATALOG_SERVICES.len());
+    for service in CATALOG_SERVICES {
+        let manifest = service_manifest(service)
+            .unwrap_or_else(|| panic!("{service} has no manifest"));
+        assert_eq!(manifest.service, *service);
+        assert!(!manifest.label.is_empty(), "{service} label");
+        assert!(!manifest.summary.is_empty(), "{service} summary");
+        assert!(!manifest.form_fields.is_empty(), "{service} form fields");
+        assert!(manifest.resources.ram_mib_typical > 0, "{service} ram");
+        assert!(
+            manifest.resources.ram_mib_peak >= manifest.resources.ram_mib_typical,
+            "{service} peak >= typical"
+        );
+        assert!(manifest.resources.disk_mib_typical > 0, "{service} disk");
+        assert!(!manifest.resources.note.is_empty(), "{service} resources note");
+        assert!(!manifest.migration.note.is_empty(), "{service} migration note");
+        assert!(manifest.grade.level <= 8, "{service} grade in 0..=8");
+        if manifest.grade.level < 8 {
+            assert!(
+                !manifest.grade.untested.is_empty(),
+                "{service} below grade 8 must name what is untested"
+            );
+        }
+        let badge = manifest.grade.badge();
+        assert!(badge.starts_with(&format!("Grade {}", manifest.grade.level)), "{badge}");
+        if let Some(date) = manifest.grade.checked_on {
+            assert!(manifest.grade.checked());
+            assert!(badge.contains(&format!("checked {date}")), "{badge}");
+            // ISO date shape, not a vague claim.
+            assert_eq!(date.len(), 10, "{service} checked_on {date}");
+            assert_eq!(&date[4..5], "-");
+            assert_eq!(&date[7..8], "-");
+        }
+        if !manifest.grade.untested.is_empty() {
+            assert!(badge.contains("untested:"), "{badge}");
+        }
+    }
+    // No manifest for non-catalog names, case-insensitive lookup.
+    assert!(service_manifest("nope").is_none());
+    assert_eq!(service_manifest(" Jellyfin ").unwrap().service, "jellyfin");
+}
+
+#[test]
+fn manifest_form_fields_are_real_keys_with_honest_secret_and_default() {
+    let defaults = Config::defaults(&ctx());
+    let rendered = defaults.render().unwrap();
+    for manifest in SERVICE_MANIFESTS {
+        let mut seen = BTreeSet::new();
+        for f in manifest.form_fields {
+            assert!(seen.insert(f.key), "{} duplicate field {}", manifest.service, f.key);
+            assert!(
+                Config::KNOWN_KEYS.contains(&f.key),
+                "{}.{} is not a schema key",
+                manifest.service,
+                f.key
+            );
+            assert_eq!(
+                f.secret,
+                Config::is_secret_key(f.key),
+                "{}.{} secret flag must match schema redaction",
+                manifest.service,
+                f.key
+            );
+            assert!(!f.label.is_empty() && !f.hint.is_empty(), "{}.{}", manifest.service, f.key);
+            match f.field_type {
+                FormFieldType::Options => {
+                    assert!(f.options.len() >= 2, "{}.{} options", manifest.service, f.key);
+                    let default = f.default.expect("options field has a default");
+                    assert!(f.options.contains(&default), "{}.{} default in options", manifest.service, f.key);
+                }
+                FormFieldType::Random => {
+                    assert!(f.secret, "{}.{} random is secret", manifest.service, f.key);
+                    assert_eq!(f.default, None, "{}.{} random has no static default", manifest.service, f.key);
+                    assert!(!f.required, "{}.{} random is generated, not required", manifest.service, f.key);
+                }
+                FormFieldType::Password => {
+                    assert!(f.secret, "{}.{} password is secret", manifest.service, f.key);
+                }
+                _ => assert!(f.options.is_empty(), "{}.{} options only on options fields", manifest.service, f.key),
+            }
+            if f.required {
+                assert!(f.default.is_some(), "{}.{} required implies default", manifest.service, f.key);
+            }
+            // Static defaults match the real config default render.
+            if let Some(default) = f.default {
+                let line = format!("{}=\"{}\"", f.key, default);
+                assert!(
+                    rendered.contains(&line),
+                    "{}.{} manifest default {default:?} != config default; render lacks {line}",
+                    manifest.service,
+                    f.key
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn manifest_migration_and_grade_honesty_spot_checks() {
+    use nyams_config::MigrationKind;
+    // Alt Arr stacks: no import exists, and the manifest says so.
+    for service in ["holyarrs", "unarr", "scryer"] {
+        let m = service_manifest(service).unwrap();
+        assert_eq!(m.migration.kind, MigrationKind::None, "{service}");
+        assert!(m.migration.note.contains("No library"), "{service}: {}", m.migration.note);
+        assert!(!m.migration.checked, "{service} migration untested");
+        assert!(m.grade.level <= 2, "{service} grade stays low until switch verified");
+        assert!(!m.grade.checked(), "{service} not checked on a real stack yet");
+    }
+    // Silo/Scryer dependents gap is on the card, not discovered later.
+    assert!(service_manifest("silo").unwrap().summary.contains("no Seerr"));
+    assert!(service_manifest("scryer").unwrap().migration.note.contains("Seerr"));
+    // Ferrofin copy is one-way and untested as a switch.
+    let ferrofin = service_manifest("ferrofin").unwrap();
+    assert_eq!(ferrofin.migration.kind, MigrationKind::Copy);
+    assert!(ferrofin.migration.note.contains("one-way"));
+    assert!(!ferrofin.migration.checked);
+}

@@ -59,7 +59,9 @@ const SECRET_KEYS: &[&str] = &[
     "HOLYARRS_OLDAPP_SONARR_KEY",
     "HOLYARRS_OLDAPP_RADARR_KEY",
     "SCRYER_API_KEY",
-    "SERVICE_PROXIES",
+    // SERVICE_PROXIES is assignments only (service=proxy-name), no
+    // credentials: it must round-trip visibly or per-service proxy
+    // choices are invisible and clobbered on save (audit R1).
 ];
 
 const BOOL_KEYS: &[&str] = &[
@@ -85,6 +87,7 @@ const BOOL_KEYS: &[&str] = &[
     "UNARR_ENABLED",
     "SCRYER_ENABLED",
     "SCRYER_SMG_ACK",
+    "WATCHTOWER_OPT_IN",
 ];
 
 /// Integer fields as JSON numbers; session TTL is the only nullable one.
@@ -94,6 +97,25 @@ const NUM_KEYS: &[&str] = &[
     "NYAMS_DASHBOARD_PORT",
     "NYAMS_DASHBOARD_SESSION_TTL_HOURS",
     "NYAMS_DASHBOARD_TOKEN_TTL_HOURS",
+    "JELLYFIN_PORT",
+    "FERROFIN_PORT",
+    "EMBY_PORT",
+    "PLEX_PORT",
+    "SILO_PORT",
+    "HOLYARRS_PORT",
+    "SCRYER_PORT",
+];
+
+/// Optional numeric keys where JSON null clears the value.
+const NULLABLE_NUM_KEYS: &[&str] = &[
+    "NYAMS_DASHBOARD_SESSION_TTL_HOURS",
+    "JELLYFIN_PORT",
+    "FERROFIN_PORT",
+    "EMBY_PORT",
+    "PLEX_PORT",
+    "SILO_PORT",
+    "HOLYARRS_PORT",
+    "SCRYER_PORT",
 ];
 
 const MAX_BODY_BYTES: usize = 256 << 10;
@@ -199,7 +221,9 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
         }
         if let Some(base) = key.strip_suffix("_SET") {
             // Legacy alias status: read-only, ignored.
-            if SECRET_KEYS.contains(&base) || base == "QBITTORRENT_EXTERNAL_PASSWORD" {
+            if SECRET_KEYS.contains(&base)
+                || matches!(base, "QBITTORRENT_EXTERNAL_PASSWORD" | "SERVICE_PROXIES")
+            {
                 if !value.is_boolean() {
                     errors.push(format!("{key} is read-only status (true/false)"));
                 }
@@ -244,7 +268,7 @@ pub fn save_json(app: &App, body: &[u8]) -> Result<String, String> {
                     updates.push((known, String::new())); // explicit clear
                 }
             }
-            Value::Null if known == "NYAMS_DASHBOARD_SESSION_TTL_HOURS" => {
+            Value::Null if NULLABLE_NUM_KEYS.contains(&known) => {
                 updates.push((known, String::new())); // cast_ttl("") = unset
             }
             Value::Null => errors.push(format!(
@@ -620,6 +644,35 @@ mod tests {
         .unwrap();
         let env = std::fs::read_to_string(&app.env_path).unwrap();
         assert!(env.contains("alias-new-secret"), "{env}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_proxies_round_trip_visibly_not_secret() {
+        // Audit R1: SERVICE_PROXIES is assignments only; hiding it
+        // made per-service proxy choices invisible and clobbered.
+        let env = format!(
+            "{DUP_ENV}PROXIES=\"main=http://127.0.0.1:7897\"\n\
+             SERVICE_PROXIES=\"sonarr=main,radarr=main\"\n"
+        );
+        let (app, dir) = tmp_app("service-proxies", &env);
+        let json = config_json(&app);
+        assert!(
+            json.contains(r#""SERVICE_PROXIES":"sonarr=main,radarr=main""#),
+            "assignments must be visible: {json}"
+        );
+        assert!(!json.contains("SERVICE_PROXIES_SET"), "{json}");
+        assert!(!json.contains("127.0.0.1:7897"), "proxy URL leaked: {json}");
+        // Changing one assignment keeps the other (form round-trip).
+        let out = save_json(&app, br#"{"SERVICE_PROXIES":"sonarr=main"}"#).unwrap();
+        assert!(
+            out.contains(r#""SERVICE_PROXIES":"sonarr=main""#),
+            "{out}"
+        );
+        // Legacy _SET round-trip from an older UI is accepted/ignored
+        // (app here is the pre-save copy, so only acceptance is asserted).
+        let out = save_json(&app, br#"{"SERVICE_PROXIES_SET":true}"#).unwrap();
+        assert!(out.contains(r#""SERVICE_PROXIES":"#), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

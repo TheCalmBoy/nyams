@@ -109,8 +109,8 @@ use self::arr_apply::{
 };
 #[allow(unused_imports)]
 use self::prowlarr::{
-    desired_application_fingerprint, managed_application_masked_noop, prowlarr_report,
-    prowlarr_should_trigger_sync, retry_note, rewrite_url_host,
+    changed_note, desired_application_fingerprint, managed_application_masked_noop,
+    prowlarr_report, prowlarr_should_trigger_sync, retry_note, rewrite_url_host,
 };
 #[allow(unused_imports)]
 use self::bazarr::{
@@ -355,8 +355,17 @@ fn reconcile_all_locked(app: &App) -> String {
             let gate = &gate;
             let t = &t;
             let state = &state;
+            let fallback = endpoints::fallback_arr(app);
+            let primary_stack = app.cfg.primary_arr_stack.clone();
             handles.push(scope.spawn(move || {
                 if !enabled {
+                    if fallback {
+                        return format!(
+                            "{}: fallback ({} is primary) — not wired, so it                              cannot grab; data kept, switch primary back to re-wire",
+                            kind.name(),
+                            primary_stack
+                        );
+                    }
                     return format!("{}: disabled, skipped", kind.name());
                 }
                 let ep = match arr_endpoint(
@@ -428,6 +437,19 @@ fn reconcile_all_locked(app: &App) -> String {
         Err(_) => lines.push("Primary Arr stack: internal error while reconciling (other apps unaffected)".into()),
     }
     if let Some(l)=primary_arr::recyclarr_config(app){lines.push(l);}
+    // Primary-Arr reconcile may have minted+persisted keys this pass
+    // (HolyArrs old-app keys, Scryer API key). Bazarr/Seerr must see
+    // them in the SAME pass, not the next start: reload cfg from
+    // .env. Load failure keeps the in-memory cfg (Seerr then reports
+    // the empty key honestly instead of claiming wired).
+    let reloaded_app;
+    let app = match nyams_config::Config::load(&app.env_path) {
+        Ok(cfg) => {
+            reloaded_app = App { cfg, ..clone_app(app) };
+            &reloaded_app
+        }
+        Err(_) => app,
+    };
     match catch_unwind(AssertUnwindSafe(|| {
         reconcile_bazarr_with(app, &t, BAZARR_API_WAIT)
     })) {

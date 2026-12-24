@@ -295,3 +295,59 @@ dialog{max-height:92dvh;overflow:auto}
   .svc{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"id status" "port ram" "actions actions";row-gap:6px}
   .svc-actions{justify-content:flex-start;flex-wrap:wrap}
 }
+
+/* ---- 0.3.5 P0: operations, connections, plan, backups, updates ----
+   Same rules as the rest: minmax(0,1fr) grid children, long server
+   text wraps anywhere, controls wrap instead of cropping, status
+   is text (never colour alone), 44px targets via .btn.small. */
+.ops-panel,.backups-panel,.updates-panel{margin-bottom:22px}
+.op-list,.conn-list,.upd-list,.diff-list,.plan-list{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.op-row,.conn-row,.upd-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:start;padding:10px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);border-radius:10px;min-width:0}
+.op-row:last-child,.conn-row:last-child,.upd-row:last-child{border-bottom:0}
+.op-row:hover,.conn-row:hover,.upd-row:hover{background:var(--surface2)}
+.op-main,.conn-main,.upd-main,.plan-main{min-width:0;overflow-wrap:anywhere}
+.op-label{overflow-wrap:anywhere}
+.op-row .sev,.conn-row .sev{border:1px solid currentColor;border-radius:99px;padding:2px 8px;white-space:normal;overflow-wrap:anywhere;margin-left:8px}
+.conn-row .badge{margin-left:8px}
+.op-meta,.op-detail,.conn-detail,.upd-detail,.plan-detail{margin:3px 0 0;color:var(--muted);font-size:13.5px;overflow-wrap:anywhere;white-space:pre-wrap}
+.op-actions,.upd-actions,.backup-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;min-width:0;max-width:100%}
+.conn-group{margin-bottom:22px}
+.catalog-badges{display:inline-flex;flex-wrap:wrap;gap:4px 6px;align-items:center}
+.badge.grade,.badge.migration{margin-left:0;white-space:normal;overflow-wrap:anywhere;max-width:100%;font-weight:650;vertical-align:2px}
+.badge.grade-a,.badge.migration-ok{color:var(--green);border-color:var(--green)}
+.badge.grade-b{color:var(--accent);border-color:var(--accent)}
+.badge.grade-c,.badge.grade-d,.badge.migration-warn{color:var(--amber);border-color:var(--amber)}
+.badge.grade-f,.badge.migration-bad{color:var(--red);border-color:var(--red)}
+.plan-preview{border:1px solid var(--rule);border-radius:12px;padding:14px;margin-top:18px;min-width:0}
+.plan-preview h3{margin-top:0}
+.diff-row{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:baseline;padding:7px 10px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);min-width:0}
+.diff-row:last-child{border-bottom:0}
+.diff-row code{font-size:13px;overflow-wrap:anywhere;min-width:0}
+.diff-old{color:var(--muted);text-decoration:line-through;overflow-wrap:anywhere;min-width:0}
+.diff-new{font-weight:650;overflow-wrap:anywhere;min-width:0}
+.plan-step{padding:7px 10px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);min-width:0}
+.plan-step:last-child{border-bottom:0}
+.plan-step .badge{margin-left:0}
+.matrix-wrap{overflow-x:auto;max-width:100%;min-width:0;margin-top:12px}
+.matrix{border-collapse:collapse;width:100%;font-size:14px}
+.matrix caption{text-align:left;font-weight:650;padding:0 0 8px;overflow-wrap:anywhere}
+.matrix th,.matrix td{text-align:left;padding:8px 10px;border-bottom:1px solid color-mix(in srgb,var(--rule) 55%,transparent);overflow-wrap:anywhere;min-width:0;vertical-align:top}
+.matrix thead th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em}
+.backup-file{overflow-wrap:anywhere}
+.dry-run{border:1px solid var(--rule);border-radius:12px;padding:12px 14px;margin-top:14px;min-width:0;overflow-wrap:anywhere}
+@media (max-width:700px){
+  .op-row,.conn-row,.upd-row{grid-template-columns:minmax(0,1fr)}
+  .op-actions,.upd-actions{justify-content:flex-start}
+  .diff-row{grid-template-columns:minmax(0,1fr);gap:2px}
+  /* Matrix stacks: each cell labelled, no horizontal scroll needed */
+  .matrix-wrap{overflow-x:visible}
+  .matrix,.matrix tbody,.matrix tr,.matrix td,.matrix th{display:block;width:100%}
+  .matrix thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .matrix tr{border:1px solid var(--rule);border-radius:12px;padding:8px 12px;margin-bottom:10px}
+  .matrix td,.matrix th{border-bottom:0;padding:4px 0;display:grid;grid-template-columns:minmax(84px,auto) minmax(0,1fr);gap:10px}
+  .matrix td::before,.matrix th::before{content:attr(data-label);color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em;padding-top:2px}
+  .matrix td[data-label="Check"] .backup-actions{justify-content:flex-start}
+}
+@media (forced-colors:active){
+  .badge.grade,.badge.migration,.op-row .sev,.conn-row .sev,.plan-preview,.dry-run{border:1px solid CanvasText}
+}

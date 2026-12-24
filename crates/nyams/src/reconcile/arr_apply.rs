@@ -1,18 +1,19 @@
 use crate::App;
 use crate::provision::secret_fingerprint;
 use nyams_arr::{
-    Action, ApiError, ArrClient, ArrKind, DesiredClient, DesiredMapping, DesiredProxy,
-    HostProxyPlan, MANAGED_CLIENT_NAME, Secret, Transport, build_create_client, field_value,
-    is_this_machine, own_interface_ips, plan_desired_proxy, plan_hardlinks, plan_download_client_with_hosts,
-    plan_host_proxy_fix, plan_remote_path_mapping_with_hosts, retry_connection_refused,
-    translate_container_path_to_host, translate_host_path_to_container,
+    Action, ApiError, ArrClient, ArrKind, ChangeKind, DesiredClient, DesiredMapping,
+    DesiredProxy, HostProxyPlan, MANAGED_CLIENT_NAME, Secret, Transport, build_create_client,
+    diff_desired_fields, diff_download_client, diff_remote_path_mapping, field_value,
+    is_this_machine, merge_fields, own_interface_ips, plan_desired_proxy, plan_hardlinks,
+    plan_download_client_with_hosts, plan_host_proxy_fix, plan_remote_path_mapping_with_hosts,
+    retry_connection_refused, translate_container_path_to_host, translate_host_path_to_container,
 };
 use nyams_compose::DesiredState;
 use std::sync::Arc;
 use std::time::Duration;
 use super::{service_enabled,
-    Endpoint, QbitGate, QbitTarget, SharedQbitState, WAIT_READY, parse_url, retry_note, root_for,
-    secret_field_masked,
+    Endpoint, QbitGate, QbitTarget, SharedQbitState, WAIT_READY, changed_note, parse_url,
+    retry_note, root_for, secret_field_masked,
 };
 
 pub(super) fn norm_path(p: &str) -> &str {
@@ -380,9 +381,10 @@ where
                 Ok(()) => {
                     record_applied(state);
                     format!(
-                        "download client created (qBittorrent (NYAMS) -> {}:{}){}",
+                        "download client created (qBittorrent (NYAMS) -> {}:{}{}){}",
                         desired.host,
                         desired.port,
+                        changed_note(&diff_download_client(kind, desired, None, true)),
                         retry_note(attempts)
                     )
                 }
@@ -410,6 +412,17 @@ where
             if let Some(reason) = blocked {
                 return format!("download client skipped: {reason}");
             }
+            // Field-level diff names what drifted (password by
+            // name only); adopted clients keep credentials/category.
+            let existing = actual
+                .iter()
+                .find(|c| c.get("id").and_then(serde_json::Value::as_i64) == Some(id));
+            let note = changed_note(&diff_download_client(
+                kind,
+                desired,
+                existing,
+                !adopted,
+            ));
             let (result, attempts) = client_write_with_retry(retry_deadline, sleep, || {
                 client.update_download_client(id, &payload)
             });
@@ -419,10 +432,11 @@ where
                         record_applied(state);
                     }
                     format!(
-                        "download client {} (-> {}:{}){}",
+                        "download client {} (-> {}:{}{}){}",
                         if adopted { "adopted and corrected" } else { "updated" },
                         desired.host,
                         desired.port,
+                        note,
                         retry_note(attempts)
                     )
                 }
@@ -446,16 +460,22 @@ pub(super) fn apply_mapping(client: &ArrClient, desired: &DesiredMapping) -> Str
         Action::Skip { reason } => format!("remote path mapping skipped: {reason}"),
         Action::CreateMapping { payload } => match client.create_remote_path_mapping(&payload) {
             Ok(()) => format!(
-                "remote path mapping created ({} -> {})",
-                desired.remote_path, desired.local_path
+                "remote path mapping created ({} -> {}{})",
+                desired.remote_path,
+                desired.local_path,
+                changed_note(&diff_remote_path_mapping(desired, None))
             ),
             Err(e) => format!("remote path mapping failed: {e}"),
         },
         Action::UpdateMapping { id, payload } => {
+            let existing = actual
+                .iter()
+                .find(|m| m.get("id").and_then(serde_json::Value::as_i64) == Some(id));
+            let note = changed_note(&diff_remote_path_mapping(desired, existing));
             match client.update_remote_path_mapping(id, &payload) {
                 Ok(()) => format!(
-                    "remote path mapping corrected ({} -> {})",
-                    desired.remote_path, desired.local_path
+                    "remote path mapping corrected ({} -> {}{})",
+                    desired.remote_path, desired.local_path, note
                 ),
                 Err(e) => format!("remote path mapping failed: {e}"),
             }
@@ -485,6 +505,87 @@ pub(super) fn apply_root_folder(client: &ArrClient, root: &str) -> String {
     }
 }
 
+/// Diff desired top-level config fields against the actual
+/// object and PUT (full-object, unknown fields preserved) only
+/// on drift. Returns the change either way.
+pub(super) fn apply_config_fields(
+    client: &ArrClient,
+    path: &str,
+    actual: &serde_json::Value,
+    desired: &[(&str, serde_json::Value)],
+) -> Result<nyams_arr::Change, ApiError> {
+    let Some(obj) = actual.as_object() else {
+        return Ok(diff_desired_fields(path, None, &[]));
+    };
+    let desired: Vec<(String, serde_json::Value)> = desired
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.clone()))
+        .collect();
+    let change = diff_desired_fields(path, Some(obj), &desired);
+    if change.kind == ChangeKind::Update {
+        let mut payload = obj.clone();
+        for (name, value) in &desired {
+            payload.insert(name.clone(), value.clone());
+        }
+        let id = payload
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|id| *id > 0)
+            .unwrap_or(1);
+        client.send_json("PUT", &format!("{path}/{id}"), &serde_json::Value::Object(payload))?;
+    }
+    Ok(change)
+}
+
+/// Managed SABnzbd client reconcile: create when absent, correct
+/// drifted fields in place when present, noop when exact.
+/// The API key is named in changed-field notes, never valued.
+pub(super) fn apply_sabnzbd_client(client: &ArrClient, api_key: &str) -> String {
+    let desired: Vec<(String, serde_json::Value)> = vec![
+        ("host".into(), serde_json::json!("sabnzbd")),
+        ("port".into(), serde_json::json!(8080)),
+        ("useSsl".into(), serde_json::json!(false)),
+        ("apiKey".into(), serde_json::json!(api_key)),
+        ("tvCategory".into(), serde_json::json!("tv")),
+        ("movieCategory".into(), serde_json::json!("movies")),
+        ("musicCategory".into(), serde_json::json!("music")),
+        ("enable".into(), serde_json::json!(true)),
+    ];
+    let existing = client.download_clients().unwrap_or_default();
+    let managed = existing.iter().find(|c| {
+        c.get("name").and_then(serde_json::Value::as_str) == Some("SABnzbd (NYAMS)")
+    });
+    let change = diff_desired_fields("SABnzbd client", managed, &desired);
+    match change.kind {
+        ChangeKind::Noop => "SABnzbd client already correct".into(),
+        ChangeKind::Create => {
+            let payload = serde_json::json!({"name":"SABnzbd (NYAMS)","enable":true,"protocol":"usenet","priority":1,"implementation":"Sabnzbd","configContract":"SabnzbdSettings","fields":[{"name":"host","value":"sabnzbd"},{"name":"port","value":8080},{"name":"useSsl","value":false},{"name":"apiKey","value":api_key},{"name":"tvCategory","value":"tv"},{"name":"movieCategory","value":"movies"},{"name":"musicCategory","value":"music"}]});
+            match client.create_download_client(&payload) {
+                Ok(_) => format!("SABnzbd client wired{}", changed_note(&change)),
+                Err(e) => format!("SABnzbd client failed: {e}"),
+            }
+        }
+        ChangeKind::Update => {
+            let (Some(managed), Some(id)) = (managed, change.id) else {
+                return "SABnzbd client failed: SABnzbd (NYAMS) has no valid id".into();
+            };
+            let mut payload = managed.clone();
+            payload.insert("enable".into(), serde_json::json!(true));
+            let updates: Vec<(&str, serde_json::Value)> = desired
+                .iter()
+                .filter(|(n, _)| n != "enable")
+                .map(|(n, v)| (n.as_str(), v.clone()))
+                .collect();
+            let merged = merge_fields(payload.get("fields"), &updates);
+            payload.insert("fields".into(), merged);
+            match client.update_download_client(id, &serde_json::Value::Object(payload)) {
+                Ok(()) => format!("SABnzbd client corrected{}", changed_note(&change)),
+                Err(e) => format!("SABnzbd client failed: {e}"),
+            }
+        }
+    }
+}
+
 pub(super) fn reconcile_arr(
     app: &App,
     ep: &Endpoint,
@@ -510,35 +611,36 @@ pub(super) fn reconcile_arr(
         parts.push(part);
     }
     if ep.local {
-        // Naming: rename on, season folders (Tomodachi lesson), extra files.
-        if let Ok(mut naming)=client.get_json("/config/naming"){
-            if let Some(obj)=naming.as_object_mut(){
-                obj.insert("renameEpisodes".into(),serde_json::json!(true));
-                obj.insert("renameMovies".into(),serde_json::json!(true));
-                obj.insert("seasonFolderFormat".into(),serde_json::json!("Season {season:00}"));
-                let id=obj.get("id").and_then(|v|v.as_i64()).unwrap_or(1);
-                match client.send_json("PUT",&format!("/config/naming/{id}"),&naming){
-                    Ok(_)=>parts.push("naming rename + Season folders on".into()),
-                    Err(e)=>parts.push(format!("naming failed: {e}")),
-                }
+        // Naming: rename on, season folders (Tomodachi lesson),
+        // extra files. Field-diff gated: PUT only on drift, so
+        // an already-correct start writes nothing.
+        if let Ok(naming) = client.get_json("/config/naming") {
+            let desired = [
+                ("renameEpisodes", serde_json::json!(true)),
+                ("renameMovies", serde_json::json!(true)),
+                ("seasonFolderFormat", serde_json::json!("Season {season:00}")),
+            ];
+            match apply_config_fields(&client, "/config/naming", &naming, &desired) {
+                Ok(change) => parts.push(format!(
+                    "naming rename + Season folders on{}",
+                    changed_note(&change)
+                )),
+                Err(e) => parts.push(format!("naming failed: {e}")),
             }
         }
-        if let Ok(mut mm)=client.get_json("/config/mediamanagement"){
-            if let Some(obj)=mm.as_object_mut(){
-                obj.insert("importExtraFiles".into(),serde_json::json!(true));
-                obj.insert("extraFileExtensions".into(),serde_json::json!("srt,ass,ssa,nfo"));
-                obj.insert("enableMediaInfo".into(),serde_json::json!(true));
-                let id=obj.get("id").and_then(|v|v.as_i64()).unwrap_or(1);
-                let _=client.send_json("PUT",&format!("/config/mediamanagement/{id}"),&mm);
-            }
+        if let Ok(mm) = client.get_json("/config/mediamanagement") {
+            let desired = [
+                ("importExtraFiles", serde_json::json!(true)),
+                ("extraFileExtensions", serde_json::json!("srt,ass,ssa,nfo")),
+                ("enableMediaInfo", serde_json::json!(true)),
+            ];
+            let _ = apply_config_fields(&client, "/config/mediamanagement", &mm, &desired);
         }
-        // SABnzbd download client
-        if service_enabled(app,"sabnzbd") && !app.cfg.sabnzbd_api_key.trim().is_empty(){
-            let payload=serde_json::json!({"name":"SABnzbd (NYAMS)","enable":true,"protocol":"usenet","priority":1,"implementation":"Sabnzbd","configContract":"SabnzbdSettings","fields":[{"name":"host","value":"sabnzbd"},{"name":"port","value":8080},{"name":"useSsl","value":false},{"name":"apiKey","value":app.cfg.sabnzbd_api_key},{"name":"tvCategory","value":"tv"},{"name":"movieCategory","value":"movies"},{"name":"musicCategory","value":"music"}]});
-            let existing=client.download_clients().unwrap_or_default();
-            if !existing.iter().any(|c|c.get("name").and_then(|v|v.as_str()).is_some_and(|n|n.contains("SABnzbd (NYAMS)"))){
-                match client.create_download_client(&payload){Ok(_)=>parts.push("SABnzbd client wired".into()),Err(e)=>parts.push(format!("SABnzbd client failed: {e}"))}
-            }
+        // SABnzbd download client: field-level diff, not
+        // skip-by-name — a rotated key / drifted host / disabled
+        // client is corrected, an exact one is left alone.
+        if service_enabled(app, "sabnzbd") && !app.cfg.sabnzbd_api_key.trim().is_empty() {
+            parts.push(apply_sabnzbd_client(&client, &app.cfg.sabnzbd_api_key));
         }
     }
 

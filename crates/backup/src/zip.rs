@@ -359,6 +359,7 @@ pub(crate) fn zip_verify_or_extract(path: &Path, extract_to: Option<&Path>) -> R
         let sha = zip_member_copy(&f, m, &mut io::sink())?;
         files.push(FileEntry { path: m.path.clone(), size: m.size, sha256: sha, mode: m.mode });
     }
+    let total_bytes = files.iter().fold(0u64, |acc, e| acc.saturating_add(e.size));
     let manifest = Manifest {
         format: 1,
         nyams_version: "legacy (Python zip)".into(),
@@ -368,6 +369,10 @@ pub(crate) fn zip_verify_or_extract(path: &Path, extract_to: Option<&Path>) -> R
         includes_media: files.iter().any(|e| e.path.starts_with("media/")),
         running_services: Vec::new(),
         files,
+        // Legacy zip predates config-only/matrix: unknown, unenforced.
+        config_only: false,
+        total_bytes,
+        matrix: Vec::new(),
     };
     // Pass 2 extract re-verifies; same symlinked-parent refusal as tar.
     if let Some(dir) = extract_to {
