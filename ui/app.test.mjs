@@ -1237,10 +1237,27 @@ check("copy rule: no meta descriptions of the UI itself",
       !appJs.includes("not repeated here"));
 check("no backup size guard toggle or warning in the UI",
       !/size guard/i.test(appJs) && !/512 MiB/.test(appJs));
-check("danger zone plain: stop keeps data, destroy deletes config only",
-      appJs.includes("Stop the stack") &&
+check("danger zone plain: destroy deletes config only, no duplicate stop",
+      !appJs.includes("Stop the stack") &&
       appJs.includes("Destroy the stack") &&
       appJs.includes("Media files are never deleted"));
+check("stack buttons: running gets Restart + Shut down, stopped gets Start only",
+      (() => { const svc = (over) => ({ enabled: true, mode: "local", state: "running", ...over });
+               const run = sandbox.stackButtonsView([svc({}), svc({})]);
+               const partial = sandbox.stackButtonsView([svc({}), svc({ state: "stopped" })]);
+               const stopped = sandbox.stackButtonsView([svc({ state: "stopped" }),
+                 svc({ mode: "external" })]); /* host qBittorrent still up */
+               const none = sandbox.stackButtonsView(undefined);
+               return run.primaryKind === "restart" && run.primaryLabel === "Restart stack" &&
+                 run.showShutdown === true &&
+                 partial.primaryKind === "restart" && partial.showShutdown === true &&
+                 stopped.primaryKind === "start" && stopped.primaryLabel === "Start stack" &&
+                 stopped.showShutdown === false &&
+                 none.primaryKind === "start" && none.showShutdown === false; })() &&
+      appJs.includes("act(stackBtns.primaryKind)") &&
+      appJs.includes('act("stop")}>Shut down</button>') &&
+      !appJs.includes('act("start")}>Start stack</button>') &&
+      !appJs.includes('act("restart")}>Restart stack</button>'));
 check("plainDetail: Original Arr is not doubled",
       sandbox.plainDetail("Original Arr fallback config.") ===
         "Original Arr fallback config." &&

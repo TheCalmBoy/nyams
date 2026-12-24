@@ -2256,14 +2256,27 @@ function shelfSections(d, list) {
 /* Overview (spec 4.1): is it working, what do I fix, open my apps.
    No score ring, no duplicated full service list — Services manages,
    Overview summarizes and links. */
+/* One primary stack button, named for the state it acts on: a
+   running stack gets Restart, a stopped one gets Start — never
+   both. Shut down only exists while something is running.
+   Managed services only: external qBittorrent on the host keeps
+   running after Shut down and must not pin the button to Restart. */
+function stackButtonsView(services) {
+  const running = (services || []).some(s =>
+    s.enabled && s.mode !== "external" && s.state === "running");
+  return running
+    ? { primaryKind: "restart", primaryLabel: "Restart stack", showShutdown: true }
+    : { primaryKind: "start", primaryLabel: "Start stack", showShutdown: false };
+}
 function StackSummary({ d, act, busy, verdict, doc, stoppedEnabled, level }) {
   const res = resourceView(d);
   const attn = dedupeAttention(d.attention);
   const detail = attn.length
     ? `${attn.length} item${attn.length > 1 ? "s" : ""} in the fix queue${attn[0].title ? ` — first: ${attn[0].title}` : ""}.`
-    : stoppedEnabled ? `${stoppedEnabled} enabled service${stoppedEnabled > 1 ? "s are" : " is"} stopped. Start the stack, or switch ${stoppedEnabled > 1 ? "them" : "it"} off if that is intentional.`
+    : stoppedEnabled ? `${stoppedEnabled} enabled service${stoppedEnabled > 1 ? "s are" : " is"} stopped.`
     : doc.scored ? `Doctor: ${doc.pass} pass · ${doc.warn} warn · ${doc.fail} fail${doc.skip ? ` · ${doc.skip} skipped` : ""}.`
     : "No warnings reported.";
+  const stackBtns = stackButtonsView(d.services);
   const opsRunning = d.jobs.filter(j => j.status === "running").length;
   const opsQueued = d.jobs.filter(j => j.status === "queued").length;
   const sev = level || (attn.some(a => a.sev === "bad") ? "bad" : attn.length ? "warn" : "ok");
@@ -2286,8 +2299,11 @@ function StackSummary({ d, act, busy, verdict, doc, stoppedEnabled, level }) {
       </div>
     </div>
     <div class="summary-actions">
-      <button class="btn primary" disabled=${busy} onClick=${() => act("start")}>Start stack</button>
-      <button class="btn" disabled=${busy} onClick=${() => act("restart")}>Restart stack</button>
+      <button class="btn primary" disabled=${busy}
+        onClick=${() => act(stackBtns.primaryKind)}>${stackBtns.primaryLabel}</button>
+      ${stackBtns.showShutdown && html`<button class="btn" disabled=${busy}
+        aria-label="Shut down stack — stops the containers; configuration, data and media stay on disk"
+        onClick=${() => act("stop")}>Shut down</button>`}
       <button class="btn" disabled=${busy} onClick=${() => act("update")}>Update stack</button>
       <button class="btn" disabled=${busy} onClick=${() => act("backup")}>Back up now</button>
     </div></section>`;
@@ -2352,16 +2368,20 @@ function Overview({ d, act, busy }) {
   const attn = dedupeAttention(d.attention);
   const doc = doctorCounts(d.doctor);
   const stoppedEnabled = d.services.filter(s => s.enabled && s.mode !== "external" && s.state === "stopped").length;
+  /* Managed only, like the stack buttons: external host services
+     (qBittorrent) stay up after Shut down and are not the stack. */
+  const managed = d.services.filter(s => s.enabled && s.mode !== "external");
+  const managedRunning = managed.filter(s => s.state === "running").length;
   const level = (attn.some(a => a.sev === "bad") || doc.fail) ? "bad"
     : (attn.length || doc.warn || stoppedEnabled) ? "warn" : d.services.length ? "ok" : "neutral";
   const verdict = level === "bad" ? "Needs a fix"
+    : managed.length && !managedRunning ? "Stack is stopped"
     : (attn.length || doc.warn) ? "Running, with warnings"
     : stoppedEnabled ? "Some services are stopped"
-    : !d.summary.enabled ? "Nothing enabled"
-    : !d.summary.runningEnabled ? "Stack is stopped"
+    : !managed.length ? "Nothing enabled"
     : d.services.length ? "All healthy" : "No services yet";
   return html`<div class="overview"><h1 tabindex="-1">Overview</h1>
-  <p class="sub">${d.summary.runningEnabled} of ${d.summary.enabled} enabled running.</p>
+  <p class="sub">${managedRunning} of ${managed.length} enabled running.</p>
   <${StatusStrip} d=${d}/>
   <${StackSummary} d=${d} act=${act} busy=${busy} verdict=${verdict} doc=${doc} stoppedEnabled=${stoppedEnabled} level=${level}/>
   <div class="cols">
@@ -3098,12 +3118,8 @@ function Settings({ d, act, say, reload, busy }) {
           desc="Checks run when the stack starts and when you apply changes."/>`}
   </${SettingCard}>`}
   ${pane === "danger" && html`<${SettingCard} title="Danger zone" danger=${true}
-    desc="Both actions ask you to confirm first. Neither touches your media files."
+    desc="Destroying deletes the stored configuration and container data. Media files are never deleted."
     foot=${html`<span>Destroying cannot be undone. Back up first if you might want this configuration back.</span>`}>
-    <${SettingRow} title="Stop the stack"
-      desc="Stops and removes the containers. Configuration, data and media stay on disk, and Start brings it back.">
-      <button class="btn" disabled=${busy} onClick=${() => act("stop")}>Stop stack</button>
-    </${SettingRow}>
     <${SettingRow} title="Destroy the stack"
       desc="Deletes the stored configuration and container data. You type the stack name to confirm. Media files are never deleted.">
       <button class="btn danger" disabled=${busy} onClick=${() => act("destroy")}>Destroy stack…</button>

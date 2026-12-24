@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/config","crates/compose","crates/dashboard","crates/arr","crates/cli","crates/backup","crates/doctor","crates/podman","crates/nyams"]
 [workspace.package]
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 license = "MIT"
 [profile.release]
